@@ -32,6 +32,7 @@
 
 
 // Include Godot headers
+#include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "scene/main/multiplayer_peer.h"
@@ -71,6 +72,7 @@ private:
 	HSteamListenSocket listen_socket = k_HSteamListenSocket_Invalid;
 	HSteamNetPollGroup poll_group = k_HSteamNetPollGroup_Invalid;
 	uint64_t tracked_lobby = 0;
+	uint64_t host_steam_id = 0;
 
 	DebugLevel debug_level = DEBUG_LEVEL_NONE;
 
@@ -139,6 +141,7 @@ protected:
 	void _add_pending_peer(uint64_t p_steam_id, HSteamNetConnection p_connection_handle,
 			SteamPacketPeer::PeerState p_peer_state
 			);
+	bool _is_valid_peer_id_claim(uint64_t p_steam_id, uint32_t p_peer_id) const;
 	void upgrade_peer(HSteamNetConnection p_connection_handle);
 };
 

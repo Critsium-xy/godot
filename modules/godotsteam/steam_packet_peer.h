@@ -30,6 +30,7 @@
 
 
 #include "core/io/packet_peer.h"
+#include "core/object/class_db.h"
 #include "core/templates/list.h"
 #include "scene/main/multiplayer_peer.h"
 

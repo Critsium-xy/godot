@@ -116,9 +116,16 @@ void SteamMultiplayerPeer::poll() {
 				SteamAPI_SteamNetworkingSockets_SteamAPI(), message->m_conn) <= 0) {
 			// Do we have any pending peers waiting for a peer_id
 			if (steam_connections.has(message->m_conn)) {
-				if (steam_connections[message->m_conn]->process_ping(message) == OK) {
-					if (steam_connections[message->m_conn]->get_state() ==
-							SteamPacketPeer::STATE_CONNECTED) {
+				Ref<SteamPacketPeer> peer = steam_connections[message->m_conn];
+				if (message->m_cbSize == sizeof(SteamPacketPeer::PeerIDPacket) &&
+						!_is_valid_peer_id_claim(peer->get_steam_id(),
+								((SteamPacketPeer::PeerIDPacket *)message->m_pData)->peer_id)) {
+					WARN_PRINT(vformat("Rejected invalid peer ID claim from Steam ID %d.",
+							peer->get_steam_id()));
+					peer->disconnect_peer(true);
+					steam_connections.erase(message->m_conn);
+				} else if (peer->process_ping(message) == OK) {
+					if (peer->get_state() == SteamPacketPeer::STATE_CONNECTED) {
 						upgrade_peer(message->m_conn);
 					}
 				}
@@ -321,17 +328,21 @@ void SteamMultiplayerPeer::lobby_chat_update(LobbyChatUpdate_t *p_chat_update) {
 		LocalVector<HSteamNetConnection> connections_to_remove;
 		for (KeyValue<HSteamNetConnection, Ref<SteamPacketPeer>> &E :
 				steam_connections) {
-			if (E.value.is_null()) {
+			// Guard on the underlying object pointer, not just the Ref wrapper.
+			// A dangling/half-torn-down entry can pass is_null() yet dereference
+			// to a null object, which crashed get_steam_id() (KERN_INVALID_ADDRESS).
+			SteamPacketPeer *peer = E.value.ptr();
+			if (peer == nullptr) {
 				connections_to_remove.push_back(E.key);
-			} else {
-				if (E.value->get_steam_id() == p_chat_update->m_ulSteamIDUserChanged) {
-					if (E.value->get_peer_id() > 0) {
-						peer_ids_to_disconnect.push_back(E.value->get_peer_id());
-					} else {
-						// We have an open connection but no peer
-						E.value->disconnect_peer(true);
-						connections_to_remove.push_back(E.value->get_connection_handle());
-					}
+				continue;
+			}
+			if (peer->get_steam_id() == p_chat_update->m_ulSteamIDUserChanged) {
+				if (peer->get_peer_id() > 0) {
+					peer_ids_to_disconnect.push_back(peer->get_peer_id());
+				} else {
+					// We have an open connection but no peer
+					peer->disconnect_peer(true);
+					connections_to_remove.push_back(peer->get_connection_handle());
 				}
 			}
 		}
@@ -353,6 +364,10 @@ void SteamMultiplayerPeer::close() {
 	if (Engine::get_singleton()->get_singleton_object("Steam") == nullptr) {
 		return;
 	}
+
+	// Explicitly unbind from Steam API callbacks so closed instances do not receive ghost callbacks.
+	callback_network_connection_status_changed.Unregister();
+	callback_lobby_chat_update.Unregister();
 
 	for (KeyValue<HSteamNetConnection, Ref<SteamPacketPeer>> &E :
 			steam_connections) {
@@ -485,6 +500,7 @@ Error SteamMultiplayerPeer::create_host(int p_virtual_port) {
 
 	server = true;
 	unique_id = 1; // Server is always peer ID 1
+	host_steam_id = 0;
 
 	Error socket_created = _create_listen_socket(p_virtual_port);
 	ERR_FAIL_COND_V(socket_created != OK, socket_created);
@@ -503,6 +519,7 @@ Error SteamMultiplayerPeer::create_client(uint64_t p_host_steam_id, int p_virtua
 	server = false;
 	connection_retries = 0;
 	unique_id = generate_unique_id();
+	host_steam_id = p_host_steam_id;
 
 	// We create a listen socket in all cases as we need to handle true P2P
 	Error socket_created = _create_listen_socket(p_virtual_port);
@@ -548,6 +565,13 @@ void SteamMultiplayerPeer::_add_pending_peer(
 	peer->set_state(p_peer_state);
 
 	steam_connections[p_connection_handle] = peer;
+}
+
+bool SteamMultiplayerPeer::_is_valid_peer_id_claim(uint64_t p_steam_id, uint32_t p_peer_id) const {
+	if (host_steam_id != 0 && p_steam_id == host_steam_id) {
+		return p_peer_id == 1;
+	}
+	return (int)p_peer_id >= 2 && !peers.has(p_peer_id);
 }
 
 void SteamMultiplayerPeer::upgrade_peer(
