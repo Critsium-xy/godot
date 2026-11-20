@@ -70,10 +70,6 @@ void hddagi_irradiance_cache_age(uint entry_index) {
 
 	uvec4 state = hddagi_irradiance_cache_entry_state[entry_index];
 	hddagi_irradiance_cache_flush_spatial(entry_index, state.y);
-	uint accumulation_base = entry_index * uint(HDDAGI_IRRADIANCE_CACHE_ACCUM_STRIDE);
-	for (uint coefficient = 0u; coefficient < uint(HDDAGI_IRRADIANCE_CACHE_ACCUM_STRIDE); coefficient++) {
-		hddagi_irradiance_cache_accumulation[accumulation_base + coefficient] = 0;
-	}
 
 	if (state.y == 0u) {
 		return;
@@ -202,10 +198,12 @@ void hddagi_irradiance_cache_resolve(uint entry_index) {
 		hddagi_irradiance_cache_entry_state[entry_index].z = state.z > 0xffffffffu - added_samples ? 0xffffffffu : state.z + added_samples;
 	}
 
-	// Make RESOLVE idempotent even if AGE is skipped for a frame. AGE also
-	// clears this storage before PROCESS as the normal pass ordering requires.
-	for (uint coefficient = 0u; coefficient < uint(HDDAGI_IRRADIANCE_CACHE_ACCUM_STRIDE); coefficient++) {
-		hddagi_irradiance_cache_accumulation[accumulation_base + coefficient] = 0;
+	// Only zero entries that PROCESS actually accumulated into; untouched
+	// entries remain zeroed from CLEAR or their previous RESOLVE/eviction.
+	if (signed_count != 0) {
+		for (uint coefficient = 0u; coefficient < uint(HDDAGI_IRRADIANCE_CACHE_ACCUM_STRIDE); coefficient++) {
+			hddagi_irradiance_cache_accumulation[accumulation_base + coefficient] = 0;
+		}
 	}
 }
 

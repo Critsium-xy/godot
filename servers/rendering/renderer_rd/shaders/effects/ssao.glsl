@@ -214,7 +214,14 @@ void SSAOTap(const int p_quality_level, inout float r_obscurance_sum, inout floa
 	// patterns
 	{
 		vec4 new_sample = sample_pattern[(p_tap_index + 8 * params.pass) % INTELSSAO_MAIN_DISK_SAMPLE_COUNT];
-		sample_offset = new_sample.xy * p_rot_scale;
+		vec2 sample_pos = new_sample.xy;
+		if (p_tap_index >= INTELSSAO_MAIN_DISK_SAMPLE_COUNT) {
+			// Rotate the second bank of 32 taps by the golden angle so taps 32..63 cover distinct disk locations.
+			const float c = -0.737368878;
+			const float s = 0.675490294;
+			sample_pos = mat2(c, s, -s, c) * sample_pos;
+		}
+		sample_offset = sample_pos * p_rot_scale;
 		sample_pow_2_len = new_sample.w; // precalculated, same as: sample_pow_2_len = log2( length( new_sample.xy ) );
 		//p_weight_mod *= new_sample.z;
 	}
@@ -273,7 +280,7 @@ void generate_SSAO_shadows_internal(out float r_shadow_term, out vec4 r_edges, o
 	uvec2 full_res_coord = upos * 2 * params.size_multiplier + params.pass_coord_offset.xy;
 	vec3 pixel_normal = load_normal(ivec2(full_res_coord));
 
-	const vec2 pixel_size_at_center = NDC_to_view_space(normalized_screen_pos.xy + params.half_screen_pixel_size * 2.0, pix_center_pos.z).xy - pix_center_pos.xy;
+	const vec2 pixel_size_at_center = NDC_to_view_space(normalized_screen_pos.xy + params.half_screen_pixel_size, pix_center_pos.z).xy - pix_center_pos.xy;
 
 	float pixel_lookup_radius;
 	float fallof_sq;
@@ -292,12 +299,12 @@ void generate_SSAO_shadows_internal(out float r_shadow_term, out vec4 r_edges, o
 			pixel_lookup_radius *= near_screen_border;
 		}
 
-		// Update pseudo-random rotation matrix
-		vec2 seed = full_res_coord * 0.333333333; // Multiplier chosen empirically for noise that doesn't exhibit repeating patterns
-		float angle = quick_hash(seed) * 3.14159;
+		// Update pseudo-random rotation matrix using integer pixel coordinates for Interleaved Gradient Noise
+		vec2 seed = vec2(upos * 2u + uvec2(params.pass_coord_offset.xy));
+		float angle = quick_hash(seed) * 3.14159265;
 		float ca = cos(angle);
 		float sa = sin(angle);
-		float r = quick_hash(seed.yx);
+		float r = quick_hash(seed + vec2(47.0, 17.0));
 		r = 0.8 + 0.4 * r * r; // Roughly mimicking the scale range generated on the CPU side currently, and prefer closer samples
 		rot_scale_matrix = mat2(ca, sa, -sa, ca) * r * pixel_lookup_radius;
 	}

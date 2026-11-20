@@ -240,10 +240,6 @@ private:
 		SS_EFFECTS_MAX
 	};
 
-	struct SSEffectsGatherConstants {
-		float rotation_matrices[80]; //5 vec4s * 4
-	};
-
 	struct SSEffectsShader {
 		SSEffectsDownsamplePushConstant downsample_push_constant;
 		SsEffectsDownsampleShaderRD downsample_shader;
@@ -251,8 +247,6 @@ private:
 		bool used_half_size_last_frame = false;
 		bool used_mips_last_frame = false;
 		bool used_full_mips_last_frame = false;
-
-		RID gather_constants_buffer;
 
 		RID mirror_sampler;
 

@@ -73,42 +73,43 @@ struct alignas(16) SVGFPushConstant {
 static_assert(sizeof(SVGFFrameData) == 336u, "SVGF frame uniform ABI must remain 336 bytes.");
 static_assert(sizeof(SVGFPushConstant) == 48u, "SVGF push-constant ABI must remain 48 bytes.");
 
-} // namespace
-
-struct HDDAGIScreenProbeSVGF::Implementation {
-	struct ViewContext {
-		Size2i size;
-		RID history_signal[2];
-		RID history_moments[2];
-		RID history_normal_roughness[2];
-		RID history_view_z[2];
-		RID filter_scratch;
-		RID frame_data_buffer;
-		uint32_t history_slot = 0;
-		uint32_t frame_sequence = 0;
-		bool history_initialized = false;
-		bool diffuse_temporal_only = false;
-	};
-
+// Shared across diffuse/specular instances and all viewports to avoid compiling
+// identical SVGF compute shader variants per viewport.
+struct SVGFSharedShaderState {
 	HddagiScreenProbeSvgfShaderRD shader;
 	RID shader_version;
 	RID pipelines[SVGF_MODE_MAX];
 	RID nearest_sampler;
-	HashMap<uint32_t, ViewContext *> views;
-	bool shader_initialized = false;
+	const RenderingDevice *device = nullptr;
+	uint32_t ref_count = 0;
+	bool initialized = false;
 
-	Error initialize_shader() {
-		if (shader_initialized) {
-			for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
-				if (!pipelines[mode].is_valid()) {
-					return ERR_CANT_CREATE;
-				}
-			}
-			return nearest_sampler.is_valid() ? OK : ERR_CANT_CREATE;
+	bool is_ready() const {
+		if (!initialized || shader_version.is_null() || !nearest_sampler.is_valid()) {
+			return false;
 		}
+		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
+			if (!pipelines[mode].is_valid()) {
+				return false;
+			}
+		}
+		return true;
+	}
 
+	Error acquire() {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
 		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
+		if (initialized && device != rd) {
+			shutdown();
+		}
+		if (initialized) {
+			if (!is_ready()) {
+				return ERR_CANT_CREATE;
+			}
+			ref_count++;
+			return OK;
+		}
+
 		ERR_FAIL_COND_V_MSG(!HDDAGIScreenProbeSVGF::is_supported(), ERR_UNAVAILABLE, "The RenderingDevice cannot run the HDDAGI screen-probe SVGF shader.");
 
 		Vector<String> modes;
@@ -118,16 +119,22 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		modes.push_back("\n#define MODE_SPECULAR_RECONSTRUCT\n");
 		shader.initialize(modes);
 		shader_version = shader.version_create();
-		shader_initialized = true;
-		ERR_FAIL_COND_V_MSG(shader_version.is_null(), ERR_CANT_CREATE, "Failed to create the HDDAGI screen-probe SVGF shader version.");
+		device = rd;
+		initialized = true;
+		if (shader_version.is_null()) {
+			shutdown();
+			ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Failed to create the HDDAGI screen-probe SVGF shader version.");
+		}
 
 		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
 			const RID mode_shader = shader.version_get_shader(shader_version, mode);
 			if (mode_shader.is_null()) {
+				shutdown();
 				return ERR_CANT_CREATE;
 			}
 			pipelines[mode] = rd->compute_pipeline_create(mode_shader);
 			if (pipelines[mode].is_null()) {
+				shutdown();
 				return ERR_CANT_CREATE;
 			}
 		}
@@ -141,10 +148,80 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		sampler_state.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
 		nearest_sampler = rd->sampler_create(sampler_state);
 		if (nearest_sampler.is_null()) {
+			shutdown();
 			return ERR_CANT_CREATE;
 		}
 		rd->set_resource_name(nearest_sampler, "HDDAGI Screen Probe SVGF Nearest Sampler");
+		ref_count++;
 		return OK;
+	}
+
+	void release() {
+		if (ref_count == 0) {
+			return;
+		}
+		ref_count--;
+		if (ref_count == 0) {
+			shutdown();
+		}
+	}
+
+	void shutdown() {
+		RenderingDevice *rd = RenderingDevice::get_singleton();
+		if (rd != nullptr && nearest_sampler.is_valid()) {
+			rd->free_rid(nearest_sampler);
+		}
+		nearest_sampler = RID();
+		if (initialized && shader_version.is_valid()) {
+			shader.version_free(shader_version);
+		}
+		shader_version = RID();
+		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
+			pipelines[mode] = RID();
+		}
+		device = nullptr;
+		initialized = false;
+		ref_count = 0;
+	}
+};
+
+static SVGFSharedShaderState &get_shared_shader_state() {
+	static SVGFSharedShaderState state;
+	return state;
+}
+
+} // namespace
+
+struct HDDAGIScreenProbeSVGF::Implementation {
+	struct ViewContext {
+		Size2i size;
+		RID history_signal[2];
+		RID history_moments[2];
+		RID history_normal_roughness[2];
+		RID history_view_z[2];
+		RID filter_scratch;
+		RID frame_data_buffer;
+		HDDAGIScreenProbeSVGF::Resources validated_resources;
+		uint32_t history_slot = 0;
+		uint32_t frame_sequence = 0;
+		bool history_initialized = false;
+		bool diffuse_temporal_only = false;
+		bool validated_resources_valid = false;
+	};
+
+	HashMap<uint32_t, ViewContext *> views;
+	bool has_shader_ref = false;
+
+	Error initialize_shader() {
+		SVGFSharedShaderState &shared = get_shared_shader_state();
+		if (has_shader_ref) {
+			return shared.is_ready() ? OK : ERR_CANT_CREATE;
+		}
+		const Error err = shared.acquire();
+		if (err == OK) {
+			has_shader_ref = true;
+		}
+		return err;
 	}
 
 	RID create_texture(const Size2i &p_size, RD::DataFormat p_format, const String &p_name) const {
@@ -298,15 +375,21 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		if (error != OK) {
 			return error;
 		}
-		error = validate_resources(p_frame, p_resources);
-		if (error != OK) {
-			return error;
-		}
+		ERR_FAIL_COND_V_MSG(!p_resources.is_valid(), ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF resources are incomplete or alias each other.");
 
 		ViewContext *view = nullptr;
 		error = ensure_view(p_view_id, p_frame.size, view);
 		if (error != OK) {
 			return error;
+		}
+		if (!view->validated_resources_valid || !(view->validated_resources == p_resources)) {
+			error = validate_resources(p_frame, p_resources);
+			if (error != OK) {
+				view->validated_resources_valid = false;
+				return error;
+			}
+			view->validated_resources = p_resources;
+			view->validated_resources_valid = true;
 		}
 
 		SVGFFrameData frame_data;
@@ -362,10 +445,11 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 
 		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 		ERR_FAIL_NULL_V(uniform_set_cache, ERR_UNAVAILABLE);
-		const RID temporal_shader = shader.version_get_shader(shader_version, SVGF_MODE_TEMPORAL);
-		const RID history_fix_shader = shader.version_get_shader(shader_version, SVGF_MODE_HISTORY_FIX);
-		const RID atrous_shader = shader.version_get_shader(shader_version, SVGF_MODE_ATROUS);
-		const RID specular_reconstruct_shader = shader.version_get_shader(shader_version, SVGF_MODE_SPECULAR_RECONSTRUCT);
+		SVGFSharedShaderState &shared = get_shared_shader_state();
+		const RID temporal_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_TEMPORAL);
+		const RID history_fix_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_HISTORY_FIX);
+		const RID atrous_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_ATROUS);
+		const RID specular_reconstruct_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_SPECULAR_RECONSTRUCT);
 		ERR_FAIL_COND_V(temporal_shader.is_null() || history_fix_shader.is_null() || atrous_shader.is_null() || specular_reconstruct_shader.is_null(), ERR_CANT_CREATE);
 
 		const bool specular_reconstruction = p_frame.specular && p_frame.quality != HDDAGIScreenProbeSVGF::QUALITY_LOW;
@@ -378,7 +462,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_resources.normal_roughness),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_resources.view_z),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.motion_vectors),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_sampler),
+					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, view->filter_scratch));
 			temporal_signal_input = view->filter_scratch;
 		}
@@ -395,7 +479,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, view->history_moments[previous_slot]),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, view->history_normal_roughness[previous_slot]),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, view->history_view_z[previous_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, nearest_sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, shared.nearest_sampler),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, temporal_signal_destination),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, temporal_moments_destination),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, view->history_normal_roughness[current_slot]),
@@ -412,7 +496,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, temporal_moments_destination),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view->history_normal_roughness[current_slot]),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, view->history_view_z[current_slot]),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_sampler),
+					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, view->history_signal[current_slot]),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, view->history_moments[current_slot]));
 			history_fix_frame_data_set = uniform_set_cache->get_cache(
@@ -430,7 +514,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, view->history_moments[current_slot]));
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view->history_normal_roughness[current_slot]));
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.view_z));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_sampler));
+			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler));
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, signal_destination));
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, p_resources.diffuse_radiance_hit_distance));
 			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, p_resources.normal_roughness));
@@ -456,7 +540,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		if (specular_reconstruction) {
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Reconstruction");
-			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_SPECULAR_RECONSTRUCT]);
+			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_SPECULAR_RECONSTRUCT]);
 			rd->compute_list_bind_uniform_set(compute_list, specular_reconstruct_set, 0);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
@@ -465,7 +549,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		if (p_frame.specular) {
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Temporal");
 		}
-		rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_TEMPORAL]);
+		rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_TEMPORAL]);
 		rd->compute_list_bind_uniform_set(compute_list, temporal_set, 0);
 		rd->compute_list_bind_uniform_set(compute_list, temporal_frame_data_set, 1);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
@@ -475,7 +559,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		if (!p_frame.specular) {
 			push_constant.control[1] = HISTORY_FIX_BASE_PIXEL_STRIDE;
 			push_constant.control[2] = diffuse_temporal_only ? 0u : HISTORY_FIX_FRAME_COUNT;
-			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_HISTORY_FIX]);
+			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_HISTORY_FIX]);
 			rd->compute_list_bind_uniform_set(compute_list, history_fix_set, 0);
 			rd->compute_list_bind_uniform_set(compute_list, history_fix_frame_data_set, 1);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
@@ -490,7 +574,7 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			push_constant.control[1] = 1u << iteration;
 			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u) |
 					(p_frame.specular ? (uint32_t(p_frame.quality) << 2u) : 0u);
-			rd->compute_list_bind_compute_pipeline(compute_list, pipelines[SVGF_MODE_ATROUS]);
+			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_ATROUS]);
 			rd->compute_list_bind_uniform_set(compute_list, atrous_sets[iteration], 0);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
@@ -526,19 +610,10 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 
 	void shutdown() {
 		clear_views();
-		RenderingDevice *rd = RenderingDevice::get_singleton();
-		if (rd != nullptr && nearest_sampler.is_valid()) {
-			rd->free_rid(nearest_sampler);
+		if (has_shader_ref) {
+			get_shared_shader_state().release();
+			has_shader_ref = false;
 		}
-		nearest_sampler = RID();
-		if (shader_initialized && shader_version.is_valid()) {
-			shader.version_free(shader_version);
-		}
-		shader_version = RID();
-		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
-			pipelines[mode] = RID();
-		}
-		shader_initialized = false;
 	}
 
 	~Implementation() {
@@ -551,8 +626,14 @@ bool HDDAGIScreenProbeSVGF::is_supported() {
 	if (rd == nullptr) {
 		return false;
 	}
+	static const RenderingDevice *cached_rd = nullptr;
+	static bool cached_supported = false;
+	if (cached_rd == rd) {
+		return cached_supported;
+	}
 	const uint32_t sampled_storage_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-	return rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sampled_storage_usage) &&
+	cached_rd = rd;
+	cached_supported = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sampled_storage_usage) &&
 			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R8G8B8A8_UNORM, sampled_storage_usage) &&
 			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_SFLOAT, sampled_storage_usage) &&
 			rd->limit_get(RD::LIMIT_MAX_BOUND_UNIFORM_SETS) >= 2u &&
@@ -566,6 +647,7 @@ bool HDDAGIScreenProbeSVGF::is_supported() {
 			rd->limit_get(RD::LIMIT_MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE) >= 1u &&
 			rd->limit_get(RD::LIMIT_MAX_PUSH_CONSTANT_SIZE) >= sizeof(SVGFPushConstant) &&
 			rd->limit_get(RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE) >= sizeof(SVGFFrameData);
+	return cached_supported;
 }
 
 Error HDDAGIScreenProbeSVGF::denoise(uint32_t p_view_id, const FrameSettings &p_frame, const Resources &p_resources) {

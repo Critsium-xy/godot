@@ -2249,7 +2249,10 @@ Size2i DisplayServerWindows::window_get_title_size(const String &p_title, Displa
 
 	HDC hdc = GetDCEx(wd.hWnd, nullptr, DCX_WINDOW);
 	if (hdc) {
-		Char16String s = p_title.utf16();
+		String title = p_title;
+		// Match window_set_title() visible title replacement.
+		title = title.replace("Godot", "Nekodot");
+		Char16String s = title.utf16();
 		SIZE text_size;
 		if (GetTextExtentPoint32W(hdc, (LPCWSTR)(s.get_data()), s.length(), &text_size)) {
 			size.x = text_size.cx;

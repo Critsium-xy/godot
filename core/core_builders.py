@@ -93,12 +93,16 @@ static const uint8_t _obf_key_b[32] = {{
 uint8_t script_encryption_key[32];
 
 // Called during static initialization to deobfuscate the key.
+// Volatile accesses prevent Release / LTO optimizers from constant-folding the plaintext key into the binary.
 namespace {{
 struct _KeyDeobfuscator {{
 	_KeyDeobfuscator() {{
+		const volatile uint8_t *key_a = _obf_key_a;
+		const volatile uint8_t *key_b = _obf_key_b;
+		volatile uint8_t *dst = script_encryption_key;
 		for (int i = 0; i < 32; i++) {{
-			uint8_t mask_byte = _obf_key_b[i] ^ ((i * 0x9E + 0x3B) & 0xFF);
-			script_encryption_key[i] = _obf_key_a[i] ^ mask_byte;
+			uint8_t mask_byte = key_b[i] ^ static_cast<uint8_t>((i * 0x9E + 0x3B) & 0xFF);
+			dst[i] = key_a[i] ^ mask_byte;
 		}}
 	}}
 }};

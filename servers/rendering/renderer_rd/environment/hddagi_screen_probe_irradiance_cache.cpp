@@ -57,13 +57,20 @@ bool HDDAGIScreenProbeIrradianceCache::is_supported() {
 	if (rd == nullptr) {
 		return false;
 	}
+	static const RenderingDevice *cached_rd = nullptr;
+	static bool cached_supported = false;
+	if (cached_rd == rd) {
+		return cached_supported;
+	}
 
-	return rd->limit_get(RenderingDevice::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= STORAGE_BUFFER_COUNT &&
+	cached_rd = rd;
+	cached_supported = rd->limit_get(RenderingDevice::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= STORAGE_BUFFER_COUNT &&
 			rd->limit_get(RenderingDevice::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= STORAGE_BUFFER_COUNT &&
 			rd->limit_get(RenderingDevice::LIMIT_MAX_BOUND_UNIFORM_SETS) >= 3u &&
 			rd->limit_get(RenderingDevice::LIMIT_MAX_UNIFORM_BUFFERS_PER_UNIFORM_SET) >= 1u &&
 			rd->limit_get(RenderingDevice::LIMIT_MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE) >= QUERY_UNIFORM_BUFFER_COUNT &&
 			rd->limit_get(RenderingDevice::LIMIT_MAX_UNIFORM_BUFFER_SIZE) >= sizeof(Parameters);
+	return cached_supported;
 }
 
 Error HDDAGIScreenProbeIrradianceCache::prepare_frame(const FrameSettings &p_frame, DispatchInfo &r_dispatch_info) {

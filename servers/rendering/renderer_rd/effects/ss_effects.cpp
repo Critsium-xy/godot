@@ -69,34 +69,6 @@ SSEffects::SSEffects() {
 		for (int i = 0; i < SS_EFFECTS_MAX; i++) {
 			ss_effects.pipelines[i].create_compute_pipeline(ss_effects.downsample_shader.version_get_shader(ss_effects.downsample_shader_version, i));
 		}
-
-		ss_effects.gather_constants_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(SSEffectsGatherConstants));
-		SSEffectsGatherConstants gather_constants;
-
-		const int sub_pass_count = 5;
-		for (int pass = 0; pass < 4; pass++) {
-			for (int subPass = 0; subPass < sub_pass_count; subPass++) {
-				int a = pass;
-
-				int spmap[5]{ 0, 1, 4, 3, 2 };
-				int b = spmap[subPass];
-
-				float ca, sa;
-				float angle0 = (float(a) + float(b) / float(sub_pass_count)) * Math::PI * 0.5f;
-
-				ca = Math::cos(angle0);
-				sa = Math::sin(angle0);
-
-				float scale = 1.0f + (a - 1.5f + (b - (sub_pass_count - 1.0f) * 0.5f) / float(sub_pass_count)) * 0.07f;
-
-				gather_constants.rotation_matrices[pass * 20 + subPass * 4 + 0] = scale * ca;
-				gather_constants.rotation_matrices[pass * 20 + subPass * 4 + 1] = scale * -sa;
-				gather_constants.rotation_matrices[pass * 20 + subPass * 4 + 2] = -scale * sa;
-				gather_constants.rotation_matrices[pass * 20 + subPass * 4 + 3] = -scale * ca;
-			}
-		}
-
-		RD::get_singleton()->buffer_update(ss_effects.gather_constants_buffer, 0, sizeof(SSEffectsGatherConstants), &gather_constants);
 	}
 
 	// Initialize Screen Space Indirect Lighting (SSIL)
@@ -511,7 +483,6 @@ SSEffects::~SSEffects() {
 		ss_effects.downsample_shader.version_free(ss_effects.downsample_shader_version);
 
 		RD::get_singleton()->free_rid(ss_effects.mirror_sampler);
-		RD::get_singleton()->free_rid(ss_effects.gather_constants_buffer);
 	}
 
 	{
@@ -895,12 +866,7 @@ void SSEffects::screen_space_indirect_lighting(Ref<RenderSceneBuffersRD> p_rende
 			u_normal_buffer.binding = 1;
 			u_normal_buffer.append_id(p_normal_buffer);
 
-			RD::Uniform u_gather_constants_buffer;
-			u_gather_constants_buffer.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-			u_gather_constants_buffer.binding = 2;
-			u_gather_constants_buffer.append_id(ss_effects.gather_constants_buffer);
-
-			gather_uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth_texture_view, u_normal_buffer, u_gather_constants_buffer);
+			gather_uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth_texture_view, u_normal_buffer);
 		}
 
 		RID importance_map_uniform_set;
@@ -1277,12 +1243,7 @@ void SSEffects::generate_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, SSAORe
 			u_normal_buffer.binding = 1;
 			u_normal_buffer.append_id(p_normal_buffer);
 
-			RD::Uniform u_gather_constants_buffer;
-			u_gather_constants_buffer.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-			u_gather_constants_buffer.binding = 2;
-			u_gather_constants_buffer.append_id(ss_effects.gather_constants_buffer);
-
-			gather_uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth_texture_view, u_normal_buffer, u_gather_constants_buffer);
+			gather_uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth_texture_view, u_normal_buffer);
 		}
 
 		RID importance_map_uniform_set;

@@ -72,6 +72,14 @@ public:
 					diffuse_radiance_hit_distance != output_diffuse_radiance_hit_distance &&
 					motion_vectors != output_diffuse_radiance_hit_distance;
 		}
+
+		bool operator==(const Resources &p_other) const {
+			return motion_vectors == p_other.motion_vectors &&
+					normal_roughness == p_other.normal_roughness &&
+					view_z == p_other.view_z &&
+					diffuse_radiance_hit_distance == p_other.diffuse_radiance_hit_distance &&
+					output_diffuse_radiance_hit_distance == p_other.output_diffuse_radiance_hit_distance;
+		}
 	};
 
 	struct DebugTextures {
