@@ -378,7 +378,14 @@ void LightStorage::light_set_raytraced_shadow_mode(RID p_light, RSE::LightRayTra
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->raytraced_shadow_mode == p_mode) {
+		return;
+	}
+
 	light->raytraced_shadow_mode = p_mode;
+
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
 }
 
 RSE::LightRayTracedShadowMode LightStorage::light_get_raytraced_shadow_mode(RID p_light) const {

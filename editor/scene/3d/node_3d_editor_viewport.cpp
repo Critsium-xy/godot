@@ -3196,6 +3196,11 @@ void Node3DEditorViewport::_project_settings_changed() {
 
 	const Viewport::AnisotropicFiltering anisotropic_filtering_level = Viewport::AnisotropicFiltering(int(GLOBAL_GET("rendering/textures/default_filters/anisotropic_filtering_level")));
 	viewport->set_anisotropic_filtering_level(anisotropic_filtering_level);
+
+	if (ProjectSettings::get_singleton()->check_changed_settings_in_group("rendering/raytracing") ||
+			ProjectSettings::get_singleton()->check_changed_settings_in_group("rendering/lights_and_shadows")) {
+		surface->queue_redraw();
+	}
 }
 
 static void override_label_colors(Control *p_control) {

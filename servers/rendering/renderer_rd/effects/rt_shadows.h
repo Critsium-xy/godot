@@ -88,8 +88,10 @@ public:
 		uint32_t allocated_layers = 0;
 		uint32_t history_index = 0;
 		uint32_t frame_index = 0;
+		uint32_t warmup_frames = 0;
 		bool history_valid = false;
 		uint64_t prev_lights_hash = 0;
+		uint64_t prev_settings_hash = 0;
 		Projection prev_projections[RendererSceneRender::MAX_RENDER_VIEWS];
 		Transform3D prev_cam_transform;
 	};

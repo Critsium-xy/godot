@@ -75,12 +75,25 @@ public:
 		uint32_t attribute_stride = 0;
 		uint32_t uv_offset = UINT32_MAX;
 		uint32_t color_offset = UINT32_MAX;
+		uint32_t buffer_slot = 0;
+		uint64_t deform_version = 0;
 		bool index_is_16bit = false;
 		bool compressed = false;
+		bool position_compressed = false;
+		bool is_deformed = false;
 		bool is_2d = false;
 		AABB aabb;
 		Vector4 uv_scale;
 		RID material;
+	};
+
+	struct MultiMeshRTData {
+		RID mesh;
+		const float *data = nullptr;
+		uint32_t instance_count = 0;
+		uint32_t stride_floats = 0;
+		uint32_t color_offset_floats = 0;
+		bool uses_colors = false;
 	};
 
 private:
@@ -211,6 +224,7 @@ private:
 			uint32_t current_buffer = 0;
 			uint32_t previous_buffer = 0;
 			uint64_t last_change = 0;
+			uint64_t deform_version = 0;
 
 			Mesh::Surface::Version *versions = nullptr; //allocated on demand
 			uint32_t version_count = 0;
@@ -267,6 +281,7 @@ private:
 		uint32_t custom_data_offset_cache = 0;
 
 		Vector<float> data_cache; //used if individual setting is used
+		Vector<float> rt_buffer_cache; //CoW CPU mirror when set_buffer is used without data_cache (for HWRT TLAS)
 		bool *data_cache_dirty_regions = nullptr;
 		uint32_t data_cache_dirty_region_count = 0;
 		bool *previous_data_cache_dirty_regions = nullptr;
@@ -419,6 +434,8 @@ public:
 	virtual RID mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface) const override;
 
 	bool mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const;
+	bool mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const;
+	bool mesh_instance_has_surface_vertex_buffer(RID p_mesh_instance, uint32_t p_surface_index, RID p_vertex_buffer) const;
 
 	virtual int mesh_get_surface_count(RID p_mesh) const override;
 
@@ -680,7 +697,8 @@ public:
 
 	/* MULTIMESH API */
 
-	bool owns_multimesh(RID p_rid) { return multimesh_owner.owns(p_rid); }
+	bool owns_multimesh(RID p_rid) const { return multimesh_owner.owns(p_rid); }
+	bool multimesh_get_rt_data(RID p_multimesh, MultiMeshRTData &r_data) const;
 
 	virtual RID _multimesh_allocate() override;
 	virtual void _multimesh_initialize(RID p_multimesh) override;

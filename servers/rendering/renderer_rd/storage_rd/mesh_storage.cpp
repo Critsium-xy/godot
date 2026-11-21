@@ -679,6 +679,10 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	r_data.index_count = s->index_count;
 	r_data.index_is_16bit = (s->vertex_count <= 65536 && s->vertex_count > 0);
 	r_data.compressed = (s->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
+	r_data.position_compressed = r_data.compressed;
+	r_data.is_deformed = false;
+	r_data.buffer_slot = 0;
+	r_data.deform_version = 0;
 	r_data.is_2d = (s->format & RSE::ARRAY_FLAG_USE_2D_VERTICES) != 0;
 	r_data.aabb = s->aabb;
 	r_data.uv_scale = s->uv_scale;
@@ -715,6 +719,46 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	r_data.attribute_stride = attrib_stride;
 
 	return true;
+}
+
+bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const {
+	if (!mesh_get_surface_rt_data(p_mesh, p_surface_index, r_data)) {
+		return false;
+	}
+
+	if (!p_mesh_instance.is_valid()) {
+		return true;
+	}
+
+	MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
+	if (!mi || p_surface_index >= mi->surfaces.size()) {
+		return true;
+	}
+
+	const MeshInstance::Surface &mis = mi->surfaces[p_surface_index];
+	uint32_t buf_idx = mis.current_buffer & 1u;
+	if (mis.vertex_buffer[buf_idx].is_valid() && mis.deform_version > 0) {
+		r_data.vertex_buffer = mis.vertex_buffer[buf_idx];
+		r_data.is_deformed = true;
+		r_data.position_compressed = false;
+		r_data.position_stride = r_data.is_2d ? (sizeof(float) * 2) : (sizeof(float) * 3);
+		r_data.buffer_slot = buf_idx;
+		r_data.deform_version = mis.deform_version;
+	}
+
+	return true;
+}
+
+bool MeshStorage::mesh_instance_has_surface_vertex_buffer(RID p_mesh_instance, uint32_t p_surface_index, RID p_vertex_buffer) const {
+	if (!p_mesh_instance.is_valid() || !p_vertex_buffer.is_valid()) {
+		return false;
+	}
+	MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
+	if (!mi || p_surface_index >= mi->surfaces.size()) {
+		return false;
+	}
+	const MeshInstance::Surface &mis = mi->surfaces[p_surface_index];
+	return mis.vertex_buffer[0] == p_vertex_buffer || mis.vertex_buffer[1] == p_vertex_buffer;
 }
 
 void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) {
@@ -1158,7 +1202,12 @@ void MeshStorage::_mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint3
 }
 
 void MeshStorage::_mesh_instance_add_surface_buffer(MeshInstance *mi, Mesh *mesh, MeshInstance::Surface *s, uint32_t p_surface, uint32_t p_buffer_index) {
-	s->vertex_buffer[p_buffer_index] = RD::get_singleton()->vertex_buffer_create(mesh->surfaces[p_surface]->vertex_buffer_size, Vector<uint8_t>(), RD::BUFFER_CREATION_AS_STORAGE_BIT);
+	BitField<RD::BufferCreationBits> creation_bits = RD::BUFFER_CREATION_AS_STORAGE_BIT;
+	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		creation_bits.set_flag(RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+		creation_bits.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
+	}
+	s->vertex_buffer[p_buffer_index] = RD::get_singleton()->vertex_buffer_create(mesh->surfaces[p_surface]->vertex_buffer_size, Vector<uint8_t>(), creation_bits);
 
 	Vector<RD::Uniform> uniforms;
 	{
@@ -1288,6 +1337,7 @@ void MeshStorage::update_mesh_instances() {
 			}
 
 			mi->surfaces[i].last_change = frame;
+			mi->surfaces[i].deform_version++;
 
 			RID mi_surface_uniform_set = mi->surfaces[i].uniform_set[mi->surfaces[i].current_buffer];
 			if (mi_surface_uniform_set.is_null()) {
@@ -1689,6 +1739,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 
 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
 	multimesh->data_cache = Vector<float>();
+	multimesh->rt_buffer_cache = Vector<float>();
 	multimesh->aabb = AABB();
 	multimesh->aabb_dirty = false;
 	multimesh->visible_instances = MIN(multimesh->visible_instances, multimesh->instances);
@@ -1820,6 +1871,7 @@ void MeshStorage::_multimesh_make_local(MultiMesh *multimesh) const {
 		buffer_size *= 2;
 	}
 	multimesh->data_cache.resize(buffer_size);
+	multimesh->rt_buffer_cache = Vector<float>();
 	{
 		float *w = multimesh->data_cache.ptrw();
 
@@ -2253,15 +2305,56 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		float *cache_data = multimesh->data_cache.ptrw();
 		memcpy(cache_data + (multimesh->motion_vectors_current_offset * multimesh->stride_cache), p_buffer.ptr(), p_buffer.size() * sizeof(float));
 		_multimesh_mark_all_dirty(multimesh, true, true); //update AABB
-	} else if (multimesh->mesh.is_valid()) {
-		//if we have a mesh set, we need to re-generate the AABB from the new data
-		const float *data = p_buffer.ptr();
+	} else {
+		if (!multimesh->indirect && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+			multimesh->rt_buffer_cache = p_buffer;
+		}
+		if (multimesh->mesh.is_valid()) {
+			//if we have a mesh set, we need to re-generate the AABB from the new data
+			const float *data = p_buffer.ptr();
 
-		if (multimesh->custom_aabb == AABB()) {
-			_multimesh_re_create_aabb(multimesh, data, multimesh->instances);
-			multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+			if (multimesh->custom_aabb == AABB()) {
+				_multimesh_re_create_aabb(multimesh, data, multimesh->instances);
+				multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+			}
 		}
 	}
+}
+
+bool MeshStorage::multimesh_get_rt_data(RID p_multimesh, MultiMeshRTData &r_data) const {
+	MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+	if (!mm || !mm->mesh.is_valid() || mm->instances <= 0 || mm->indirect || mm->xform_format != RSE::MULTIMESH_TRANSFORM_3D || mm->stride_cache < 12) {
+		return false;
+	}
+
+	uint32_t visible = mm->visible_instances >= 0 ? uint32_t(MIN(mm->visible_instances, mm->instances)) : uint32_t(mm->instances);
+	if (visible == 0) {
+		return false;
+	}
+
+	const float *data_ptr = nullptr;
+	if (!mm->data_cache.is_empty()) {
+		uint32_t offset_floats = mm->motion_vectors_current_offset * mm->stride_cache;
+		if (uint64_t(offset_floats) + uint64_t(visible) * uint64_t(mm->stride_cache) > uint64_t(mm->data_cache.size())) {
+			return false;
+		}
+		data_ptr = mm->data_cache.ptr() + offset_floats;
+	} else if (!mm->rt_buffer_cache.is_empty()) {
+		if (uint64_t(visible) * uint64_t(mm->stride_cache) > uint64_t(mm->rt_buffer_cache.size())) {
+			return false;
+		}
+		data_ptr = mm->rt_buffer_cache.ptr();
+	} else {
+		return false;
+	}
+
+	r_data.mesh = mm->mesh;
+	r_data.data = data_ptr;
+	r_data.instance_count = visible;
+	r_data.stride_floats = mm->stride_cache;
+	r_data.color_offset_floats = mm->color_offset_cache;
+	r_data.uses_colors = mm->uses_colors;
+	return true;
 }
 
 RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {

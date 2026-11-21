@@ -149,6 +149,7 @@ bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_tempor
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.last_frame_valid = false;
 	ss_effects_data.rt_shadows.history_valid = false;
+	ss_effects_data.rt_shadows.warmup_frames = 0;
 	ss_effects_data.rt_shadows_active = false;
 	// JIC, should already have been cleared
 	if (render_buffers) {
@@ -1937,6 +1938,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	uint32_t positional_light_count = 0;
 	uint32_t max_rt_shadow_lights = 0;
 	LocalVector<RendererRD::RTShadowsEffect::LightDesc> rt_shadow_lights;
+	const bool prev_rt_shadows_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_shadows_active : false;
+	const uint64_t prev_rt_lights_hash = rb_data.is_valid() ? rb_data->ss_effects_data.rt_shadows.prev_lights_hash : 0;
 	if (rb_data.is_valid()) {
 		rb_data->ss_effects_data.rt_shadows_active = false;
 	}
@@ -1948,6 +1951,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, max_rt_shadow_lights, max_rt_shadow_lights > 0 ? &rt_shadow_lights : nullptr, rt_default_all_lights);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
+	bool rt_settings_changed = false;
 	if (!rt_shadow_lights.is_empty() && rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr) {
 		RENDER_TIMESTAMP("Ray Traced Shadows");
 		RendererRD::RTShadowsEffect::Settings rt_settings;
@@ -1956,6 +1960,16 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		rt_settings.soft_shadow_samples = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/soft_shadow_samples"), 1, 8);
 		rt_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/shadows/normal_bias"), 0.0005f, 0.05f);
 
+		uint64_t settings_hash = uint64_t(rt_settings.colored_translucent_shadows ? 1 : 0) |
+				(uint64_t(rt_settings.max_translucent_bounces) << 1) |
+				(uint64_t(rt_settings.soft_shadow_samples) << 8) |
+				(uint64_t(Math::round(rt_settings.normal_bias * 100000.0f)) << 16);
+		if (rb_data->ss_effects_data.rt_shadows.prev_settings_hash != settings_hash) {
+			rb_data->ss_effects_data.rt_shadows.prev_settings_hash = settings_hash;
+			rb_data->ss_effects_data.rt_shadows.history_valid = false;
+			rt_settings_changed = true;
+		}
+
 		hwrt_scene->update(p_render_data, rt_settings.colored_translucent_shadows);
 		if (hwrt_scene->is_valid()) {
 			rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings);
@@ -1963,6 +1977,20 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 	} else if (rb_data.is_valid()) {
 		rb_data->ss_effects_data.rt_shadows.history_valid = false;
+	}
+
+	if (rb_data.is_valid()) {
+		const bool rt_mode_changed = (rb_data->ss_effects_data.rt_shadows_active != prev_rt_shadows_active) ||
+				(rb_data->ss_effects_data.rt_shadows_active && (rb_data->ss_effects_data.rt_shadows.prev_lights_hash != prev_rt_lights_hash || rt_settings_changed));
+		if (rt_mode_changed) {
+			// Clear TAA history so toggling RT shadows ON/OFF or switching lights updates 100% immediately even in Editor Low Processor Usage Mode.
+			rb->clear_context(SNAME("taa"));
+			rb_data->ss_effects_data.rt_shadows.warmup_frames = rb_data->ss_effects_data.rt_shadows_active ? 8u : 1u;
+		}
+		if (rb_data->ss_effects_data.rt_shadows.warmup_frames > 0) {
+			rb_data->ss_effects_data.rt_shadows.warmup_frames--;
+			RenderingServerDefault::redraw_request();
+		}
 	}
 
 	p_render_data->directional_light_count = directional_light_count;

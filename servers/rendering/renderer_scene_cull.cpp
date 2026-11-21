@@ -3339,6 +3339,26 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
+	if (scenario) {
+		const bool rt_colored_shadows_now =
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled") &&
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
+		if (!scenario->rt_colored_shadows_initialized) {
+			scenario->rt_colored_shadows_initialized = true;
+			scenario->rt_colored_shadows_cached = rt_colored_shadows_now;
+		} else if (scenario->rt_colored_shadows_cached != rt_colored_shadows_now) {
+			scenario->rt_colored_shadows_cached = rt_colored_shadows_now;
+			for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
+				Instance *ins = E->self();
+				if (ins->base_type == RSE::INSTANCE_MESH || ins->base_type == RSE::INSTANCE_MULTIMESH) {
+					_instance_queue_update(ins, false, true);
+				}
+			}
+			update_dirty_instances();
+		}
+	}
+
 	render_pass++;
 
 	scene_render->set_scene_pass(render_pass);
@@ -3511,6 +3531,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled");
 	const bool rt_default_all_lights = collect_rt_stationary_casters && GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/default_mode") == 1;
+	bool rt_extra_mesh_instances_dirty = false;
 
 	if (p_using_shadows) { //setup shadow maps
 
@@ -3685,12 +3706,16 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 					if (light_uses_rt) {
 						const uint32_t caster_mask = p_visible_layers & RSG::light_storage->light_get_shadow_caster_mask(ins->base);
 						for (Instance *geo_ins : light->geometries) {
-							if (!geo_ins || !geo_ins->visible || geo_ins->base_type != RSE::INSTANCE_MESH || !geo_ins->base_data) {
+							if (!geo_ins || !geo_ins->visible || (geo_ins->base_type != RSE::INSTANCE_MESH && geo_ins->base_type != RSE::INSTANCE_MULTIMESH) || !geo_ins->base_data) {
 								continue;
 							}
 							InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(geo_ins->base_data);
 							if (!geom->can_cast_shadows || !geom->geometry_instance || !(geo_ins->layer_mask & caster_mask)) {
 								continue;
+							}
+							if (geo_ins->mesh_instance.is_valid()) {
+								RSG::mesh_storage->mesh_instance_check_for_update(geo_ins->mesh_instance);
+								rt_extra_mesh_instances_dirty = true;
 							}
 							rt_extra_shadow_casters.push_back(geom->geometry_instance);
 						}
@@ -3698,6 +3723,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 			}
 		}
+	}
+
+	if (rt_extra_mesh_instances_dirty) {
+		RSG::mesh_storage->update_mesh_instances();
 	}
 
 	//render HDDAGI
@@ -4252,7 +4281,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 
 			bool can_cast_shadows = true;
 			bool is_animated = false;
-			const bool rt_colored_shadows = p_instance->base_type == RSE::INSTANCE_MESH &&
+			const bool rt_colored_shadows = (p_instance->base_type == RSE::INSTANCE_MESH || p_instance->base_type == RSE::INSTANCE_MULTIMESH) &&
 					GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
 					GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled") &&
 					GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
@@ -4314,7 +4343,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 								cast_shadows = true;
 
 							} else {
-								if (RSG::material_storage->material_casts_shadows(mat)) {
+								if (RSG::material_storage->material_casts_shadows(mat) || rt_colored_shadows) {
 									cast_shadows = true;
 								}
 								if (RSG::material_storage->material_is_animated(mat)) {

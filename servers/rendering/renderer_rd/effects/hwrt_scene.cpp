@@ -30,6 +30,7 @@
 
 #include "hwrt_scene.h"
 
+#include "core/config/project_settings.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_geometry_instance.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -141,7 +142,7 @@ RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, 
 	geom.vertex_offset = 0;
 	geom.vertex_stride = p_rt_data.position_stride;
 	geom.vertex_count = p_rt_data.vertex_count;
-	geom.vertex_format = p_rt_data.compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
 	if (p_rt_data.index_buffer.is_valid()) {
 		geom.index_buffer = p_rt_data.index_buffer;
 		geom.index_offset = 0;
@@ -170,6 +171,123 @@ RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, 
 	cached->surfaces[p_surface_index] = entry;
 
 	return blas;
+}
+
+RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data) {
+	if (p_rt_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_rt_data.is_2d || !p_rt_data.vertex_buffer.is_valid() || p_rt_data.vertex_count == 0) {
+		return RID();
+	}
+
+	if (p_rt_data.index_buffer.is_valid()) {
+		if (p_rt_data.index_count < 3 || (p_rt_data.index_count % 3) != 0) {
+			return RID();
+		}
+	} else {
+		if (p_rt_data.vertex_count < 3 || (p_rt_data.vertex_count % 3) != 0) {
+			return RID();
+		}
+	}
+
+	RD *rd = RD::get_singleton();
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+
+	CachedDynamicMeshInstance &cached = dynamic_blas_cache[p_mesh_instance];
+	cached.mesh_instance_rid = p_mesh_instance;
+	cached.last_used_frame = frame_counter;
+
+	DynamicSurfaceBLASEntry &surf_entry = cached.surfaces[p_surface_index];
+	DynamicSurfaceBLASEntry::BufferSlot &slot = surf_entry.slots[p_rt_data.buffer_slot & 1u];
+
+	if (slot.blas.is_valid() &&
+			slot.vertex_buffer == p_rt_data.vertex_buffer &&
+			slot.index_buffer == p_rt_data.index_buffer &&
+			slot.vertex_count == p_rt_data.vertex_count &&
+			slot.index_count == p_rt_data.index_count &&
+			slot.format == p_rt_data.format) {
+		if (slot.built_deform_version != p_rt_data.deform_version) {
+			Error err = rd->blas_build(slot.blas);
+			if (err != OK) {
+				return RID();
+			}
+			slot.built_deform_version = p_rt_data.deform_version;
+		}
+		return slot.blas;
+	}
+
+	if (slot.blas.is_valid() && mesh_storage &&
+			mesh_storage->mesh_instance_has_surface_vertex_buffer(p_mesh_instance, p_surface_index, slot.vertex_buffer)) {
+		rd->free_rid(slot.blas);
+	}
+	slot = DynamicSurfaceBLASEntry::BufferSlot();
+
+	RD::AccelerationStructureGeometry geom;
+	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
+	geom.vertex_buffer = p_rt_data.vertex_buffer;
+	geom.vertex_offset = 0;
+	geom.vertex_stride = p_rt_data.position_stride;
+	geom.vertex_count = p_rt_data.vertex_count;
+	geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	if (p_rt_data.index_buffer.is_valid()) {
+		geom.index_buffer = p_rt_data.index_buffer;
+		geom.index_offset = 0;
+		geom.index_count = p_rt_data.index_count;
+	}
+
+	RD::AccelerationStructureGeometry geoms[1] = { geom };
+	RID blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(geoms, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
+	if (!blas.is_valid()) {
+		return RID();
+	}
+
+	Error err = rd->blas_build(blas);
+	if (err != OK) {
+		rd->free_rid(blas);
+		return RID();
+	}
+
+	slot.blas = blas;
+	slot.vertex_buffer = p_rt_data.vertex_buffer;
+	slot.index_buffer = p_rt_data.index_buffer;
+	slot.vertex_count = p_rt_data.vertex_count;
+	slot.index_count = p_rt_data.index_count;
+	slot.format = p_rt_data.format;
+	slot.built_deform_version = p_rt_data.deform_version;
+	return blas;
+}
+
+void HWRTScene::_prune_dynamic_blas_cache() {
+	if (dynamic_blas_cache.is_empty()) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	constexpr uint64_t IDLE_EVICT_FRAMES = 120;
+
+	LocalVector<RID> to_erase;
+	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
+		bool owned = mesh_storage && mesh_storage->owns_mesh_instance(E.key);
+		if (!owned) {
+			// MeshInstance was freed: MeshStorage already freed its vertex_buffers, which auto-freed dependent BLASes in RD.
+			to_erase.push_back(E.key);
+		} else if (frame_counter - E.value.last_used_frame > IDLE_EVICT_FRAMES) {
+			if (rd) {
+				for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+					for (uint32_t b = 0; b < 2; b++) {
+						const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
+						if (slot.blas.is_valid() && mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+							rd->free_rid(slot.blas);
+						}
+					}
+				}
+			}
+			to_erase.push_back(E.key);
+		}
+	}
+
+	for (const RID &rid : to_erase) {
+		dynamic_blas_cache.erase(rid);
+	}
 }
 
 int32_t HWRTScene::_register_frame_texture(RID p_rd_texture) {
@@ -331,6 +449,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	RD *rd = RD::get_singleton();
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
+	frame_counter++;
+	const uint32_t max_multimesh_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_multimesh_instances"), 64, 65536);
 
 	tlas_instances.clear();
 	gpu_instances.clear();
@@ -346,6 +466,63 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		bindless_textures.write[i] = default_white;
 	}
 
+	auto build_base_gpu_instance = [&](const MeshStorage::MeshSurfaceRTData &surf_rt, uint32_t mat_idx) -> HWRTInstanceDataGPU {
+		HWRTInstanceDataGPU gpu_inst;
+		gpu_inst.vertex_address = rd->buffer_get_device_address(surf_rt.vertex_buffer);
+		gpu_inst.attribute_address = surf_rt.attribute_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.attribute_buffer) : 0;
+		gpu_inst.index_address = surf_rt.index_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.index_buffer) : 0;
+		gpu_inst.material_index = mat_idx;
+
+		uint32_t gflags = 0;
+		if (surf_rt.index_buffer.is_valid()) {
+			gflags |= GEOM_FLAG_HAS_INDEX;
+			if (surf_rt.index_is_16bit) {
+				gflags |= GEOM_FLAG_INDEX_16BIT;
+			}
+		}
+		if (surf_rt.compressed) {
+			gflags |= GEOM_FLAG_COMPRESSED;
+		}
+		if (surf_rt.uv_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
+			gflags |= GEOM_FLAG_HAS_UV;
+		}
+		if (surf_rt.color_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
+			gflags |= GEOM_FLAG_HAS_COLOR;
+		}
+		gpu_inst.geometry_flags = gflags;
+		gpu_inst.vertex_stride = surf_rt.position_stride;
+		gpu_inst.attribute_stride = surf_rt.attribute_stride;
+		gpu_inst.uv_offset = surf_rt.uv_offset != UINT32_MAX ? surf_rt.uv_offset : 0;
+		gpu_inst.color_offset = surf_rt.color_offset != UINT32_MAX ? surf_rt.color_offset : 0;
+		gpu_inst.aabb_position[0] = surf_rt.aabb.position.x;
+		gpu_inst.aabb_position[1] = surf_rt.aabb.position.y;
+		gpu_inst.aabb_position[2] = surf_rt.aabb.position.z;
+		gpu_inst.aabb_position[3] = 0.0f;
+		gpu_inst.aabb_size[0] = surf_rt.aabb.size.x;
+		gpu_inst.aabb_size[1] = surf_rt.aabb.size.y;
+		gpu_inst.aabb_size[2] = surf_rt.aabb.size.z;
+		gpu_inst.aabb_size[3] = 0.0f;
+		gpu_inst.uv_scale[0] = surf_rt.uv_scale.x;
+		gpu_inst.uv_scale[1] = surf_rt.uv_scale.y;
+		gpu_inst.uv_scale[2] = surf_rt.uv_scale.z;
+		gpu_inst.uv_scale[3] = surf_rt.uv_scale.w;
+		return gpu_inst;
+	};
+
+	auto build_tlas_instance_flags = [](const MaterialStorage::MaterialRTData &mat_rt, bool cast_double_sided) -> BitField<RD::AccelerationStructureInstanceFlagBits> {
+		BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = 0;
+		if (mat_rt.is_transparent || mat_rt.is_alpha_scissor) {
+			inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_NO_OPAQUE_BIT);
+		} else {
+			inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT);
+		}
+		// Disable triangle face culling for double-sided materials, cast_double_sided_shadows, and thin transparent panes.
+		if (mat_rt.is_double_sided || cast_double_sided || mat_rt.is_transparent) {
+			inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT);
+		}
+		return inst_flags;
+	};
+
 	// Deduplicate geometry instances across all shadow passes, stationary positional-light volumes, and visible instances.
 	HashSet<const RenderGeometryInstance *> seen_instances;
 
@@ -354,125 +531,192 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		if (!ginst || !ginst->data || !ginst->data->cast_shadows) {
 			return;
 		}
-		// Simplified Phase 1: static & dynamic rigid Mesh only (skip MultiMesh, Particles, and skinned MeshInstance for now).
-		if (ginst->data->base_type != RSE::INSTANCE_MESH || ginst->mesh_instance.is_valid()) {
-			return;
-		}
 
-		RID mesh_rid = ginst->data->base;
-		if (!mesh_rid.is_valid() || !mesh_storage->owns_mesh(mesh_rid)) {
-			return;
-		}
+		if (ginst->data->base_type == RSE::INSTANCE_MESH) {
+			RID mesh_rid = ginst->data->base;
+			if (!mesh_rid.is_valid() || !mesh_storage->owns_mesh(mesh_rid)) {
+				return;
+			}
 
-		uint32_t surface_count = 0;
-		const RID *mesh_materials = mesh_storage->mesh_get_surface_count_and_materials(mesh_rid, surface_count);
-		if (!mesh_materials || surface_count == 0) {
-			return;
-		}
+			uint32_t surface_count = 0;
+			const RID *mesh_materials = mesh_storage->mesh_get_surface_count_and_materials(mesh_rid, surface_count);
+			if (!mesh_materials || surface_count == 0) {
+				return;
+			}
 
-		const RID *inst_materials = ginst->data->surface_materials.ptr();
-		const uint32_t inst_mat_count = ginst->data->surface_materials.size();
+			const RID *inst_materials = ginst->data->surface_materials.ptr();
+			const uint32_t inst_mat_count = ginst->data->surface_materials.size();
 
-		for (uint32_t s = 0; s < surface_count; s++) {
-			RID mat_rid = ginst->data->material_override.is_valid()
-					? ginst->data->material_override
-					: ((s < inst_mat_count && inst_materials[s].is_valid()) ? inst_materials[s] : mesh_materials[s]);
+			for (uint32_t s = 0; s < surface_count; s++) {
+				RID mat_rid = ginst->data->material_override.is_valid()
+						? ginst->data->material_override
+						: ((s < inst_mat_count && inst_materials[s].is_valid()) ? inst_materials[s] : mesh_materials[s]);
 
-			MaterialStorage::MaterialRTData mat_rt;
-			uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
+				MaterialStorage::MaterialRTData mat_rt;
+				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
 
-			if (mat_rt.is_transparent) {
-				if (!p_include_translucent_from_visible) {
+				if (mat_rt.is_transparent) {
+					if (!p_include_translucent_from_visible) {
+						continue;
+					}
+				} else if (!mat_rt.casts_shadows) {
 					continue;
 				}
-			} else if (!mat_rt.casts_shadows) {
-				continue;
+
+				MeshStorage::MeshSurfaceRTData surf_rt;
+				if (!mesh_storage->mesh_instance_get_surface_rt_data(ginst->mesh_instance, mesh_rid, s, surf_rt)) {
+					continue;
+				}
+
+				RID blas = surf_rt.is_deformed
+						? _get_or_build_dynamic_surface_blas(ginst->mesh_instance, s, surf_rt)
+						: _get_or_build_surface_blas(mesh_rid, s, surf_rt);
+				if (!blas.is_valid()) {
+					continue;
+				}
+
+				uint32_t inst_idx = gpu_instances.size();
+				// Vulkan instanceCustomIndex is 24-bit.
+				if (inst_idx >= (1u << 24)) {
+					break;
+				}
+
+				gpu_instances.push_back(build_base_gpu_instance(surf_rt, mat_idx));
+
+				RD::AccelerationStructureInstance tlas_inst;
+				if (surf_rt.position_compressed) {
+					Transform3D aabb_xform(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position);
+					tlas_inst.transform = ginst->transform * aabb_xform;
+				} else {
+					tlas_inst.transform = ginst->transform;
+				}
+				tlas_inst.id = inst_idx;
+				tlas_inst.hit_sbt_range = 0;
+				tlas_inst.blas = blas;
+				tlas_inst.flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
+				tlas_inst.mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
+
+				tlas_instances.push_back(tlas_inst);
+			}
+		} else if (ginst->data->base_type == RSE::INSTANCE_MULTIMESH) {
+			RID mm_rid = ginst->data->base;
+			if (!mm_rid.is_valid() || !mesh_storage->owns_multimesh(mm_rid)) {
+				return;
 			}
 
-			MeshStorage::MeshSurfaceRTData surf_rt;
-			if (!mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, surf_rt)) {
-				continue;
+			MeshStorage::MultiMeshRTData mm_rt;
+			if (!mesh_storage->multimesh_get_rt_data(mm_rid, mm_rt)) {
+				return;
 			}
 
-			RID blas = _get_or_build_surface_blas(mesh_rid, s, surf_rt);
-			if (!blas.is_valid()) {
-				continue;
+			RID mesh_rid = mm_rt.mesh;
+			if (!mesh_rid.is_valid() || !mesh_storage->owns_mesh(mesh_rid)) {
+				return;
 			}
 
-			uint32_t inst_idx = gpu_instances.size();
-			// Vulkan instanceCustomIndex is 24-bit.
-			if (inst_idx >= (1u << 24)) {
-				break;
+			uint32_t surface_count = 0;
+			const RID *mesh_materials = mesh_storage->mesh_get_surface_count_and_materials(mesh_rid, surface_count);
+			if (!mesh_materials || surface_count == 0) {
+				return;
 			}
 
-			HWRTInstanceDataGPU gpu_inst;
-			gpu_inst.vertex_address = rd->buffer_get_device_address(surf_rt.vertex_buffer);
-			gpu_inst.attribute_address = surf_rt.attribute_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.attribute_buffer) : 0;
-			gpu_inst.index_address = surf_rt.index_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.index_buffer) : 0;
-			gpu_inst.material_index = mat_idx;
+			const uint32_t count = MIN(mm_rt.instance_count, max_multimesh_instances);
+			if (count == 0) {
+				return;
+			}
 
-			uint32_t gflags = 0;
-			if (surf_rt.index_buffer.is_valid()) {
-				gflags |= GEOM_FLAG_HAS_INDEX;
-				if (surf_rt.index_is_16bit) {
-					gflags |= GEOM_FLAG_INDEX_16BIT;
+			for (uint32_t s = 0; s < surface_count; s++) {
+				RID mat_rid = ginst->data->material_override.is_valid()
+						? ginst->data->material_override
+						: mesh_materials[s];
+
+				MaterialStorage::MaterialRTData mat_rt;
+				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
+
+				if (mat_rt.is_transparent) {
+					if (!p_include_translucent_from_visible) {
+						continue;
+					}
+				} else if (!mat_rt.casts_shadows) {
+					continue;
+				}
+
+				MeshStorage::MeshSurfaceRTData surf_rt;
+				if (!mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, surf_rt)) {
+					continue;
+				}
+
+				RID blas = _get_or_build_surface_blas(mesh_rid, s, surf_rt);
+				if (!blas.is_valid()) {
+					continue;
+				}
+
+				HWRTInstanceDataGPU base_gpu_inst = build_base_gpu_instance(surf_rt, mat_idx);
+				const BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
+				const uint8_t inst_mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
+				const Transform3D aabb_xform = surf_rt.position_compressed
+						? Transform3D(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position)
+						: Transform3D();
+				const bool apply_instance_color = mm_rt.uses_colors && mat_rt.albedo_from_vertex_color;
+
+				for (uint32_t i = 0; i < count; i++) {
+					uint32_t inst_idx = gpu_instances.size();
+					// Vulkan instanceCustomIndex is 24-bit.
+					if (inst_idx >= (1u << 24)) {
+						break;
+					}
+
+					const float *dataptr = mm_rt.data + i * mm_rt.stride_floats;
+					Transform3D mm_xform;
+					mm_xform.basis.rows[0][0] = dataptr[0];
+					mm_xform.basis.rows[0][1] = dataptr[1];
+					mm_xform.basis.rows[0][2] = dataptr[2];
+					mm_xform.origin.x = dataptr[3];
+					mm_xform.basis.rows[1][0] = dataptr[4];
+					mm_xform.basis.rows[1][1] = dataptr[5];
+					mm_xform.basis.rows[1][2] = dataptr[6];
+					mm_xform.origin.y = dataptr[7];
+					mm_xform.basis.rows[2][0] = dataptr[8];
+					mm_xform.basis.rows[2][1] = dataptr[9];
+					mm_xform.basis.rows[2][2] = dataptr[10];
+					mm_xform.origin.z = dataptr[11];
+
+					// Skip uninitialized or zero-scaled hidden MultiMesh slots.
+					if (mm_xform.basis.get_column(0).length_squared() < 1e-12f &&
+							mm_xform.basis.get_column(1).length_squared() < 1e-12f &&
+							mm_xform.basis.get_column(2).length_squared() < 1e-12f) {
+						continue;
+					}
+
+					HWRTInstanceDataGPU gpu_inst = base_gpu_inst;
+					if (apply_instance_color) {
+						const float *colorptr = dataptr + mm_rt.color_offset_floats;
+						Color c(colorptr[0], colorptr[1], colorptr[2], colorptr[3]);
+						if (mat_rt.vertex_color_is_srgb) {
+							c = c.srgb_to_linear();
+						}
+						gpu_inst.instance_color[0] = c.r;
+						gpu_inst.instance_color[1] = c.g;
+						gpu_inst.instance_color[2] = c.b;
+						gpu_inst.instance_color[3] = c.a;
+					}
+					gpu_instances.push_back(gpu_inst);
+
+					RD::AccelerationStructureInstance tlas_inst;
+					if (surf_rt.position_compressed) {
+						tlas_inst.transform = ginst->transform * mm_xform * aabb_xform;
+					} else {
+						tlas_inst.transform = ginst->transform * mm_xform;
+					}
+					tlas_inst.id = inst_idx;
+					tlas_inst.hit_sbt_range = 0;
+					tlas_inst.blas = blas;
+					tlas_inst.flags = inst_flags;
+					tlas_inst.mask = inst_mask;
+
+					tlas_instances.push_back(tlas_inst);
 				}
 			}
-			if (surf_rt.compressed) {
-				gflags |= GEOM_FLAG_COMPRESSED;
-			}
-			if (surf_rt.uv_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
-				gflags |= GEOM_FLAG_HAS_UV;
-			}
-			if (surf_rt.color_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
-				gflags |= GEOM_FLAG_HAS_COLOR;
-			}
-			gpu_inst.geometry_flags = gflags;
-			gpu_inst.vertex_stride = surf_rt.position_stride;
-			gpu_inst.attribute_stride = surf_rt.attribute_stride;
-			gpu_inst.uv_offset = surf_rt.uv_offset != UINT32_MAX ? surf_rt.uv_offset : 0;
-			gpu_inst.color_offset = surf_rt.color_offset != UINT32_MAX ? surf_rt.color_offset : 0;
-			gpu_inst.aabb_position[0] = surf_rt.aabb.position.x;
-			gpu_inst.aabb_position[1] = surf_rt.aabb.position.y;
-			gpu_inst.aabb_position[2] = surf_rt.aabb.position.z;
-			gpu_inst.aabb_position[3] = 0.0f;
-			gpu_inst.aabb_size[0] = surf_rt.aabb.size.x;
-			gpu_inst.aabb_size[1] = surf_rt.aabb.size.y;
-			gpu_inst.aabb_size[2] = surf_rt.aabb.size.z;
-			gpu_inst.aabb_size[3] = 0.0f;
-			gpu_inst.uv_scale[0] = surf_rt.uv_scale.x;
-			gpu_inst.uv_scale[1] = surf_rt.uv_scale.y;
-			gpu_inst.uv_scale[2] = surf_rt.uv_scale.z;
-			gpu_inst.uv_scale[3] = surf_rt.uv_scale.w;
-
-			gpu_instances.push_back(gpu_inst);
-
-			RD::AccelerationStructureInstance tlas_inst;
-			if (surf_rt.compressed) {
-				Transform3D aabb_xform(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position);
-				tlas_inst.transform = ginst->transform * aabb_xform;
-			} else {
-				tlas_inst.transform = ginst->transform;
-			}
-			tlas_inst.id = inst_idx;
-			tlas_inst.hit_sbt_range = 0;
-			tlas_inst.blas = blas;
-
-			BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = 0;
-			if (mat_rt.is_transparent || mat_rt.is_alpha_scissor) {
-				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_NO_OPAQUE_BIT);
-			} else {
-				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT);
-			}
-
-			// Disable triangle face culling for double-sided materials, cast_double_sided_shadows, and thin transparent panes.
-			if (mat_rt.is_double_sided || ginst->data->cast_double_sided_shadows || mat_rt.is_transparent) {
-				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT);
-			}
-			tlas_inst.flags = inst_flags;
-			tlas_inst.mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
-
-			tlas_instances.push_back(tlas_inst);
 		}
 	};
 
@@ -536,6 +780,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	rd->draw_command_begin_label("HWRT Build TLAS");
 	Error err = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()));
 	rd->draw_command_end_label();
+
+	_prune_dynamic_blas_cache();
 
 	tlas_valid = (err == OK);
 }
@@ -628,6 +874,20 @@ void HWRTScene::clear() {
 		}
 	}
 	mesh_blas_cache.clear();
+
+	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
+		if (rd && mesh_storage && mesh_storage->owns_mesh_instance(E.key)) {
+			for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+				for (uint32_t b = 0; b < 2; b++) {
+					const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
+					if (slot.blas.is_valid() && mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+						rd->free_rid(slot.blas);
+					}
+				}
+			}
+		}
+	}
+	dynamic_blas_cache.clear();
 	material_cache.clear();
 }
 

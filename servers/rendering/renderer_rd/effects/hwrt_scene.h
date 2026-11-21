@@ -118,6 +118,28 @@ private:
 
 	HashMap<RID, CachedMesh *> mesh_blas_cache;
 
+	struct DynamicSurfaceBLASEntry {
+		struct BufferSlot {
+			RID blas;
+			RID vertex_buffer;
+			RID index_buffer;
+			uint32_t vertex_count = 0;
+			uint32_t index_count = 0;
+			uint64_t format = 0;
+			uint64_t built_deform_version = 0;
+		};
+		BufferSlot slots[2];
+	};
+
+	struct CachedDynamicMeshInstance {
+		RID mesh_instance_rid;
+		HashMap<uint32_t, DynamicSurfaceBLASEntry> surfaces;
+		uint64_t last_used_frame = 0;
+	};
+
+	HashMap<RID, CachedDynamicMeshInstance> dynamic_blas_cache;
+	uint64_t frame_counter = 0;
+
 	struct CachedMaterial {
 		uint64_t rt_version = 0;
 		MaterialStorage::MaterialRTData data;
@@ -145,6 +167,8 @@ private:
 	static void _mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker);
 
 	RID _get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
+	RID _get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
+	void _prune_dynamic_blas_cache();
 	uint32_t _register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data);
 	int32_t _register_frame_texture(RID p_rd_texture);
 	void _ensure_tlas_capacity(uint32_t p_count);
