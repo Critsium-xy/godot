@@ -640,6 +640,7 @@ void BaseMaterial3D::init_shaders() {
 	shader_names->alpha_hash_scale = "alpha_hash_scale";
 
 	shader_names->alpha_antialiasing_edge = "alpha_antialiasing_edge";
+	shader_names->shadow_transmittance = "shadow_transmittance";
 	shader_names->albedo_texture_size = "albedo_texture_size";
 	shader_names->z_clip_scale = "z_clip_scale";
 	shader_names->fov_override = "fov_override";
@@ -2968,6 +2969,15 @@ float BaseMaterial3D::get_alpha_antialiasing_edge() const {
 	return alpha_antialiasing_edge;
 }
 
+void BaseMaterial3D::set_shadow_transmittance(float p_transmittance) {
+	shadow_transmittance = CLAMP(p_transmittance, 0.0f, 1.0f);
+	_material_set_param(shader_names->shadow_transmittance, shadow_transmittance);
+}
+
+float BaseMaterial3D::get_shadow_transmittance() const {
+	return shadow_transmittance;
+}
+
 void BaseMaterial3D::set_grow(float p_grow) {
 	grow = p_grow;
 	_material_set_param(shader_names->grow, p_grow);
@@ -3553,6 +3563,9 @@ void BaseMaterial3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_alpha_hash_scale", "threshold"), &BaseMaterial3D::set_alpha_hash_scale);
 	ClassDB::bind_method(D_METHOD("get_alpha_hash_scale"), &BaseMaterial3D::get_alpha_hash_scale);
 
+	ClassDB::bind_method(D_METHOD("set_shadow_transmittance", "transmittance"), &BaseMaterial3D::set_shadow_transmittance);
+	ClassDB::bind_method(D_METHOD("get_shadow_transmittance"), &BaseMaterial3D::get_shadow_transmittance);
+
 	ClassDB::bind_method(D_METHOD("set_grow_enabled", "enable"), &BaseMaterial3D::set_grow_enabled);
 	ClassDB::bind_method(D_METHOD("is_grow_enabled"), &BaseMaterial3D::is_grow_enabled);
 
@@ -3619,6 +3632,7 @@ void BaseMaterial3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_hash_scale", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_alpha_hash_scale", "get_alpha_hash_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "alpha_antialiasing_mode", PROPERTY_HINT_ENUM, "Disabled,Alpha Edge Blend,Alpha Edge Clip"), "set_alpha_antialiasing", "get_alpha_antialiasing");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "alpha_antialiasing_edge", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_alpha_antialiasing_edge", "get_alpha_antialiasing_edge");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_transmittance", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_shadow_transmittance", "get_shadow_transmittance");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Mix,Add,Subtract,Multiply,Premultiplied Alpha"), "set_blend_mode", "get_blend_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "cull_mode", PROPERTY_HINT_ENUM, "Back,Front,Disabled"), "set_cull_mode", "get_cull_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth_draw_mode", PROPERTY_HINT_ENUM, "Opaque Only,Always,Never"), "set_depth_draw_mode", "get_depth_draw_mode");
@@ -4009,6 +4023,7 @@ BaseMaterial3D::BaseMaterial3D(bool p_orm) :
 	set_alpha_scissor_threshold(0.5);
 	set_alpha_hash_scale(1.0);
 	set_alpha_antialiasing_edge(0.3);
+	set_shadow_transmittance(1.0);
 
 	set_proximity_fade_distance(1);
 	set_distance_fade_min_distance(0);

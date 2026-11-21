@@ -67,6 +67,8 @@ public:
 	virtual void light_set_max_hddagi_cascade(RID p_light, uint32_t p_cascade) = 0;
 	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) = 0;
 	virtual bool light_get_allow_contact_shadows(RID p_light) const = 0;
+	virtual void light_set_raytraced_shadow_mode(RID p_light, RSE::LightRayTracedShadowMode p_mode) {}
+	virtual RSE::LightRayTracedShadowMode light_get_raytraced_shadow_mode(RID p_light) const { return RSE::LIGHT_RT_SHADOW_AUTO; }
 
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) = 0;
 

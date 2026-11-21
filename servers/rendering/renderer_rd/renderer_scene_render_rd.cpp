@@ -1477,6 +1477,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 		render_data.render_shadows = p_render_shadows;
 		render_data.render_shadow_count = p_render_shadow_count;
+		render_data.rt_extra_shadow_casters = rt_extra_shadow_casters;
 		render_data.render_hddagi_regions = p_render_hddagi_regions;
 		render_data.render_hddagi_region_count = p_render_hddagi_region_count;
 		render_data.hddagi_update_data = p_hddagi_update_data;

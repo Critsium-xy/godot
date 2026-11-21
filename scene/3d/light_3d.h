@@ -68,6 +68,12 @@ public:
 		BAKE_DYNAMIC,
 	};
 
+	enum RayTracedShadowMode {
+		RAYTRACED_SHADOW_AUTO,
+		RAYTRACED_SHADOW_ENABLED,
+		RAYTRACED_SHADOW_DISABLED,
+	};
+
 private:
 	Color color;
 	real_t param[PARAM_MAX] = {};
@@ -88,6 +94,7 @@ private:
 	Color correlated_color = Color(1.0, 1.0, 1.0);
 	float temperature = 6500.0;
 	bool allow_contact_shadows = true;
+	RayTracedShadowMode shadow_raytraced_mode = RAYTRACED_SHADOW_AUTO;
 	// bind helpers
 
 	virtual void owner_changed_notify() override;
@@ -143,6 +150,9 @@ public:
 	void set_allow_contact_shadows(bool p_enable);
 	bool get_allow_contact_shadows() const;
 
+	void set_shadow_raytraced_mode(RayTracedShadowMode p_mode);
+	RayTracedShadowMode get_shadow_raytraced_mode() const;
+
 	void set_bake_mode(BakeMode p_mode);
 	BakeMode get_bake_mode() const;
 
@@ -162,6 +172,7 @@ public:
 
 VARIANT_ENUM_CAST(Light3D::Param);
 VARIANT_ENUM_CAST(Light3D::BakeMode);
+VARIANT_ENUM_CAST(Light3D::RayTracedShadowMode);
 
 class DirectionalLight3D : public Light3D {
 	GDCLASS(DirectionalLight3D, Light3D);

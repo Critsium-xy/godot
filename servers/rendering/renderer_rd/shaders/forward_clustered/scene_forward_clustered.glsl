@@ -2395,7 +2395,12 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				bool use_rt_shadow = false;
+#ifndef USE_VERTEX_LIGHTING
+				use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index != 0xFFFFFFFFu;
+#endif
+
+				if (directional_lights.data[i].shadow_opacity > 0.001 && !use_rt_shadow) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
@@ -2610,6 +2615,11 @@ void fragment_shader(in SceneData scene_data) {
 						shadow = min(shadow, sscs_shadow);
 					}
 				} // shadows
+#ifdef USE_LIGHTMAP
+				else if (use_rt_shadow && shadowmask_mode == LIGHTMAP_SHADOWMASK_MODE_OVERLAY) {
+					shadow = shadowmask;
+				}
+#endif
 
 				if (i < 4) {
 					shadow0 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << (i * 8);
@@ -2728,11 +2738,24 @@ void fragment_shader(in SceneData scene_data) {
 
 			float size_A = sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
+			vec3 dir_light_color = directional_lights.data[i].color * directional_lights.data[i].energy;
+#ifndef SHADOWS_DISABLED
+			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index != 0xFFFFFFFFu && directional_lights.data[i].shadow_opacity > 0.001) {
+#ifdef USE_MULTIVIEW
+				float rt_layer = float(directional_lights.data[i].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+				float rt_layer = float(directional_lights.data[i].rt_shadow_index);
+#endif // USE_MULTIVIEW
+				vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+				dir_light_color *= mix(vec3(1.0), rt_trans, directional_lights.data[i].shadow_opacity);
+			}
+#endif // !SHADOWS_DISABLED
+
 			light_compute(normal, directional_lights.data[i].direction, normalize(view), size_A,
 #ifndef DEBUG_DRAW_PSSM_SPLITS
-					directional_lights.data[i].color * directional_lights.data[i].energy,
+					dir_light_color,
 #else
-					directional_lights.data[i].color * directional_lights.data[i].energy * tint,
+					dir_light_color * tint,
 #endif
 					true, shadow, f0, roughness, metallic, directional_lights.data[i].specular, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED

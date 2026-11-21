@@ -63,6 +63,26 @@ public:
 		INDIRECT_MULTIMESH_COMMAND_STRIDE = 5
 	};
 
+	struct MeshSurfaceRTData {
+		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
+		uint64_t format = 0;
+		RID vertex_buffer;
+		RID attribute_buffer;
+		RID index_buffer;
+		uint32_t vertex_count = 0;
+		uint32_t index_count = 0;
+		uint32_t position_stride = 0;
+		uint32_t attribute_stride = 0;
+		uint32_t uv_offset = UINT32_MAX;
+		uint32_t color_offset = UINT32_MAX;
+		bool index_is_16bit = false;
+		bool compressed = false;
+		bool is_2d = false;
+		AABB aabb;
+		Vector4 uv_scale;
+		RID material;
+	};
+
 private:
 	static MeshStorage *singleton;
 
@@ -397,6 +417,8 @@ public:
 	virtual RID mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surface) const override;
 	virtual RID mesh_surface_get_skin_buffer_rd_rid(RID p_mesh, int p_surface) const override;
 	virtual RID mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface) const override;
+
+	bool mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const;
 
 	virtual int mesh_get_surface_count(RID p_mesh) const override;
 

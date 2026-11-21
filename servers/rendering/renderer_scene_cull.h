@@ -1012,6 +1012,7 @@ public:
 
 	RendererSceneRender::RenderShadowData render_shadow_data[MAX_UPDATE_SHADOWS];
 	uint32_t max_shadows_used = 0;
+	LocalVector<RenderGeometryInstance *> rt_extra_shadow_casters;
 
 	RendererSceneRender::RenderHDDAGIData render_hddagi_data[HDDAGI_MAX_CASCADES * HDDAGI_MAX_REGIONS_PER_CASCADE];
 	RendererSceneRender::RenderHDDAGIUpdateData hddagi_update_data;

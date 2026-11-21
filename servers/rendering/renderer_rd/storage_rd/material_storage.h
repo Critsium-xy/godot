@@ -297,6 +297,7 @@ private:
 		uint32_t shader_id = 0;
 		bool uniform_dirty = false;
 		bool texture_dirty = false;
+		uint64_t rt_version = 1;
 		HashMap<StringName, Variant> params;
 		int32_t priority = 0;
 		RID next_pass;
@@ -529,6 +530,30 @@ public:
 	_FORCE_INLINE_ uint32_t num_materials() const {
 		return material_owner.get_rid_count();
 	}
+
+	struct MaterialRTData {
+		Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Color emission_color = Color(0.0f, 0.0f, 0.0f, 1.0f);
+		float roughness = 1.0f;
+		float metallic = 0.0f;
+		float alpha_scissor_threshold = 0.5f;
+		float shadow_transmittance = 1.0f;
+		Vector3 uv1_scale = Vector3(1.0f, 1.0f, 1.0f);
+		Vector3 uv1_offset = Vector3(0.0f, 0.0f, 0.0f);
+		RID albedo_texture_rd;
+		RID roughness_texture_rd;
+		RID emission_texture_rd;
+		bool is_transparent = false;
+		bool is_alpha_scissor = false;
+		bool is_double_sided = false;
+		bool casts_shadows = true;
+		bool albedo_from_vertex_color = false;
+		bool vertex_color_is_srgb = false;
+		uint64_t rt_version = 0;
+	};
+
+	bool material_get_rt_data(RID p_material, MaterialRTData &r_data) const;
+	uint64_t material_get_rt_version(RID p_material) const;
 };
 
 } // namespace RendererRD

@@ -1,0 +1,639 @@
+/**************************************************************************/
+/*  hwrt_scene.cpp                                                        */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "hwrt_scene.h"
+
+#include "core/templates/hash_set.h"
+#include "servers/rendering/renderer_geometry_instance.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
+
+using namespace RendererRD;
+
+bool HWRTScene::is_supported() {
+	RD *rd = RD::get_singleton();
+	if (!rd) {
+		return false;
+	}
+	return rd->has_feature(RD::SUPPORTS_RAY_QUERY) && rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+}
+
+void HWRTScene::_mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker) {
+	if (p_notification != Dependency::DEPENDENCY_CHANGED_MESH) {
+		return;
+	}
+	CachedMesh *cached = static_cast<CachedMesh *>(p_tracker->userdata);
+	if (!cached || !cached->owner) {
+		return;
+	}
+
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	if (!mesh_storage) {
+		cached->surfaces.clear();
+		return;
+	}
+
+	LocalVector<uint32_t> stale_surfaces;
+	for (const KeyValue<uint32_t, SurfaceBLASEntry> &E : cached->surfaces) {
+		MeshStorage::MeshSurfaceRTData rt_data;
+		if (!mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, E.key, rt_data) ||
+				rt_data.vertex_buffer != E.value.vertex_buffer ||
+				rt_data.index_buffer != E.value.index_buffer ||
+				rt_data.vertex_count != E.value.vertex_count ||
+				rt_data.index_count != E.value.index_count ||
+				rt_data.format != E.value.format) {
+			// When a surface is cleared/removed, MeshStorage frees vertex_buffer first, which auto-frees
+			// the dependent BLAS inside RenderingDevice. Only remove our cache reference here.
+			stale_surfaces.push_back(E.key);
+		}
+	}
+	for (uint32_t surf_idx : stale_surfaces) {
+		cached->surfaces.erase(surf_idx);
+	}
+}
+
+void HWRTScene::_mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker) {
+	CachedMesh *cached = static_cast<CachedMesh *>(p_tracker->userdata);
+	if (!cached || !cached->owner) {
+		return;
+	}
+	HWRTScene *scene = cached->owner;
+	scene->mesh_blas_cache.erase(cached->mesh_rid);
+	// MeshStorage::mesh_free() already freed vertex_buffer/index_buffer, which auto-freed all dependent BLASes in RD.
+	memdelete(cached);
+}
+
+RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data) {
+	if (p_rt_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_rt_data.is_2d || !p_rt_data.vertex_buffer.is_valid() || p_rt_data.vertex_count == 0) {
+		return RID();
+	}
+
+	if (p_rt_data.index_buffer.is_valid()) {
+		if (p_rt_data.index_count < 3 || (p_rt_data.index_count % 3) != 0) {
+			return RID();
+		}
+	} else {
+		if (p_rt_data.vertex_count < 3 || (p_rt_data.vertex_count % 3) != 0) {
+			return RID();
+		}
+	}
+
+	CachedMesh **cached_ptr = mesh_blas_cache.getptr(p_mesh);
+	CachedMesh *cached = cached_ptr ? *cached_ptr : nullptr;
+	if (!cached) {
+		cached = memnew(CachedMesh);
+		cached->mesh_rid = p_mesh;
+		cached->owner = this;
+		cached->dependency_tracker.userdata = cached;
+		cached->dependency_tracker.changed_callback = _mesh_dependency_changed;
+		cached->dependency_tracker.deleted_callback = _mesh_dependency_deleted;
+		cached->dependency_tracker.update_begin();
+		RSG::utilities->base_update_dependency(p_mesh, &cached->dependency_tracker);
+		cached->dependency_tracker.update_end();
+		mesh_blas_cache.insert(p_mesh, cached);
+	}
+
+	SurfaceBLASEntry *existing = cached->surfaces.getptr(p_surface_index);
+	if (existing &&
+			existing->vertex_buffer == p_rt_data.vertex_buffer &&
+			existing->index_buffer == p_rt_data.index_buffer &&
+			existing->vertex_count == p_rt_data.vertex_count &&
+			existing->index_count == p_rt_data.index_count &&
+			existing->format == p_rt_data.format &&
+			existing->blas.is_valid()) {
+		return existing->blas;
+	}
+
+	RD::AccelerationStructureGeometry geom;
+	// Leave OPAQUE_BIT unset at BLAS level and control opaque/non-opaque per TLAS instance via
+	// FORCE_OPAQUE / FORCE_NO_OPAQUE so material overrides share the same BLAS.
+	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
+	geom.vertex_buffer = p_rt_data.vertex_buffer;
+	geom.vertex_offset = 0;
+	geom.vertex_stride = p_rt_data.position_stride;
+	geom.vertex_count = p_rt_data.vertex_count;
+	geom.vertex_format = p_rt_data.compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	if (p_rt_data.index_buffer.is_valid()) {
+		geom.index_buffer = p_rt_data.index_buffer;
+		geom.index_offset = 0;
+		geom.index_count = p_rt_data.index_count;
+	}
+
+	RD::AccelerationStructureGeometry geoms[1] = { geom };
+	RID blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(geoms, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	if (!blas.is_valid()) {
+		return RID();
+	}
+
+	Error err = RD::get_singleton()->blas_build(blas);
+	if (err != OK) {
+		RD::get_singleton()->free_rid(blas);
+		return RID();
+	}
+
+	SurfaceBLASEntry entry;
+	entry.blas = blas;
+	entry.vertex_buffer = p_rt_data.vertex_buffer;
+	entry.index_buffer = p_rt_data.index_buffer;
+	entry.vertex_count = p_rt_data.vertex_count;
+	entry.index_count = p_rt_data.index_count;
+	entry.format = p_rt_data.format;
+	cached->surfaces[p_surface_index] = entry;
+
+	return blas;
+}
+
+int32_t HWRTScene::_register_frame_texture(RID p_rd_texture) {
+	if (!p_rd_texture.is_valid()) {
+		return -1;
+	}
+	int32_t *existing = frame_texture_map.getptr(p_rd_texture);
+	if (existing) {
+		return *existing;
+	}
+	uint32_t next_slot = frame_texture_map.size();
+	if (next_slot >= MAX_BINDLESS_TEXTURES) {
+		return -1;
+	}
+	if (!RD::get_singleton()->texture_is_valid(p_rd_texture)) {
+		return -1;
+	}
+	bindless_textures.write[next_slot] = p_rd_texture;
+	frame_texture_map.insert(p_rd_texture, int32_t(next_slot));
+	return int32_t(next_slot);
+}
+
+uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data) {
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+
+	uint32_t *existing_idx = frame_material_map.getptr(p_material);
+	if (existing_idx) {
+		CachedMaterial *cached = material_cache.getptr(p_material);
+		if (cached) {
+			r_rt_data = cached->data;
+		} else {
+			r_rt_data = MaterialStorage::MaterialRTData();
+		}
+		return *existing_idx;
+	}
+
+	r_rt_data = MaterialStorage::MaterialRTData();
+	if (p_material.is_valid() && material_storage->owns_material(p_material)) {
+		uint64_t version = material_storage->material_get_rt_version(p_material);
+		CachedMaterial *cached = material_cache.getptr(p_material);
+		if (cached && cached->rt_version == version) {
+			r_rt_data = cached->data;
+		} else {
+			material_storage->material_get_rt_data(p_material, r_rt_data);
+			CachedMaterial entry;
+			entry.rt_version = version;
+			entry.data = r_rt_data;
+			material_cache[p_material] = entry;
+		}
+	}
+
+	HWRTMaterialDataGPU gpu_mat;
+	gpu_mat.albedo_color[0] = r_rt_data.albedo_color.r;
+	gpu_mat.albedo_color[1] = r_rt_data.albedo_color.g;
+	gpu_mat.albedo_color[2] = r_rt_data.albedo_color.b;
+	gpu_mat.albedo_color[3] = r_rt_data.albedo_color.a;
+
+	gpu_mat.emission_roughness[0] = r_rt_data.emission_color.r;
+	gpu_mat.emission_roughness[1] = r_rt_data.emission_color.g;
+	gpu_mat.emission_roughness[2] = r_rt_data.emission_color.b;
+	gpu_mat.emission_roughness[3] = r_rt_data.roughness;
+
+	gpu_mat.uv1_scale_metallic[0] = r_rt_data.uv1_scale.x;
+	gpu_mat.uv1_scale_metallic[1] = r_rt_data.uv1_scale.y;
+	gpu_mat.uv1_scale_metallic[2] = r_rt_data.uv1_scale.z;
+	gpu_mat.uv1_scale_metallic[3] = r_rt_data.metallic;
+
+	gpu_mat.uv1_offset_trans[0] = r_rt_data.uv1_offset.x;
+	gpu_mat.uv1_offset_trans[1] = r_rt_data.uv1_offset.y;
+	gpu_mat.uv1_offset_trans[2] = r_rt_data.uv1_offset.z;
+	gpu_mat.uv1_offset_trans[3] = r_rt_data.shadow_transmittance;
+
+	gpu_mat.albedo_tex_index = _register_frame_texture(r_rt_data.albedo_texture_rd);
+	gpu_mat.roughness_tex_index = _register_frame_texture(r_rt_data.roughness_texture_rd);
+	gpu_mat.emission_tex_index = _register_frame_texture(r_rt_data.emission_texture_rd);
+
+	uint32_t flags = 0;
+	if (r_rt_data.is_transparent) {
+		flags |= MAT_FLAG_TRANSPARENT;
+	}
+	if (r_rt_data.is_alpha_scissor) {
+		flags |= MAT_FLAG_ALPHA_SCISSOR;
+	}
+	if (r_rt_data.is_double_sided) {
+		flags |= MAT_FLAG_DOUBLE_SIDED;
+	}
+	if (r_rt_data.albedo_from_vertex_color) {
+		flags |= MAT_FLAG_ALBEDO_FROM_VCOLOR;
+	}
+	if (r_rt_data.vertex_color_is_srgb) {
+		flags |= MAT_FLAG_VCOLOR_SRGB;
+	}
+	gpu_mat.flags = flags;
+	gpu_mat.alpha_scissor_threshold = r_rt_data.alpha_scissor_threshold;
+
+	uint32_t mat_idx = gpu_materials.size();
+	gpu_materials.push_back(gpu_mat);
+	frame_material_map.insert(p_material, mat_idx);
+	return mat_idx;
+}
+
+void HWRTScene::_ensure_tlas_capacity(uint32_t p_count) {
+	uint32_t needed = MAX(p_count, 64u);
+	if (tlas.is_valid() && tlas_capacity >= needed) {
+		return;
+	}
+	if (tlas.is_valid()) {
+		RD::get_singleton()->free_rid(tlas);
+		tlas = RID();
+	}
+	uint32_t new_cap = MAX(256u, tlas_capacity ? tlas_capacity * 2u : 256u);
+	while (new_cap < needed) {
+		new_cap *= 2u;
+	}
+	tlas = RD::get_singleton()->tlas_create(new_cap, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	tlas_capacity = tlas.is_valid() ? new_cap : 0;
+}
+
+void HWRTScene::_ensure_instance_buffer_capacity(uint32_t p_count) {
+	uint32_t needed = MAX(p_count, 1u);
+	if (instance_buffer.is_valid() && instance_buffer_capacity >= needed) {
+		return;
+	}
+	if (instance_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(instance_buffer);
+		instance_buffer = RID();
+	}
+	uint32_t new_cap = MAX(256u, instance_buffer_capacity ? instance_buffer_capacity * 2u : 256u);
+	while (new_cap < needed) {
+		new_cap *= 2u;
+	}
+	instance_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTInstanceDataGPU));
+	instance_buffer_capacity = instance_buffer.is_valid() ? new_cap : 0;
+}
+
+void HWRTScene::_ensure_material_buffer_capacity(uint32_t p_count) {
+	uint32_t needed = MAX(p_count, 1u);
+	if (material_buffer.is_valid() && material_buffer_capacity >= needed) {
+		return;
+	}
+	if (material_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(material_buffer);
+		material_buffer = RID();
+	}
+	uint32_t new_cap = MAX(128u, material_buffer_capacity ? material_buffer_capacity * 2u : 128u);
+	while (new_cap < needed) {
+		new_cap *= 2u;
+	}
+	material_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTMaterialDataGPU));
+	material_buffer_capacity = material_buffer.is_valid() ? new_cap : 0;
+}
+
+void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible) {
+	tlas_valid = false;
+	if (!is_supported() || !p_render_data) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	TextureStorage *texture_storage = TextureStorage::get_singleton();
+
+	tlas_instances.clear();
+	gpu_instances.clear();
+	gpu_materials.clear();
+	frame_texture_map.clear();
+	frame_material_map.clear();
+
+	RID default_white = texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+	if (bindless_textures.size() != int(MAX_BINDLESS_TEXTURES)) {
+		bindless_textures.resize(MAX_BINDLESS_TEXTURES);
+	}
+	for (uint32_t i = 0; i < MAX_BINDLESS_TEXTURES; i++) {
+		bindless_textures.write[i] = default_white;
+	}
+
+	// Deduplicate geometry instances across all shadow passes, stationary positional-light volumes, and visible instances.
+	HashSet<const RenderGeometryInstance *> seen_instances;
+
+	auto add_geometry_instance = [&](const RenderGeometryInstance *p_gi) {
+		const RenderGeometryInstanceBase *ginst = static_cast<const RenderGeometryInstanceBase *>(p_gi);
+		if (!ginst || !ginst->data || !ginst->data->cast_shadows) {
+			return;
+		}
+		// Simplified Phase 1: static & dynamic rigid Mesh only (skip MultiMesh, Particles, and skinned MeshInstance for now).
+		if (ginst->data->base_type != RSE::INSTANCE_MESH || ginst->mesh_instance.is_valid()) {
+			return;
+		}
+
+		RID mesh_rid = ginst->data->base;
+		if (!mesh_rid.is_valid() || !mesh_storage->owns_mesh(mesh_rid)) {
+			return;
+		}
+
+		uint32_t surface_count = 0;
+		const RID *mesh_materials = mesh_storage->mesh_get_surface_count_and_materials(mesh_rid, surface_count);
+		if (!mesh_materials || surface_count == 0) {
+			return;
+		}
+
+		const RID *inst_materials = ginst->data->surface_materials.ptr();
+		const uint32_t inst_mat_count = ginst->data->surface_materials.size();
+
+		for (uint32_t s = 0; s < surface_count; s++) {
+			RID mat_rid = ginst->data->material_override.is_valid()
+					? ginst->data->material_override
+					: ((s < inst_mat_count && inst_materials[s].is_valid()) ? inst_materials[s] : mesh_materials[s]);
+
+			MaterialStorage::MaterialRTData mat_rt;
+			uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
+
+			if (mat_rt.is_transparent) {
+				if (!p_include_translucent_from_visible) {
+					continue;
+				}
+			} else if (!mat_rt.casts_shadows) {
+				continue;
+			}
+
+			MeshStorage::MeshSurfaceRTData surf_rt;
+			if (!mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, surf_rt)) {
+				continue;
+			}
+
+			RID blas = _get_or_build_surface_blas(mesh_rid, s, surf_rt);
+			if (!blas.is_valid()) {
+				continue;
+			}
+
+			uint32_t inst_idx = gpu_instances.size();
+			// Vulkan instanceCustomIndex is 24-bit.
+			if (inst_idx >= (1u << 24)) {
+				break;
+			}
+
+			HWRTInstanceDataGPU gpu_inst;
+			gpu_inst.vertex_address = rd->buffer_get_device_address(surf_rt.vertex_buffer);
+			gpu_inst.attribute_address = surf_rt.attribute_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.attribute_buffer) : 0;
+			gpu_inst.index_address = surf_rt.index_buffer.is_valid() ? rd->buffer_get_device_address(surf_rt.index_buffer) : 0;
+			gpu_inst.material_index = mat_idx;
+
+			uint32_t gflags = 0;
+			if (surf_rt.index_buffer.is_valid()) {
+				gflags |= GEOM_FLAG_HAS_INDEX;
+				if (surf_rt.index_is_16bit) {
+					gflags |= GEOM_FLAG_INDEX_16BIT;
+				}
+			}
+			if (surf_rt.compressed) {
+				gflags |= GEOM_FLAG_COMPRESSED;
+			}
+			if (surf_rt.uv_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
+				gflags |= GEOM_FLAG_HAS_UV;
+			}
+			if (surf_rt.color_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
+				gflags |= GEOM_FLAG_HAS_COLOR;
+			}
+			gpu_inst.geometry_flags = gflags;
+			gpu_inst.vertex_stride = surf_rt.position_stride;
+			gpu_inst.attribute_stride = surf_rt.attribute_stride;
+			gpu_inst.uv_offset = surf_rt.uv_offset != UINT32_MAX ? surf_rt.uv_offset : 0;
+			gpu_inst.color_offset = surf_rt.color_offset != UINT32_MAX ? surf_rt.color_offset : 0;
+			gpu_inst.aabb_position[0] = surf_rt.aabb.position.x;
+			gpu_inst.aabb_position[1] = surf_rt.aabb.position.y;
+			gpu_inst.aabb_position[2] = surf_rt.aabb.position.z;
+			gpu_inst.aabb_position[3] = 0.0f;
+			gpu_inst.aabb_size[0] = surf_rt.aabb.size.x;
+			gpu_inst.aabb_size[1] = surf_rt.aabb.size.y;
+			gpu_inst.aabb_size[2] = surf_rt.aabb.size.z;
+			gpu_inst.aabb_size[3] = 0.0f;
+			gpu_inst.uv_scale[0] = surf_rt.uv_scale.x;
+			gpu_inst.uv_scale[1] = surf_rt.uv_scale.y;
+			gpu_inst.uv_scale[2] = surf_rt.uv_scale.z;
+			gpu_inst.uv_scale[3] = surf_rt.uv_scale.w;
+
+			gpu_instances.push_back(gpu_inst);
+
+			RD::AccelerationStructureInstance tlas_inst;
+			if (surf_rt.compressed) {
+				Transform3D aabb_xform(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position);
+				tlas_inst.transform = ginst->transform * aabb_xform;
+			} else {
+				tlas_inst.transform = ginst->transform;
+			}
+			tlas_inst.id = inst_idx;
+			tlas_inst.hit_sbt_range = 0;
+			tlas_inst.blas = blas;
+
+			BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = 0;
+			if (mat_rt.is_transparent || mat_rt.is_alpha_scissor) {
+				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_NO_OPAQUE_BIT);
+			} else {
+				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT);
+			}
+
+			// Disable triangle face culling for double-sided materials, cast_double_sided_shadows, and thin transparent panes.
+			if (mat_rt.is_double_sided || ginst->data->cast_double_sided_shadows || mat_rt.is_transparent) {
+				inst_flags.set_flag(RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT);
+			}
+			tlas_inst.flags = inst_flags;
+			tlas_inst.mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
+
+			tlas_instances.push_back(tlas_inst);
+		}
+	};
+
+	// 1. Collect all shadow-casting instances across active shadow passes (includes off-screen casters).
+	for (int i = 0; i < p_render_data->render_shadow_count; i++) {
+		const PagedArray<RenderGeometryInstance *> &shadow_instances = p_render_data->render_shadows[i].instances;
+		for (uint32_t j = 0; j < shadow_instances.size(); j++) {
+			const RenderGeometryInstance *gi = shadow_instances[j];
+			if (gi && !seen_instances.has(gi)) {
+				seen_instances.insert(gi);
+				add_geometry_instance(gi);
+			}
+		}
+	}
+
+	// 2. Collect off-screen shadow casters for stationary positional lights (Omni/Spot/Area) whose shadow maps were cached.
+	if (p_render_data->rt_extra_shadow_casters) {
+		const LocalVector<RenderGeometryInstance *> &extra_casters = *p_render_data->rt_extra_shadow_casters;
+		for (uint32_t i = 0; i < extra_casters.size(); i++) {
+			const RenderGeometryInstance *gi = extra_casters[i];
+			if (gi && !seen_instances.has(gi)) {
+				seen_instances.insert(gi);
+				add_geometry_instance(gi);
+			}
+		}
+	}
+
+	// 3. Collect all camera-visible shadow-casting instances (opaque, alpha-scissor, and transparent).
+	if (p_render_data->instances) {
+		const PagedArray<RenderGeometryInstance *> &vis_instances = *p_render_data->instances;
+		for (uint32_t i = 0; i < vis_instances.size(); i++) {
+			const RenderGeometryInstance *gi = vis_instances[i];
+			if (gi && !seen_instances.has(gi)) {
+				seen_instances.insert(gi);
+				add_geometry_instance(gi);
+			}
+		}
+	}
+
+	// Ensure valid GPU buffers even if the scene has zero ray-traceable geometry.
+	if (gpu_materials.is_empty()) {
+		HWRTMaterialDataGPU dummy_mat;
+		gpu_materials.push_back(dummy_mat);
+	}
+	if (gpu_instances.is_empty()) {
+		HWRTInstanceDataGPU dummy_inst;
+		gpu_instances.push_back(dummy_inst);
+	}
+
+	_ensure_instance_buffer_capacity(gpu_instances.size());
+	_ensure_material_buffer_capacity(gpu_materials.size());
+	_ensure_tlas_capacity(tlas_instances.size());
+
+	if (!tlas.is_valid() || !instance_buffer.is_valid() || !material_buffer.is_valid()) {
+		return;
+	}
+
+	rd->buffer_update(instance_buffer, 0, gpu_instances.size() * sizeof(HWRTInstanceDataGPU), gpu_instances.ptr());
+	rd->buffer_update(material_buffer, 0, gpu_materials.size() * sizeof(HWRTMaterialDataGPU), gpu_materials.ptr());
+
+	rd->draw_command_begin_label("HWRT Build TLAS");
+	Error err = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()));
+	rd->draw_command_end_label();
+
+	tlas_valid = (err == OK);
+}
+
+RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
+	ERR_FAIL_COND_V(!is_valid(), RID());
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL_V(uniform_set_cache, RID());
+
+	RID linear_repeat_sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(
+			RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
+			RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+
+	thread_local LocalVector<RD::Uniform> uniforms;
+	uniforms.clear();
+
+	{
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
+		u.binding = 0;
+		u.append_id(tlas);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		u.binding = 1;
+		u.append_id(instance_buffer);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		u.binding = 2;
+		u.append_id(material_buffer);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_SAMPLER;
+		u.binding = 3;
+		u.append_id(linear_repeat_sampler);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 4, bindless_textures);
+		uniforms.push_back(u);
+	}
+
+	return uniform_set_cache->get_cache_vec(p_shader, p_set, uniforms);
+}
+
+void HWRTScene::clear() {
+	RD *rd = RD::get_singleton();
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+
+	if (tlas.is_valid() && rd) {
+		rd->free_rid(tlas);
+		tlas = RID();
+		tlas_capacity = 0;
+	}
+	tlas_valid = false;
+
+	if (instance_buffer.is_valid() && rd) {
+		rd->free_rid(instance_buffer);
+		instance_buffer = RID();
+		instance_buffer_capacity = 0;
+	}
+	if (material_buffer.is_valid() && rd) {
+		rd->free_rid(material_buffer);
+		material_buffer = RID();
+		material_buffer_capacity = 0;
+	}
+
+	for (KeyValue<RID, CachedMesh *> &E : mesh_blas_cache) {
+		CachedMesh *cached = E.value;
+		if (cached) {
+			if (rd && mesh_storage && mesh_storage->owns_mesh(cached->mesh_rid)) {
+				for (const KeyValue<uint32_t, SurfaceBLASEntry> &S : cached->surfaces) {
+					MeshStorage::MeshSurfaceRTData rt_data;
+					if (S.value.blas.is_valid() &&
+							mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, S.key, rt_data) &&
+							rt_data.vertex_buffer == S.value.vertex_buffer &&
+							rt_data.index_buffer == S.value.index_buffer) {
+						rd->free_rid(S.value.blas);
+					}
+				}
+			}
+			memdelete(cached);
+		}
+	}
+	mesh_blas_cache.clear();
+	material_cache.clear();
+}
+
+HWRTScene::HWRTScene() {
+}
+
+HWRTScene::~HWRTScene() {
+	clear();
+}

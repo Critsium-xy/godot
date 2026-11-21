@@ -2542,6 +2542,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("light_set_bake_mode", "light", "bake_mode"), &RenderingServer::light_set_bake_mode);
 	ClassDB::bind_method(D_METHOD("light_set_max_hddagi_cascade", "light", "cascade"), &RenderingServer::light_set_max_hddagi_cascade);
 	ClassDB::bind_method(D_METHOD("light_set_allow_contact_shadows", "light", "enable"), &RenderingServer::light_set_allow_contact_shadows);
+	ClassDB::bind_method(D_METHOD("light_set_raytraced_shadow_mode", "light", "mode"), &RenderingServer::light_set_raytraced_shadow_mode);
 
 	ClassDB::bind_method(D_METHOD("light_omni_set_shadow_mode", "light", "mode"), &RenderingServer::light_omni_set_shadow_mode);
 
@@ -2594,6 +2595,10 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::LIGHT_BAKE_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_BAKE_STATIC);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_BAKE_DYNAMIC);
+
+	BIND_ENUM_CONSTANT(RSE::LIGHT_RT_SHADOW_AUTO);
+	BIND_ENUM_CONSTANT(RSE::LIGHT_RT_SHADOW_ENABLED);
+	BIND_ENUM_CONSTANT(RSE::LIGHT_RT_SHADOW_DISABLED);
 
 	BIND_ENUM_CONSTANT(RSE::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID);
 	BIND_ENUM_CONSTANT(RSE::LIGHT_OMNI_SHADOW_CUBE);
@@ -3700,6 +3705,15 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/lights_and_shadows/contact_shadow/enabled", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/contact_shadow/shadow_length", PROPERTY_HINT_ENUM, "Short (Fast),Medium (Average),Long (Slow)"), 1);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadow/surface_thickness", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
+
+	GLOBAL_DEF("rendering/raytracing/enabled", true);
+	GLOBAL_DEF("rendering/raytracing/shadows/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/default_mode", PROPERTY_HINT_ENUM, "Per-Light (Opt-In),All Shadow Lights"), 0);
+	GLOBAL_DEF("rendering/raytracing/shadows/colored_translucent_shadows", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/max_translucent_bounces", PROPERTY_HINT_RANGE, "1,32,1"), 8);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/soft_shadow_samples", PROPERTY_HINT_RANGE, "1,8,1"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/max_lights", PROPERTY_HINT_RANGE, "1,8,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/shadows/normal_bias", PROPERTY_HINT_RANGE, "0.0005,0.05,0.0005"), 0.004);
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);

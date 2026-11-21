@@ -376,6 +376,14 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
 	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
+	const bool supports_ray_query = RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY);
+	BitField<RD::BufferCreationBits> rt_blas_flags = 0;
+	BitField<RD::BufferCreationBits> rt_bda_flags = 0;
+	if (supports_ray_query) {
+		rt_blas_flags.set_flag(RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+		rt_blas_flags.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
+		rt_bda_flags.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
+	}
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
@@ -391,16 +399,16 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 			Vector<uint8_t> new_vertex_data;
 			new_vertex_data.resize_initialized(new_surface.vertex_data.size() + sizeof(uint16_t) * 2);
 			memcpy(new_vertex_data.ptrw(), new_surface.vertex_data.ptr(), new_surface.vertex_data.size());
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, as_storage_flag | rt_blas_flags);
 			s->vertex_buffer_size = new_vertex_data.size();
 		} else {
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, as_storage_flag | rt_blas_flags);
 			s->vertex_buffer_size = new_surface.vertex_data.size();
 		}
 	}
 
 	if (new_surface.attribute_data.size()) {
-		s->attribute_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.attribute_data.size(), new_surface.attribute_data, requested_storage_flag);
+		s->attribute_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.attribute_data.size(), new_surface.attribute_data, requested_storage_flag | rt_bda_flags);
 		s->attribute_buffer_size = new_surface.attribute_data.size();
 	}
 	if (new_surface.skin_data.size()) {
@@ -417,7 +425,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	if (new_surface.index_count) {
 		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
 
-		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag);
+		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag | rt_blas_flags);
 		s->index_buffer_size = new_surface.index_data.size();
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
@@ -648,6 +656,65 @@ RID MeshStorage::mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface)
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
 	return mesh->surfaces[p_surface]->index_buffer;
+}
+
+bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	if (!mesh || p_surface_index >= mesh->surface_count) {
+		return false;
+	}
+
+	const Mesh::Surface *s = mesh->surfaces[p_surface_index];
+	if (!s || !s->vertex_buffer.is_valid() || s->vertex_count == 0) {
+		return false;
+	}
+
+	r_data = MeshSurfaceRTData();
+	r_data.primitive = s->primitive;
+	r_data.format = s->format;
+	r_data.vertex_buffer = s->vertex_buffer;
+	r_data.attribute_buffer = s->attribute_buffer;
+	r_data.index_buffer = s->index_buffer;
+	r_data.vertex_count = s->vertex_count;
+	r_data.index_count = s->index_count;
+	r_data.index_is_16bit = (s->vertex_count <= 65536 && s->vertex_count > 0);
+	r_data.compressed = (s->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
+	r_data.is_2d = (s->format & RSE::ARRAY_FLAG_USE_2D_VERTICES) != 0;
+	r_data.aabb = s->aabb;
+	r_data.uv_scale = s->uv_scale;
+	r_data.material = s->material;
+
+	if (r_data.is_2d) {
+		r_data.position_stride = sizeof(float) * 2;
+	} else if (r_data.compressed) {
+		r_data.position_stride = sizeof(uint16_t) * 4;
+	} else {
+		r_data.position_stride = sizeof(float) * 3;
+	}
+
+	uint32_t attrib_stride = 0;
+	if (s->format & RSE::ARRAY_FORMAT_COLOR) {
+		r_data.color_offset = attrib_stride;
+		attrib_stride += sizeof(uint32_t);
+	}
+	if (s->format & RSE::ARRAY_FORMAT_TEX_UV) {
+		r_data.uv_offset = attrib_stride;
+		attrib_stride += r_data.compressed ? (sizeof(uint16_t) * 2) : (sizeof(float) * 2);
+	}
+	if (s->format & RSE::ARRAY_FORMAT_TEX_UV2) {
+		attrib_stride += r_data.compressed ? (sizeof(uint16_t) * 2) : (sizeof(float) * 2);
+	}
+	const uint32_t fmt_shift[RSE::ARRAY_CUSTOM_COUNT] = { RSE::ARRAY_FORMAT_CUSTOM0_SHIFT, RSE::ARRAY_FORMAT_CUSTOM1_SHIFT, RSE::ARRAY_FORMAT_CUSTOM2_SHIFT, RSE::ARRAY_FORMAT_CUSTOM3_SHIFT };
+	const uint32_t fmtsize[RSE::ARRAY_CUSTOM_MAX] = { 4, 4, 4, 8, 4, 8, 12, 16 };
+	for (int idx = 0; idx < RSE::ARRAY_CUSTOM_COUNT; idx++) {
+		if (s->format & (1ULL << (RSE::ARRAY_CUSTOM0 + idx))) {
+			uint32_t fmt = (s->format >> fmt_shift[idx]) & RSE::ARRAY_FORMAT_CUSTOM_MASK;
+			attrib_stride += fmtsize[fmt];
+		}
+	}
+	r_data.attribute_stride = attrib_stride;
+
+	return true;
 }
 
 void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) {

@@ -86,6 +86,7 @@ public:
 	/* Shadow data */
 	const RendererSceneRender::RenderShadowData *render_shadows = nullptr;
 	int render_shadow_count = 0;
+	const LocalVector<RenderGeometryInstance *> *rt_extra_shadow_casters = nullptr;
 
 	LocalVector<int> cube_shadows;
 	LocalVector<int> shadows;

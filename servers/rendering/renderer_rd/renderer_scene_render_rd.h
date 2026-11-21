@@ -258,9 +258,17 @@ public:
 	virtual void set_scene_pass(uint64_t p_pass) override {
 		scene_pass = p_pass;
 	}
+	virtual void set_rt_extra_shadow_casters(const LocalVector<RenderGeometryInstance *> *p_casters) override {
+		rt_extra_shadow_casters = p_casters;
+	}
 	_FORCE_INLINE_ uint64_t get_scene_pass() {
 		return scene_pass;
 	}
+
+private:
+	const LocalVector<RenderGeometryInstance *> *rt_extra_shadow_casters = nullptr;
+
+public:
 
 	virtual void screen_space_roughness_limiter_set_active(bool p_enable, float p_amount, float p_limit) override;
 	virtual bool screen_space_roughness_limiter_is_active() const override;

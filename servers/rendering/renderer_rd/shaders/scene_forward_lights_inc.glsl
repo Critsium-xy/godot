@@ -497,10 +497,23 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 	half shadow = half(1.0);
+	vec3 rt_shadow_trans = vec3(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
 	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
-		// there is a shadowmap
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && omni_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(omni_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(omni_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			rt_shadow_trans = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
+		} else
+#endif
+		{
+			// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
 		base_uv_rect.xy += texel_size;
@@ -625,10 +638,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
 		}
+		}
 	}
 #endif
 
-	vec3 color = omni_lights.data[idx].color;
+	vec3 color = omni_lights.data[idx].color * rt_shadow_trans;
 
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth; //no transmittance by default
@@ -807,10 +821,23 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 	half shadow = half(1.0);
+	vec3 rt_shadow_trans = vec3(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
-		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && spot_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(spot_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(spot_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			rt_shadow_trans = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
+		} else
+#endif
+		{
+			vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
 		vec4 v = vec4(vertex + normal_bias, 1.0);
@@ -879,10 +906,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			vec3 shadow_uv = vec3(splane.xy * spot_lights.data[idx].atlas_rect.zw + spot_lights.data[idx].atlas_rect.xy, splane.z);
 			shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
 		}
+		}
 	}
 #endif // SHADOWS_DISABLED
 
-	vec3 color = spot_lights.data[idx].color;
+	vec3 color = spot_lights.data[idx].color * rt_shadow_trans;
 
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth;
@@ -1004,11 +1032,24 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half light_attenuation_raw = saturateHalf(get_omni_attenuation(light_length, area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation));
 	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
 	half shadow = half(1.0);
+	vec3 rt_shadow_trans = vec3(1.0);
 
 #ifndef SHADOWS_DISABLED
 	// Area light shadow.
 	if (light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
-		// there is a shadowmap
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && area_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(area_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(area_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			rt_shadow_trans = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
+		} else
+#endif
+		{
+			// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = area_lights.data[idx].atlas_rect;
 		base_uv_rect.xy += texel_size;
@@ -1120,11 +1161,12 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, area_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, vec2(0), depth, taa_frame_count), half(area_lights.data[idx].shadow_opacity));
 		}
+		}
 	}
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
-	hvec3 color = hvec3(area_lights.data[idx].color);
+	hvec3 color = hvec3(area_lights.data[idx].color * rt_shadow_trans);
 	float max_mipmap = area_lights.data[idx].cone_angle;
 
 	vec3 points[4];

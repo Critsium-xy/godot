@@ -33,6 +33,7 @@
 #include "core/templates/paged_array.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#include "servers/rendering/renderer_rd/effects/rt_shadows.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/storage_rd/forward_id_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -83,6 +84,7 @@ private:
 		RID area_texture;
 		uint64_t version = 0;
 		bool allow_contact_shadows = true;
+		RSE::LightRayTracedShadowMode raytraced_shadow_mode = RSE::LIGHT_RT_SHADOW_AUTO;
 
 		Dependency dependency;
 	};
@@ -155,7 +157,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		uint32_t rt_shadow_index;
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -210,7 +213,7 @@ private:
 		float fade_from;
 		float fade_to;
 		uint32_t sscs_index;
-		uint32_t pad;
+		uint32_t rt_shadow_index;
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];
@@ -518,6 +521,8 @@ public:
 	virtual void light_set_max_hddagi_cascade(RID p_light, uint32_t p_cascade) override;
 	virtual void light_set_allow_contact_shadows(RID p_light, bool p_enable) override;
 	virtual bool light_get_allow_contact_shadows(RID p_light) const override;
+	virtual void light_set_raytraced_shadow_mode(RID p_light, RSE::LightRayTracedShadowMode p_mode) override;
+	virtual RSE::LightRayTracedShadowMode light_get_raytraced_shadow_mode(RID p_light) const override;
 
 	virtual void light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) override;
 
@@ -857,7 +862,7 @@ public:
 		}
 		return false;
 	}
-	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows);
+	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights = 0, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights = nullptr, bool p_rt_default_all_lights = false);
 
 	/* REFLECTION PROBE */
 

@@ -1,0 +1,169 @@
+/**************************************************************************/
+/*  hwrt_scene.h                                                          */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/templates/hash_map.h"
+#include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/rendering_device.h"
+#include "servers/rendering/storage/utilities.h"
+
+class RenderDataRD;
+class RenderGeometryInstance;
+
+namespace RendererRD {
+
+class HWRTScene {
+public:
+	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 256;
+
+	enum MaskBits : uint8_t {
+		MASK_OPAQUE_SHADOW = (1 << 0),
+		MASK_TRANSLUCENT_SHADOW = (1 << 1),
+		MASK_ALL_SHADOW = MASK_OPAQUE_SHADOW | MASK_TRANSLUCENT_SHADOW,
+	};
+
+	enum GeometryFlags : uint32_t {
+		GEOM_FLAG_INDEX_16BIT = (1u << 0),
+		GEOM_FLAG_COMPRESSED = (1u << 1),
+		GEOM_FLAG_HAS_UV = (1u << 2),
+		GEOM_FLAG_HAS_COLOR = (1u << 3),
+		GEOM_FLAG_HAS_INDEX = (1u << 4),
+	};
+
+	enum MaterialFlags : uint32_t {
+		MAT_FLAG_TRANSPARENT = (1u << 0),
+		MAT_FLAG_ALPHA_SCISSOR = (1u << 1),
+		MAT_FLAG_DOUBLE_SIDED = (1u << 2),
+		MAT_FLAG_ALBEDO_FROM_VCOLOR = (1u << 3),
+		MAT_FLAG_VCOLOR_SRGB = (1u << 4),
+	};
+
+	struct HWRTInstanceDataGPU {
+		uint64_t vertex_address = 0;
+		uint64_t attribute_address = 0;
+		uint64_t index_address = 0;
+		uint32_t material_index = 0;
+		uint32_t geometry_flags = 0;
+		uint32_t vertex_stride = 0;
+		uint32_t attribute_stride = 0;
+		uint32_t uv_offset = 0;
+		uint32_t color_offset = 0;
+		float aabb_position[4] = {};
+		float aabb_size[4] = {};
+		float uv_scale[4] = {};
+		float instance_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	};
+	static_assert(sizeof(HWRTInstanceDataGPU) == 112);
+
+	struct HWRTMaterialDataGPU {
+		float albedo_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		float emission_roughness[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		float uv1_scale_metallic[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+		float uv1_offset_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		int32_t albedo_tex_index = -1;
+		int32_t roughness_tex_index = -1;
+		int32_t emission_tex_index = -1;
+		uint32_t flags = 0;
+		float alpha_scissor_threshold = 0.5f;
+		float pad[3] = {};
+	};
+	static_assert(sizeof(HWRTMaterialDataGPU) == 96);
+
+private:
+	struct SurfaceBLASEntry {
+		RID blas;
+		RID vertex_buffer;
+		RID index_buffer;
+		uint32_t vertex_count = 0;
+		uint32_t index_count = 0;
+		uint64_t format = 0;
+	};
+
+	struct CachedMesh {
+		RID mesh_rid;
+		HashMap<uint32_t, SurfaceBLASEntry> surfaces;
+		DependencyTracker dependency_tracker;
+		HWRTScene *owner = nullptr;
+	};
+
+	HashMap<RID, CachedMesh *> mesh_blas_cache;
+
+	struct CachedMaterial {
+		uint64_t rt_version = 0;
+		MaterialStorage::MaterialRTData data;
+	};
+	HashMap<RID, CachedMaterial> material_cache;
+
+	RID tlas;
+	uint32_t tlas_capacity = 0;
+	bool tlas_valid = false;
+
+	RID instance_buffer;
+	uint32_t instance_buffer_capacity = 0;
+
+	RID material_buffer;
+	uint32_t material_buffer_capacity = 0;
+
+	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
+	LocalVector<HWRTInstanceDataGPU> gpu_instances;
+	LocalVector<HWRTMaterialDataGPU> gpu_materials;
+	Vector<RID> bindless_textures;
+	HashMap<RID, int32_t> frame_texture_map;
+	HashMap<RID, uint32_t> frame_material_map;
+
+	static void _mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker);
+	static void _mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker);
+
+	RID _get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
+	uint32_t _register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data);
+	int32_t _register_frame_texture(RID p_rd_texture);
+	void _ensure_tlas_capacity(uint32_t p_count);
+	void _ensure_instance_buffer_capacity(uint32_t p_count);
+	void _ensure_material_buffer_capacity(uint32_t p_count);
+
+public:
+	static bool is_supported();
+
+	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true);
+	bool is_valid() const { return tlas_valid && tlas.is_valid(); }
+
+	RID get_tlas() const { return tlas; }
+	RID get_scene_uniform_set(RID p_shader, uint32_t p_set) const;
+
+	void clear();
+
+	HWRTScene();
+	~HWRTScene();
+};
+
+} // namespace RendererRD

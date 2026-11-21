@@ -2545,6 +2545,7 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	material->shader = shader;
 	material->shader_type = shader->type;
 	material->shader_id = p_shader.get_local_index();
+	material->rt_version++;
 	shader->owners.insert(material);
 
 	if (shader->type == SHADER_TYPE_MAX) {
@@ -2581,6 +2582,7 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
 		material->params[p_param] = p_value;
 	}
+	material->rt_version++;
 
 	if (material->shader && material->shader->data) { //shader is valid
 		bool is_texture = material->shader->data->is_parameter_texture(p_param);
@@ -2800,4 +2802,140 @@ void MaterialStorage::material_set_data_request_function(ShaderType p_shader_typ
 MaterialStorage::MaterialDataRequestFunction MaterialStorage::material_get_data_request_function(ShaderType p_shader_type) {
 	ERR_FAIL_INDEX_V(p_shader_type, SHADER_TYPE_MAX, nullptr);
 	return material_data_request_func[p_shader_type];
+}
+
+uint64_t MaterialStorage::material_get_rt_version(RID p_material) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	if (!material) {
+		return 0;
+	}
+	return material->rt_version;
+}
+
+bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_data) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	if (!material) {
+		return false;
+	}
+
+	r_data = MaterialRTData();
+	r_data.rt_version = material->rt_version;
+
+	static const StringName s_albedo("albedo");
+	static const StringName s_texture_albedo("texture_albedo");
+	static const StringName s_roughness("roughness");
+	static const StringName s_texture_roughness("texture_roughness");
+	static const StringName s_metallic("metallic");
+	static const StringName s_emission("emission");
+	static const StringName s_emission_energy("emission_energy");
+	static const StringName s_texture_emission("texture_emission");
+	static const StringName s_uv1_scale("uv1_scale");
+	static const StringName s_uv1_offset("uv1_offset");
+	static const StringName s_alpha_scissor_threshold("alpha_scissor_threshold");
+	static const StringName s_shadow_transmittance("shadow_transmittance");
+
+	auto get_param = [&](const StringName &p_name) -> Variant {
+		HashMap<StringName, Variant>::ConstIterator E = material->params.find(p_name);
+		if (E) {
+			return E->value;
+		}
+		if (material->shader && material->shader->data) {
+			return material->shader->data->get_default_parameter(p_name);
+		}
+		return Variant();
+	};
+
+	auto resolve_2d_texture_rd = [&](const StringName &p_name, bool p_srgb) -> RID {
+		RID tex_rid;
+		HashMap<StringName, Variant>::ConstIterator E = material->params.find(p_name);
+		if (E && E->value.get_type() == Variant::RID) {
+			tex_rid = E->value;
+		} else if (material->shader) {
+			HashMap<StringName, HashMap<int, RID>>::ConstIterator D = material->shader->default_texture_parameter.find(p_name);
+			if (D && D->value.has(0)) {
+				tex_rid = D->value[0];
+			}
+		}
+		if (tex_rid.is_valid()) {
+			TextureStorage::Texture *tex = TextureStorage::get_singleton()->get_texture(tex_rid);
+			if (tex && tex->rd_type == RD::TEXTURE_TYPE_2D) {
+				RID rd_tex = (p_srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
+				if (rd_tex.is_valid() && RD::get_singleton()->texture_is_valid(rd_tex)) {
+					return rd_tex;
+				}
+			}
+		}
+		return RID();
+	};
+
+	Variant v_albedo = get_param(s_albedo);
+	if (v_albedo.get_type() == Variant::COLOR) {
+		Color c = v_albedo;
+		r_data.albedo_color = c.srgb_to_linear();
+	} else if (v_albedo.get_type() == Variant::VECTOR4) {
+		Vector4 v = v_albedo;
+		Color c(v.x, v.y, v.z, v.w);
+		r_data.albedo_color = c.srgb_to_linear();
+	}
+
+	Variant v_roughness = get_param(s_roughness);
+	if (v_roughness.is_num()) {
+		r_data.roughness = CLAMP(float(v_roughness), 0.0f, 1.0f);
+	}
+
+	Variant v_metallic = get_param(s_metallic);
+	if (v_metallic.is_num()) {
+		r_data.metallic = CLAMP(float(v_metallic), 0.0f, 1.0f);
+	}
+
+	Variant v_emission = get_param(s_emission);
+	float emission_energy = 1.0f;
+	Variant v_emission_energy = get_param(s_emission_energy);
+	if (v_emission_energy.is_num()) {
+		emission_energy = float(v_emission_energy);
+	}
+	if (v_emission.get_type() == Variant::COLOR) {
+		Color e = Color(v_emission).srgb_to_linear();
+		r_data.emission_color = Color(e.r * emission_energy, e.g * emission_energy, e.b * emission_energy, 1.0f);
+	}
+
+	Variant v_uv1_scale = get_param(s_uv1_scale);
+	if (v_uv1_scale.get_type() == Variant::VECTOR3) {
+		r_data.uv1_scale = v_uv1_scale;
+	}
+
+	Variant v_uv1_offset = get_param(s_uv1_offset);
+	if (v_uv1_offset.get_type() == Variant::VECTOR3) {
+		r_data.uv1_offset = v_uv1_offset;
+	}
+
+	Variant v_scissor = get_param(s_alpha_scissor_threshold);
+	if (v_scissor.is_num()) {
+		r_data.alpha_scissor_threshold = CLAMP(float(v_scissor), 0.0f, 1.0f);
+	}
+
+	HashMap<StringName, Variant>::ConstIterator E_trans = material->params.find(s_shadow_transmittance);
+	if (E_trans && E_trans->value.is_num()) {
+		r_data.shadow_transmittance = CLAMP(float(E_trans->value), 0.0f, 1.0f);
+	}
+
+	r_data.albedo_texture_rd = resolve_2d_texture_rd(s_texture_albedo, true);
+	r_data.roughness_texture_rd = resolve_2d_texture_rd(s_texture_roughness, false);
+	r_data.emission_texture_rd = resolve_2d_texture_rd(s_texture_emission, true);
+
+	if (material->shader && material->shader->type == SHADER_TYPE_3D && material->shader->data) {
+		r_data.casts_shadows = material->shader->data->casts_shadows();
+#ifdef FORWARD_RD_ENABLED
+		RendererSceneRenderImplementation::SceneShaderForwardClustered::ShaderData *sd_clustered = dynamic_cast<RendererSceneRenderImplementation::SceneShaderForwardClustered::ShaderData *>(material->shader->data);
+		if (sd_clustered) {
+			r_data.is_transparent = sd_clustered->uses_alpha_pass();
+			r_data.is_alpha_scissor = sd_clustered->uses_alpha_clip && !r_data.is_transparent;
+			r_data.is_double_sided = (sd_clustered->cull_mode == RSE::CULL_MODE_DISABLED);
+			r_data.albedo_from_vertex_color = sd_clustered->code.contains("albedo_tex *= COLOR");
+			r_data.vertex_color_is_srgb = sd_clustered->code.contains("Vertex Color is sRGB");
+		}
+#endif // FORWARD_RD_ENABLED
+	}
+
+	return true;
 }

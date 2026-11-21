@@ -517,6 +517,7 @@ private:
 		StringName alpha_hash_scale;
 
 		StringName alpha_antialiasing_edge;
+		StringName shadow_transmittance;
 		StringName albedo_texture_size;
 		StringName z_clip_scale;
 		StringName fov_override;
@@ -562,6 +563,7 @@ private:
 	float alpha_scissor_threshold = 0.0f;
 	float alpha_hash_scale = 0.0f;
 	float alpha_antialiasing_edge = 0.0f;
+	float shadow_transmittance = 1.0f;
 	bool grow_enabled = false;
 	float ao_light_affect = 0.0f;
 	float grow = 0.0f;
@@ -815,6 +817,9 @@ public:
 
 	void set_alpha_hash_scale(float p_scale);
 	float get_alpha_hash_scale() const;
+
+	void set_shadow_transmittance(float p_transmittance);
+	float get_shadow_transmittance() const;
 
 	void set_on_top_of_alpha();
 

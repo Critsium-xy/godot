@@ -374,6 +374,20 @@ bool LightStorage::light_get_allow_contact_shadows(RID p_light) const {
 	return light->allow_contact_shadows;
 }
 
+void LightStorage::light_set_raytraced_shadow_mode(RID p_light, RSE::LightRayTracedShadowMode p_mode) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->raytraced_shadow_mode = p_mode;
+}
+
+RSE::LightRayTracedShadowMode LightStorage::light_get_raytraced_shadow_mode(RID p_light) const {
+	const Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL_V(light, RSE::LIGHT_RT_SHADOW_AUTO);
+
+	return light->raytraced_shadow_mode;
+}
+
 void LightStorage::light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -726,7 +740,17 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+static _FORCE_INLINE_ bool _light_uses_rt_shadows(RSE::LightRayTracedShadowMode p_mode, bool p_default_all_lights) {
+	if (p_mode == RSE::LIGHT_RT_SHADOW_ENABLED) {
+		return true;
+	}
+	if (p_mode == RSE::LIGHT_RT_SHADOW_DISABLED) {
+		return false;
+	}
+	return p_default_all_lights;
+}
+
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights, bool p_rt_default_all_lights) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -800,8 +824,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
+				light_data.rt_shadow_index = 0xffffffff;
 
-				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
+				float angular_diameter_deg = light->param[RSE::LIGHT_PARAM_SIZE];
+				float angular_diameter = angular_diameter_deg;
 				if (angular_diameter > 0.0) {
 					// I know tan(0) is 0, but let's not risk it with numerical precision.
 					// technically this will keep expanding until reaching the sun, but all we care
@@ -879,6 +905,24 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					float fade_start = light->param[RSE::LIGHT_PARAM_SHADOW_FADE_START];
 					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
+
+					if (p_max_rt_shadow_lights > 0 && r_rt_shadow_lights != nullptr &&
+							_light_uses_rt_shadows(light->raytraced_shadow_mode, p_rt_default_all_lights) &&
+							r_rt_shadow_lights->size() < MIN(p_max_rt_shadow_lights, RTShadowsEffect::MAX_RT_SHADOW_LIGHTS)) {
+						RTShadowsEffect::LightDesc desc;
+						desc.type = RTShadowsEffect::LIGHT_TYPE_DIRECTIONAL;
+						desc.world_pos_or_dir = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();
+						desc.range = 0.0f;
+						desc.radius_or_tan_half_angle = (angular_diameter_deg > 0.0f && light_data.soft_shadow_scale > 0.0f)
+								? Math::tan(Math::deg_to_rad(angular_diameter_deg * 0.5f))
+								: 0.0f;
+						desc.cos_spot_angle = 0.0f;
+						desc.layer_index = r_rt_shadow_lights->size();
+						desc.soft_shadow = desc.radius_or_tan_half_angle > 1e-5f;
+						desc.light_id = light_instance->light.get_id();
+						light_data.rt_shadow_index = desc.layer_index;
+						r_rt_shadow_lights->push_back(desc);
+					}
 				}
 
 				r_directional_light_count++;
@@ -1173,6 +1217,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		}
 
+		light_data.rt_shadow_index = 0xffffffff;
+
 		if (needs_shadow && in_shadow_range) {
 			// fill in the shadow information
 
@@ -1198,6 +1244,37 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.atlas_rect[3] = rect.size.height;
 
 			light_data.soft_shadow_scale = light->param[RSE::LIGHT_PARAM_SHADOW_BLUR];
+
+			if (p_max_rt_shadow_lights > 0 && r_rt_shadow_lights != nullptr &&
+					_light_uses_rt_shadows(light->raytraced_shadow_mode, p_rt_default_all_lights) &&
+					r_rt_shadow_lights->size() < MIN(p_max_rt_shadow_lights, RTShadowsEffect::MAX_RT_SHADOW_LIGHTS)) {
+				RTShadowsEffect::LightDesc desc;
+				desc.world_pos_or_dir = light_transform.origin;
+				desc.world_forward_dir = light_transform.basis.xform(Vector3(0, 0, -1)).normalized();
+				desc.range = radius;
+				desc.cos_spot_angle = light_data.cos_spot_angle;
+				desc.layer_index = r_rt_shadow_lights->size();
+				desc.light_id = light_instance->light.get_id();
+
+				if (type == RSE::LIGHT_OMNI) {
+					desc.type = RTShadowsEffect::LIGHT_TYPE_OMNI;
+					desc.radius_or_tan_half_angle = (size > 0.0f && light_data.soft_shadow_scale > 0.0f) ? size : 0.0f;
+					desc.soft_shadow = desc.radius_or_tan_half_angle > 1e-5f;
+				} else if (type == RSE::LIGHT_SPOT) {
+					desc.type = RTShadowsEffect::LIGHT_TYPE_SPOT;
+					desc.radius_or_tan_half_angle = (size > 0.0f && light_data.soft_shadow_scale > 0.0f) ? size : 0.0f;
+					desc.soft_shadow = desc.radius_or_tan_half_angle > 1e-5f;
+				} else {
+					desc.type = RTShadowsEffect::LIGHT_TYPE_AREA;
+					desc.area_u = light_transform.basis.xform(Vector3(1, 0, 0)).normalized() * (area_size.x * 0.5f);
+					desc.area_v = light_transform.basis.xform(Vector3(0, 1, 0)).normalized() * (area_size.y * 0.5f);
+					desc.radius_or_tan_half_angle = 0.0f;
+					desc.soft_shadow = (area_size.x > 1e-4f || area_size.y > 1e-4f);
+				}
+
+				light_data.rt_shadow_index = desc.layer_index;
+				r_rt_shadow_lights->push_back(desc);
+			}
 
 			if (type == RSE::LIGHT_OMNI) {
 				Transform3D proj = (inverse_transform * light_transform).inverse();

@@ -776,6 +776,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance->set_use_lightmap(RID(), instance->lightmap_uv_scale, instance->lightmap_slice_index);
 				geom->geometry_instance->set_instance_shader_uniforms_offset(instance->instance_uniforms.location());
 				geom->geometry_instance->set_cast_double_sided_shadows(instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_DOUBLE_SIDED);
+				geom->geometry_instance->set_cast_shadows(instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
 				if (instance->lightmap_sh.size() == 9) {
 					geom->geometry_instance->set_lightmap_capture(instance->lightmap_sh.ptr());
 				}
@@ -1380,6 +1381,7 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 		ERR_FAIL_NULL(geom->geometry_instance);
 
 		geom->geometry_instance->set_cast_double_sided_shadows(instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_DOUBLE_SIDED);
+		geom->geometry_instance->set_cast_shadows(instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
 	}
 
 	_instance_queue_update(instance, false, true);
@@ -3504,6 +3506,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	//render shadows
 
 	max_shadows_used = 0;
+	rt_extra_shadow_casters.clear();
+	const bool collect_rt_stationary_casters = p_using_shadows && p_reflection_probe.is_null() &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled");
+	const bool rt_default_all_lights = collect_rt_stationary_casters && GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/default_mode") == 1;
 
 	if (p_using_shadows) { //setup shadow maps
 
@@ -3672,6 +3679,23 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				if (redraw) {
 					light->make_shadow_dirty();
 				}
+				if (collect_rt_stationary_casters && RSG::light_storage->light_has_shadow(ins->base)) {
+					const RSE::LightRayTracedShadowMode rt_mode = RSG::light_storage->light_get_raytraced_shadow_mode(ins->base);
+					const bool light_uses_rt = (rt_mode == RSE::LIGHT_RT_SHADOW_ENABLED) || (rt_mode == RSE::LIGHT_RT_SHADOW_AUTO && rt_default_all_lights);
+					if (light_uses_rt) {
+						const uint32_t caster_mask = p_visible_layers & RSG::light_storage->light_get_shadow_caster_mask(ins->base);
+						for (Instance *geo_ins : light->geometries) {
+							if (!geo_ins || !geo_ins->visible || geo_ins->base_type != RSE::INSTANCE_MESH || !geo_ins->base_data) {
+								continue;
+							}
+							InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(geo_ins->base_data);
+							if (!geom->can_cast_shadows || !geom->geometry_instance || !(geo_ins->layer_mask & caster_mask)) {
+								continue;
+							}
+							rt_extra_shadow_casters.push_back(geom->geometry_instance);
+						}
+					}
+				}
 			}
 		}
 	}
@@ -3735,7 +3759,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");
+	scene_render->set_rt_extra_shadow_casters(rt_extra_shadow_casters.is_empty() ? nullptr : &rt_extra_shadow_casters);
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_hddagi_data, cull.hddagi.region_count, p_window_output_max_value, &hddagi_update_data, r_render_info);
+	scene_render->set_rt_extra_shadow_casters(nullptr);
+	rt_extra_shadow_casters.clear();
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
@@ -4225,6 +4252,10 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 
 			bool can_cast_shadows = true;
 			bool is_animated = false;
+			const bool rt_colored_shadows = p_instance->base_type == RSE::INSTANCE_MESH &&
+					GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+					GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled") &&
+					GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
 
 			p_instance->instance_uniforms.materials_start();
 
@@ -4233,7 +4264,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 			}
 
 			if (p_instance->material_override.is_valid()) {
-				if (!RSG::material_storage->material_casts_shadows(p_instance->material_override)) {
+				if (!RSG::material_storage->material_casts_shadows(p_instance->material_override) && !rt_colored_shadows) {
 					can_cast_shadows = false;
 				}
 				is_animated = RSG::material_storage->material_is_animated(p_instance->material_override);
@@ -4251,7 +4282,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 							if (!mat.is_valid()) {
 								cast_shadows = true;
 							} else {
-								if (RSG::material_storage->material_casts_shadows(mat)) {
+								if (RSG::material_storage->material_casts_shadows(mat) || rt_colored_shadows) {
 									cast_shadows = true;
 								}
 
