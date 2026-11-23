@@ -435,7 +435,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 			for (int i = 0; i < new_surface.lods.size(); i++) {
 				uint32_t indices = new_surface.lods[i].index_data.size() / (is_index_16 ? 2 : 4);
-				s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data);
+				s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data, false, requested_storage_flag | rt_blas_flags);
 				s->lods[i].index_buffer_size = new_surface.lods[i].index_data.size();
 				s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
 				s->lods[i].edge_length = new_surface.lods[i].edge_length;
@@ -658,7 +658,7 @@ RID MeshStorage::mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface)
 	return mesh->surfaces[p_surface]->index_buffer;
 }
 
-bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const {
+bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data, float p_proxy_lod_bias) const {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	if (!mesh || p_surface_index >= mesh->surface_count) {
 		return false;
@@ -677,6 +677,24 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	r_data.index_buffer = s->index_buffer;
 	r_data.vertex_count = s->vertex_count;
 	r_data.index_count = s->index_count;
+	r_data.lod_index = 0;
+	r_data.lod0_index_count = s->index_count;
+
+	// Select a simplified Mesh::Surface::LOD index buffer when RT proxy LOD simplification is requested.
+	// Skip tiny meshes (<= 64 triangles) and prevent collapsing below 12 triangles.
+	if (p_proxy_lod_bias >= 0.0f && s->primitive == RSE::PRIMITIVE_TRIANGLES && s->lod_count > 0 && s->index_count > 192u) {
+		const float clamped_bias = CLAMP(p_proxy_lod_bias, 0.0f, 1.0f);
+		int target_idx = CLAMP((int)Math::round(clamped_bias * float(s->lod_count - 1)), 0, (int)s->lod_count - 1);
+		while (target_idx > 0 && (!s->lods[target_idx].index_buffer.is_valid() || s->lods[target_idx].index_count < 36u || (s->lods[target_idx].index_count % 3u) != 0u)) {
+			target_idx--;
+		}
+		const Mesh::Surface::LOD &lod = s->lods[target_idx];
+		if (lod.index_buffer.is_valid() && lod.index_count >= 36u && (lod.index_count % 3u) == 0u && lod.index_count < s->index_count) {
+			r_data.index_buffer = lod.index_buffer;
+			r_data.index_count = lod.index_count;
+			r_data.lod_index = uint32_t(target_idx + 1);
+		}
+	}
 	r_data.index_is_16bit = (s->vertex_count <= 65536 && s->vertex_count > 0);
 	r_data.compressed = (s->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
 	r_data.position_compressed = r_data.compressed;
@@ -721,8 +739,8 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	return true;
 }
 
-bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data) const {
-	if (!mesh_get_surface_rt_data(p_mesh, p_surface_index, r_data)) {
+bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data, float p_proxy_lod_bias) const {
+	if (!mesh_get_surface_rt_data(p_mesh, p_surface_index, r_data, p_proxy_lod_bias)) {
 		return false;
 	}
 

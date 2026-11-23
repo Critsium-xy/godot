@@ -176,6 +176,7 @@ void RTReflectionsEffect::render(
 		const RID *p_depth_slices,
 		const RID *p_normal_roughness_slices,
 		const RID *p_occluder_depth_slices,
+		const RID *p_ssr_slices,
 		bool p_trace_opaque_only,
 		const Projection *p_projections,
 		const Transform3D &p_cam_transform,
@@ -259,6 +260,7 @@ void RTReflectionsEffect::render(
 			continue;
 		}
 		RID occluder_depth_tex = (p_occluder_depth_slices != nullptr && p_occluder_depth_slices[v].is_valid()) ? p_occluder_depth_slices[v] : RID();
+		RID ssr_tex = (p_settings.hybrid_ssr && p_ssr_slices != nullptr && p_ssr_slices[v].is_valid()) ? p_ssr_slices[v] : RID();
 
 		RID raw_slice = p_render_buffers->get_texture_slice(p_rb_scope, RB_RT_REFLECTIONS_RAW, v, 0);
 		RID hit_dist_slice = p_render_buffers->get_texture_slice(p_rb_scope, RB_RT_REFLECTIONS_HIT_DIST, v, 0);
@@ -332,6 +334,12 @@ void RTReflectionsEffect::render(
 			if (p_trace_opaque_only) {
 				flags |= (1u << 8);
 			}
+			if (ssr_tex.is_valid()) {
+				flags |= (1u << 9);
+				if (p_settings.resolve_ssr) {
+					flags |= (1u << 10);
+				}
+			}
 			ubo.flags = flags;
 			ubo.light_count = light_count;
 
@@ -368,8 +376,9 @@ void RTReflectionsEffect::render(
 			RD::Uniform u_out_dist(RD::UNIFORM_TYPE_IMAGE, 4, hit_dist_slice);
 			RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, trace_ubo);
 			RD::Uniform u_occ_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, occluder_depth_tex.is_valid() ? occluder_depth_tex : default_black_2d }));
+			RD::Uniform u_ssr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, ssr_tex.is_valid() ? ssr_tex : default_black_2d }));
 
-			RID pass_uniform_set = uniform_set_cache->get_cache(trace_shader_rid, 1, u_depth, u_normal, u_radiance, u_out_refl, u_out_dist, u_params, u_occ_depth);
+			RID pass_uniform_set = uniform_set_cache->get_cache(trace_shader_rid, 1, u_depth, u_normal, u_radiance, u_out_refl, u_out_dist, u_params, u_occ_depth, u_ssr);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[trace_mode]);

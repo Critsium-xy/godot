@@ -2247,8 +2247,10 @@ void fragment_shader(in SceneData scene_data) {
 			}
 		}
 
+		bool hybrid_ssr_rt = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_HYBRID_SSR_RT);
+
 #ifdef USE_TRANSPARENT_SSR
-		if (!apply_rt_refl && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_SSR)) {
+		if ((!apply_rt_refl || hybrid_ssr_rt) && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_SSR)) {
 			// Reflections were only traced for the nearest transparent surface on this pixel,
 			// the surfaces behind it keep using reflection probes and the sky.
 #ifdef USE_MULTIVIEW
@@ -2260,9 +2262,20 @@ void fragment_shader(in SceneData scene_data) {
 			apply_ssr = abs(gl_FragCoord.z - transparent_ssr_depth) <= max(gl_FragCoord.z, transparent_ssr_depth) * 1e-5 + 1e-7;
 		}
 #endif // USE_TRANSPARENT_SSR
-		if (apply_rt_refl) {
+		if (apply_rt_refl && !hybrid_ssr_rt) {
 			apply_ssr = false;
 		}
+
+		// In hybrid mode, RT reflections act as the complete off-screen/fallback base and SSR blends on top for crisp on-screen shader detail.
+		if (apply_rt_refl) {
+#ifdef USE_MULTIVIEW
+			vec4 rt_refl = textureLod(sampler2DArray(rt_reflection_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+#else
+			vec4 rt_refl = textureLod(sampler2D(rt_reflection_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+#endif // USE_MULTIVIEW
+			indirect_specular_light = mix(indirect_specular_light, rt_refl.rgb, rt_refl.a);
+		}
+
 		if (apply_ssr) {
 			bool resolve_ssr = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR);
 
@@ -2297,15 +2310,6 @@ void fragment_shader(in SceneData scene_data) {
 
 			// Alpha is premultiplied.
 			indirect_specular_light = indirect_specular_light * (1.0 - ssr.a) + ssr.rgb;
-		}
-
-		if (apply_rt_refl) {
-#ifdef USE_MULTIVIEW
-			vec4 rt_refl = textureLod(sampler2DArray(rt_reflection_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
-#else
-			vec4 rt_refl = textureLod(sampler2D(rt_reflection_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
-#endif // USE_MULTIVIEW
-			indirect_specular_light = mix(indirect_specular_light, rt_refl.rgb, rt_refl.a);
 		}
 	}
 #endif // AMBIENT_LIGHT_DISABLED

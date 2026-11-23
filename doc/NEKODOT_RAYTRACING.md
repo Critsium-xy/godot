@@ -16,10 +16,16 @@
 
 所有开关位于 **Project Settings → Rendering → Raytracing**（需开启 Advanced Settings）：
 
-### 全局总开关
+### 全局总开关与光追代理场景简化（RT Proxy Scene）
 | 设置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `rendering/raytracing/enabled` | `true` | 硬件光追总开关 |
+| `rendering/raytracing/scene/lod_simplification` | `2 (Reflections GI & Distant Shadows)` | 光追代理几何 LOD 简化策略：`0`=全部 LOD0；`1`=仅反射/GI 用 Proxy LOD；`2`=反射/GI 及超距阴影用 Proxy LOD（默认，近处阴影保持精确轮廓）；`3`=全部通道使用 Proxy LOD |
+| `rendering/raytracing/scene/proxy_lod_bias` | `0.5` | Proxy BLAS 在 Godot 网格自带 `Mesh::Surface::LOD` 中的降级强度（`0.0`=最细 LOD，`1.0`=最粗 LOD；小于等于 64 面的简单网格不降级，且保底不低于 12 面） |
+| `rendering/raytracing/scene/shadow_lod0_distance` | `25.0` | 在模式 `2` 下，超过该距离（米）的阴影投射体改用 Proxy LOD 建 BLAS |
+| `rendering/raytracing/scene/min_proxy_size` | `0.25` | 反射/GI 代理场景的最小包围盒对角线尺寸（米），自动剔除细小碎片/装饰物进入反射与 GI（不影响阴影投射；设为 `0.0` 关闭过滤） |
+| `rendering/raytracing/scene/max_dynamic_mesh_distance` | `40.0` | 动态蒙皮/BlendShape 每帧重建变形 BLAS 的最大相机距离（米）；超距后已缓存动态 BLAS 冻结复用，新对象回退至静态 Proxy BLAS，避免远处人群拖垮 BVH 重建 |
+| `rendering/raytracing/scene/max_instances` | `16384` | 单帧 TLAS 实例总数硬上限，防止海量实例化场景超出预算 |
 
 ### 光追阴影（RT Shadows）
 | 设置项 | 默认值 | 说明 |
@@ -43,6 +49,7 @@
 | `rendering/raytracing/reflections/normal_bias` | `0.01` | 反射射线起点法线偏移 |
 | `rendering/raytracing/reflections/half_resolution` | `false` | 半分辨率追踪与降噪（性能优先模式） |
 | `rendering/raytracing/reflections/raytraced_hit_shadows` | `true` | 在反射命中点发射二次硬阴影射线，使阴影呈现在反射画面中 |
+| `rendering/raytracing/reflections/hybrid_ssr` | `false` | 混合 SSR + RT 模式（需在 `Environment` 中同时开启 `ssr_enabled`）：屏幕内 SSR 稳定命中区域直接跳过 RT 射线并保留完整着色结果（含自定义 Shader 颜色），屏幕边缘淡出/屏幕外/背面遮挡处由 RT 反射无缝补洞 |
 
 ---
 
@@ -148,7 +155,24 @@ void fragment() {
 
 ---
 
-## 5. 已知架构边界与注意事项
+## 5. 光追代理场景调试视图（Viewport Debug Draw）
+
+在编辑器 3D 视口左上角 **Perspective → Display Advanced**（或运行时通过 `Viewport.debug_draw`）提供两个专用调试视图，直接向 `HWRTScene` TLAS 发射主相机射线，实时检查反射/GI 所看到的简化代理场景（即使当前关闭了 RT 阴影/反射也可以直接查看）：
+
+1. **`Ray Tracing Scene (Albedo)`**（`Viewport.DEBUG_DRAW_RT_SCENE`）：
+   - 实时显示引擎静态提取后的 RT 材质 Albedo、自发光、半透明叠层，以及 BVH 实际三角面线框。
+   - 适合快速核查：自定义 Shader 的 `albedo` / `texture_albedo` 命名是否生效、哪些细小物体已被 `min_proxy_size` 剔除、以及网格降级后的轮廓精度。
+2. **`Ray Tracing Scene (LOD / Type)`**（`Viewport.DEBUG_DRAW_RT_SCENE_LOD`）：
+   - 按 BLAS 简化与几何类型着色并叠加三角面线框：
+     - **绿色**：已降级的 **Proxy LOD** BLAS（`lod_index > 0`）
+     - **蓝色**：全精度 **LOD 0** 静态 BLAS（无多级 LOD 或 `<= 64` 面简单网格，或关闭了 LOD 简化）
+     - **橙色**：**动态变形 BLAS**（活跃中的蒙皮/BlendShape）
+     - **品红色**：**半透明 / Alpha Scissor** 非不透明光追实例
+     - **深色背景**：未命中 / 已被 `min_proxy_size` 或 `max_distance` 剔除的区域
+
+---
+
+## 6. 已知架构边界与注意事项
 
 1. **几何体支持范围**：
    - 支持静态 `MeshInstance3D`、蒙皮/BlendShape 动态 `MeshInstance3D`（自动每帧更新动态 BLAS）以及 3D `MultiMeshInstance3D`（共享 BLAS + 逐实例变换与颜色）。

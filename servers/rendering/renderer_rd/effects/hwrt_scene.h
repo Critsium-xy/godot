@@ -30,12 +30,18 @@
 
 #pragma once
 
+#include "core/math/projection.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/shaders/effects/hwrt_scene_debug.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/storage/utilities.h"
+
+#define RB_SCOPE_HWRT_DEBUG SNAME("hwrt_debug")
+#define RB_HWRT_DEBUG SNAME("hwrt_debug")
 
 class RenderDataRD;
 class RenderGeometryInstance;
@@ -62,6 +68,8 @@ public:
 		GEOM_FLAG_HAS_COLOR = (1u << 3),
 		GEOM_FLAG_HAS_INDEX = (1u << 4),
 		GEOM_FLAG_POS_COMPRESSED = (1u << 5),
+		GEOM_FLAG_PROXY_LOD = (1u << 6),
+		GEOM_FLAG_DYNAMIC_DEFORM = (1u << 7),
 	};
 
 	enum MaterialFlags : uint32_t {
@@ -104,6 +112,23 @@ public:
 	};
 	static_assert(sizeof(HWRTMaterialDataGPU) == 96);
 
+	enum LODSimplificationMode : int {
+		LOD_SIMPLIFY_OFF = 0,
+		LOD_SIMPLIFY_REFLECTIONS_GI = 1,
+		LOD_SIMPLIFY_REFLECTIONS_GI_DISTANT_SHADOWS = 2,
+		LOD_SIMPLIFY_ALL = 3,
+	};
+
+	struct SceneStats {
+		uint32_t tlas_instances = 0;
+		uint32_t proxy_lod_instances = 0;
+		uint32_t culled_small_instances = 0;
+		uint32_t culled_distance_instances = 0;
+		uint32_t frozen_dynamic_instances = 0;
+		uint64_t lod0_triangles = 0;
+		uint64_t actual_triangles = 0;
+	};
+
 private:
 	struct SurfaceBLASEntry {
 		RID blas;
@@ -111,12 +136,14 @@ private:
 		RID index_buffer;
 		uint32_t vertex_count = 0;
 		uint32_t index_count = 0;
+		uint32_t lod_index = 0;
 		uint64_t format = 0;
 	};
 
 	struct CachedMesh {
 		RID mesh_rid;
-		HashMap<uint32_t, SurfaceBLASEntry> surfaces;
+		// Keyed by (uint64_t(surface_index) << 32) | uint64_t(lod_index) so LOD0 and Proxy LOD BLASes coexist cleanly.
+		HashMap<uint64_t, SurfaceBLASEntry> surfaces;
 		DependencyTracker dependency_tracker;
 		HWRTScene *owner = nullptr;
 	};
@@ -131,6 +158,7 @@ private:
 			RID index_buffer;
 			uint32_t vertex_count = 0;
 			uint32_t index_count = 0;
+			uint32_t lod_index = 0;
 			uint64_t format = 0;
 			uint64_t built_deform_version = 0;
 		};
@@ -139,12 +167,14 @@ private:
 
 	struct CachedDynamicMeshInstance {
 		RID mesh_instance_rid;
-		HashMap<uint32_t, DynamicSurfaceBLASEntry> surfaces;
+		// Keyed by (uint64_t(surface_index) << 32) | uint64_t(lod_index).
+		HashMap<uint64_t, DynamicSurfaceBLASEntry> surfaces;
 		uint64_t last_used_frame = 0;
 	};
 
 	HashMap<RID, CachedDynamicMeshInstance> dynamic_blas_cache;
 	uint64_t frame_counter = 0;
+	SceneStats last_stats;
 
 	struct CachedMaterial {
 		uint64_t rt_version = 0;
@@ -176,14 +206,40 @@ private:
 	static void _mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker);
 	static void _mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker);
 
+	static _FORCE_INLINE_ uint64_t _make_surface_lod_key(uint32_t p_surface_index, uint32_t p_lod_index) {
+		return (uint64_t(p_surface_index) << 32) | uint64_t(p_lod_index);
+	}
+
 	RID _get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
-	RID _get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
+	RID _get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data, bool p_allow_rebuild, bool &r_frozen_reuse);
 	void _prune_caches();
 	uint32_t _register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data);
 	int32_t _register_frame_texture(RID p_rd_texture);
 	void _ensure_tlas_capacity(FrameRingSlot &r_slot, uint32_t p_count);
 	void _ensure_instance_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count);
 	void _ensure_material_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count);
+
+	struct DebugUBO {
+		float inv_projection[16] = {};
+		float cam_transform[16] = {};
+		int32_t screen_size[2] = {};
+		uint32_t mode = 0;
+		uint32_t flags = 0;
+		float max_distance = 200.0f;
+		float pad0 = 0.0f;
+		float pad1 = 0.0f;
+		float pad2 = 0.0f;
+	};
+	static_assert(sizeof(DebugUBO) == 160);
+
+	HwrtSceneDebugShaderRD debug_shader;
+	RID debug_shader_version;
+	RID debug_pipeline;
+	RID debug_ubo;
+	bool debug_initialized = false;
+	Size2i debug_allocated_size;
+
+	void _ensure_debug_initialized();
 
 public:
 	static bool is_supported();
@@ -193,6 +249,8 @@ public:
 
 	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }
 	RID get_scene_uniform_set(RID p_shader, uint32_t p_set) const;
+	const SceneStats &get_last_stats() const { return last_stats; }
+	RID render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_projection, const Transform3D &p_cam_transform, uint32_t p_mode, float p_max_distance);
 
 	void clear();
 

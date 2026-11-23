@@ -3034,6 +3034,8 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_INTERNAL_BUFFER);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBES);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_REFLECTIONS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE_LOD);
 
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_VRS_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_VRS_TEXTURE);
@@ -3712,6 +3714,13 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadow/surface_thickness", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
 
 	GLOBAL_DEF("rendering/raytracing/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/scene/lod_simplification", PROPERTY_HINT_ENUM, "Off (LOD 0),Reflections & GI Only,Reflections GI & Distant Shadows,All RT Passes"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/proxy_lod_bias", PROPERTY_HINT_RANGE, "0.0,1.0,0.05"), 0.5);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/shadow_lod0_distance", PROPERTY_HINT_RANGE, "0.0,200.0,1.0"), 25.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/min_proxy_size", PROPERTY_HINT_RANGE, "0.0,5.0,0.05"), 0.25);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/max_dynamic_mesh_distance", PROPERTY_HINT_RANGE, "0.0,200.0,1.0"), 40.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/scene/max_instances", PROPERTY_HINT_RANGE, "256,131072,256"), 16384);
+
 	GLOBAL_DEF("rendering/raytracing/shadows/enabled", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/default_mode", PROPERTY_HINT_ENUM, "Per-Light (Opt-In),All Shadow Lights"), 0);
 	GLOBAL_DEF("rendering/raytracing/shadows/colored_translucent_shadows", true);
@@ -3728,6 +3737,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/normal_bias", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
 	GLOBAL_DEF("rendering/raytracing/reflections/half_resolution", false);
 	GLOBAL_DEF("rendering/raytracing/reflections/raytraced_hit_shadows", true);
+	GLOBAL_DEF("rendering/raytracing/reflections/hybrid_ssr", false);
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);

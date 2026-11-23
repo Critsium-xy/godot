@@ -3751,11 +3751,18 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	if (collect_rt_reflections) {
 		const float refl_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+		const float min_proxy_size = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/min_proxy_size"), 0.0f, 5.0f);
+		const float min_proxy_size_sq = min_proxy_size * min_proxy_size;
+		const float max_dyn_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/max_dynamic_mesh_distance"), 0.0f, 200.0f);
+		const float max_dyn_dist_sq = max_dyn_dist * max_dyn_dist;
 		const AABB refl_aabb(camera_position - Vector3(refl_dist, refl_dist, refl_dist), Vector3(refl_dist * 2.0f, refl_dist * 2.0f, refl_dist * 2.0f));
 		struct CullRTReflection {
 			LocalVector<RenderGeometryInstance *> *out = nullptr;
 			uint32_t visible_layers = 0;
 			bool *mesh_dirty = nullptr;
+			Vector3 cam_pos;
+			float min_size_sq = 0.0f;
+			float max_dyn_dist_sq = 0.0f;
 			_FORCE_INLINE_ bool operator()(void *p_data) {
 				Instance *geo_ins = (Instance *)p_data;
 				if (!geo_ins || !geo_ins->visible ||
@@ -3763,13 +3770,19 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 						!geo_ins->base_data || !(geo_ins->layer_mask & visible_layers)) {
 					return false;
 				}
+				if (min_size_sq > 0.0f && geo_ins->base_type == RSE::INSTANCE_MESH && geo_ins->transformed_aabb.size.length_squared() < min_size_sq) {
+					return false;
+				}
 				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(geo_ins->base_data);
 				if (!geom->geometry_instance) {
 					return false;
 				}
-				if (geo_ins->mesh_instance.is_valid()) {
-					RSG::mesh_storage->mesh_instance_check_for_update(geo_ins->mesh_instance);
-					*mesh_dirty = true;
+				if (geo_ins->mesh_instance.is_valid() && max_dyn_dist_sq > 0.0f) {
+					Vector3 closest = cam_pos.clamp(geo_ins->transformed_aabb.position, geo_ins->transformed_aabb.position + geo_ins->transformed_aabb.size);
+					if (closest.distance_squared_to(cam_pos) <= max_dyn_dist_sq) {
+						RSG::mesh_storage->mesh_instance_check_for_update(geo_ins->mesh_instance);
+						*mesh_dirty = true;
+					}
 				}
 				out->push_back(geom->geometry_instance);
 				return false;
@@ -3779,6 +3792,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_refl.out = &rt_extra_reflection_instances;
 		cull_refl.visible_layers = p_visible_layers;
 		cull_refl.mesh_dirty = &rt_extra_mesh_instances_dirty;
+		cull_refl.cam_pos = camera_position;
+		cull_refl.min_size_sq = min_proxy_size_sq;
+		cull_refl.max_dyn_dist_sq = max_dyn_dist_sq;
 		scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(refl_aabb, cull_refl);
 	}
 

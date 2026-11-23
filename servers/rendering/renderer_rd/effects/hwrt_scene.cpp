@@ -63,22 +63,22 @@ void HWRTScene::_mesh_dependency_changed(Dependency::DependencyChangedNotificati
 		return;
 	}
 
-	LocalVector<uint32_t> stale_surfaces;
-	for (const KeyValue<uint32_t, SurfaceBLASEntry> &E : cached->surfaces) {
+	LocalVector<uint64_t> stale_surfaces;
+	for (const KeyValue<uint64_t, SurfaceBLASEntry> &E : cached->surfaces) {
+		uint32_t surf_idx = uint32_t(E.key >> 32);
 		MeshStorage::MeshSurfaceRTData rt_data;
-		if (!mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, E.key, rt_data) ||
+		if (!mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, surf_idx, rt_data) ||
 				rt_data.vertex_buffer != E.value.vertex_buffer ||
-				rt_data.index_buffer != E.value.index_buffer ||
 				rt_data.vertex_count != E.value.vertex_count ||
-				rt_data.index_count != E.value.index_count ||
-				rt_data.format != E.value.format) {
+				rt_data.format != E.value.format ||
+				(E.value.lod_index == 0 && (rt_data.index_buffer != E.value.index_buffer || rt_data.index_count != E.value.index_count))) {
 			// When a surface is cleared/removed, MeshStorage frees vertex_buffer first, which auto-frees
 			// the dependent BLAS inside RenderingDevice. Only remove our cache reference here.
 			stale_surfaces.push_back(E.key);
 		}
 	}
-	for (uint32_t surf_idx : stale_surfaces) {
-		cached->surfaces.erase(surf_idx);
+	for (uint64_t surf_key : stale_surfaces) {
+		cached->surfaces.erase(surf_key);
 	}
 }
 
@@ -123,12 +123,14 @@ RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, 
 		mesh_blas_cache.insert(p_mesh, cached);
 	}
 
-	SurfaceBLASEntry *existing = cached->surfaces.getptr(p_surface_index);
+	const uint64_t surf_lod_key = _make_surface_lod_key(p_surface_index, p_rt_data.lod_index);
+	SurfaceBLASEntry *existing = cached->surfaces.getptr(surf_lod_key);
 	if (existing &&
 			existing->vertex_buffer == p_rt_data.vertex_buffer &&
 			existing->index_buffer == p_rt_data.index_buffer &&
 			existing->vertex_count == p_rt_data.vertex_count &&
 			existing->index_count == p_rt_data.index_count &&
+			existing->lod_index == p_rt_data.lod_index &&
 			existing->format == p_rt_data.format &&
 			existing->blas.is_valid()) {
 		return existing->blas;
@@ -167,13 +169,15 @@ RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, 
 	entry.index_buffer = p_rt_data.index_buffer;
 	entry.vertex_count = p_rt_data.vertex_count;
 	entry.index_count = p_rt_data.index_count;
+	entry.lod_index = p_rt_data.lod_index;
 	entry.format = p_rt_data.format;
-	cached->surfaces[p_surface_index] = entry;
+	cached->surfaces[surf_lod_key] = entry;
 
 	return blas;
 }
 
-RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data) {
+RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data, bool p_allow_rebuild, bool &r_frozen_reuse) {
+	r_frozen_reuse = false;
 	if (p_rt_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_rt_data.is_2d || !p_rt_data.vertex_buffer.is_valid() || p_rt_data.vertex_count == 0) {
 		return RID();
 	}
@@ -190,12 +194,36 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 
 	RD *rd = RD::get_singleton();
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	const uint64_t surf_lod_key = _make_surface_lod_key(p_surface_index, p_rt_data.lod_index);
+
+	if (!p_allow_rebuild) {
+		// Beyond max_dynamic_mesh_distance: reuse an already-built dynamic BLAS without rebuilding it.
+		CachedDynamicMeshInstance *existing_mi = dynamic_blas_cache.getptr(p_mesh_instance);
+		if (existing_mi) {
+			existing_mi->last_used_frame = frame_counter;
+			DynamicSurfaceBLASEntry *existing_surf = existing_mi->surfaces.getptr(surf_lod_key);
+			if (existing_surf) {
+				const DynamicSurfaceBLASEntry::BufferSlot &slot = existing_surf->slots[p_rt_data.buffer_slot & 1u];
+				if (slot.blas[slot.active_blas].is_valid() &&
+						slot.vertex_buffer == p_rt_data.vertex_buffer &&
+						slot.index_buffer == p_rt_data.index_buffer &&
+						slot.vertex_count == p_rt_data.vertex_count &&
+						slot.index_count == p_rt_data.index_count &&
+						slot.lod_index == p_rt_data.lod_index &&
+						slot.format == p_rt_data.format) {
+					r_frozen_reuse = true;
+					return slot.blas[slot.active_blas];
+				}
+			}
+		}
+		return RID();
+	}
 
 	CachedDynamicMeshInstance &cached = dynamic_blas_cache[p_mesh_instance];
 	cached.mesh_instance_rid = p_mesh_instance;
 	cached.last_used_frame = frame_counter;
 
-	DynamicSurfaceBLASEntry &surf_entry = cached.surfaces[p_surface_index];
+	DynamicSurfaceBLASEntry &surf_entry = cached.surfaces[surf_lod_key];
 	DynamicSurfaceBLASEntry::BufferSlot &slot = surf_entry.slots[p_rt_data.buffer_slot & 1u];
 
 	if (slot.blas[0].is_valid() &&
@@ -203,6 +231,7 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 			slot.index_buffer == p_rt_data.index_buffer &&
 			slot.vertex_count == p_rt_data.vertex_count &&
 			slot.index_count == p_rt_data.index_count &&
+			slot.lod_index == p_rt_data.lod_index &&
 			slot.format == p_rt_data.format) {
 		if (slot.built_deform_version != p_rt_data.deform_version) {
 			// Ping-pong between 2 BLAS instances so we never rebuild a BLAS in place while an earlier
@@ -277,6 +306,7 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 	slot.index_buffer = p_rt_data.index_buffer;
 	slot.vertex_count = p_rt_data.vertex_count;
 	slot.index_count = p_rt_data.index_count;
+	slot.lod_index = p_rt_data.lod_index;
 	slot.format = p_rt_data.format;
 	slot.built_deform_version = p_rt_data.deform_version;
 	return blas;
@@ -298,10 +328,11 @@ void HWRTScene::_prune_caches() {
 				to_erase.push_back(E.key);
 			} else if (frame_counter - E.value.last_used_frame > IDLE_EVICT_FRAMES) {
 				if (rd) {
-					for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+					for (const KeyValue<uint64_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+						uint32_t surf_idx = uint32_t(S.key >> 32);
 						for (uint32_t b = 0; b < 2; b++) {
 							const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
-							if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+							if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, surf_idx, slot.vertex_buffer)) {
 								for (uint32_t k = 0; k < 2; k++) {
 									if (slot.blas[k].is_valid()) {
 										rd->free_rid(slot.blas[k]);
@@ -507,7 +538,18 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	// Advance ring slot so multiple Editor viewports or in-flight GPU frames never clobber each other's TLAS/SSBOs.
 	current_ring_slot = (current_ring_slot + 1u) % FRAME_RING_SLOTS;
 	FrameRingSlot &ring = ring_slots[current_ring_slot];
+
+	const int lod_mode = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/scene/lod_simplification"), 0, 3);
+	const float proxy_lod_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/proxy_lod_bias"), 0.0f, 1.0f);
+	const float shadow_lod0_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/shadow_lod0_distance"), 0.0f, 200.0f);
+	const float min_proxy_size = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/min_proxy_size"), 0.0f, 5.0f);
+	const float max_dynamic_mesh_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/max_dynamic_mesh_distance"), 0.0f, 200.0f);
+	const uint32_t max_tlas_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/scene/max_instances"), 256, 131072);
 	const uint32_t max_multimesh_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_multimesh_instances"), 64, 65536);
+	const float refl_max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+	const Vector3 cam_pos = p_render_data->scene_data ? p_render_data->scene_data->cam_transform.origin : Vector3();
+
+	last_stats = SceneStats();
 
 	tlas_instances.clear();
 	gpu_instances.clear();
@@ -549,6 +591,12 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		if (surf_rt.color_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
 			gflags |= GEOM_FLAG_HAS_COLOR;
 		}
+		if (surf_rt.lod_index > 0) {
+			gflags |= GEOM_FLAG_PROXY_LOD;
+		}
+		if (surf_rt.is_deformed) {
+			gflags |= GEOM_FLAG_DYNAMIC_DEFORM;
+		}
 		gpu_inst.geometry_flags = gflags;
 		gpu_inst.vertex_stride = surf_rt.position_stride;
 		gpu_inst.attribute_stride = surf_rt.attribute_stride;
@@ -583,10 +631,82 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		return inst_flags;
 	};
 
+	auto dist_to_aabb = [&](const AABB &p_aabb) -> float {
+		Vector3 closest = cam_pos.clamp(p_aabb.position, p_aabb.position + p_aabb.size);
+		return closest.distance_to(cam_pos);
+	};
+
+	auto push_tlas_instance = [&](const MeshStorage::MeshSurfaceRTData &p_surf_rt, RID p_blas, const Transform3D &p_world_xform, uint32_t p_mat_idx, BitField<RD::AccelerationStructureInstanceFlagBits> p_flags, uint8_t p_mask, const Color *p_inst_color = nullptr) -> bool {
+		if (tlas_instances.size() >= max_tlas_instances || gpu_instances.size() >= (1u << 24)) {
+			return false;
+		}
+		uint32_t inst_idx = gpu_instances.size();
+		HWRTInstanceDataGPU gpu_inst = build_base_gpu_instance(p_surf_rt, p_mat_idx);
+		if (p_inst_color != nullptr) {
+			gpu_inst.instance_color[0] = p_inst_color->r;
+			gpu_inst.instance_color[1] = p_inst_color->g;
+			gpu_inst.instance_color[2] = p_inst_color->b;
+			gpu_inst.instance_color[3] = p_inst_color->a;
+		}
+		gpu_instances.push_back(gpu_inst);
+
+		RD::AccelerationStructureInstance tlas_inst;
+		if (p_surf_rt.position_compressed) {
+			Transform3D aabb_xform(Basis::from_scale(p_surf_rt.aabb.size), p_surf_rt.aabb.position);
+			tlas_inst.transform = p_world_xform * aabb_xform;
+		} else {
+			tlas_inst.transform = p_world_xform;
+		}
+		tlas_inst.id = inst_idx;
+		tlas_inst.hit_sbt_range = 0;
+		tlas_inst.blas = p_blas;
+		tlas_inst.flags = p_flags;
+		tlas_inst.mask = p_mask;
+		tlas_instances.push_back(tlas_inst);
+
+		const uint32_t actual_tris = p_surf_rt.index_buffer.is_valid() ? (p_surf_rt.index_count / 3u) : (p_surf_rt.vertex_count / 3u);
+		const uint32_t lod0_tris = p_surf_rt.index_buffer.is_valid() ? (p_surf_rt.lod0_index_count / 3u) : (p_surf_rt.vertex_count / 3u);
+		last_stats.actual_triangles += actual_tris;
+		last_stats.lod0_triangles += lod0_tris;
+		if (p_surf_rt.lod_index > 0) {
+			last_stats.proxy_lod_instances++;
+		}
+		return true;
+	};
+
+	auto resolve_mesh_surface_blas = [&](RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshStorage::MeshSurfaceRTData &r_surf_rt, float p_lod_bias, bool p_allow_dynamic_deform) -> RID {
+		if (!mesh_storage->mesh_instance_get_surface_rt_data(p_mesh_instance, p_mesh, p_surface_index, r_surf_rt, p_lod_bias)) {
+			return RID();
+		}
+		if (r_surf_rt.is_deformed) {
+			bool frozen_reuse = false;
+			RID blas = _get_or_build_dynamic_surface_blas(p_mesh_instance, p_surface_index, r_surf_rt, p_allow_dynamic_deform, frozen_reuse);
+			if (blas.is_valid()) {
+				if (frozen_reuse) {
+					last_stats.frozen_dynamic_instances++;
+				}
+				return blas;
+			}
+			// Beyond max_dynamic_mesh_distance with no cached dynamic BLAS yet: fall back to static base/proxy mesh BLAS.
+			if (!p_allow_dynamic_deform) {
+				last_stats.frozen_dynamic_instances++;
+				if (!mesh_storage->mesh_get_surface_rt_data(p_mesh, p_surface_index, r_surf_rt, p_lod_bias)) {
+					return RID();
+				}
+				return _get_or_build_surface_blas(p_mesh, p_surface_index, r_surf_rt);
+			}
+			return RID();
+		}
+		return _get_or_build_surface_blas(p_mesh, p_surface_index, r_surf_rt);
+	};
+
 	// Deduplicate geometry instances across all shadow passes, stationary positional-light volumes, and visible instances.
 	HashSet<const RenderGeometryInstance *> seen_instances;
 
 	auto add_geometry_instance = [&](const RenderGeometryInstance *p_gi) {
+		if (tlas_instances.size() >= max_tlas_instances) {
+			return;
+		}
 		const RenderGeometryInstanceBase *ginst = static_cast<const RenderGeometryInstanceBase *>(p_gi);
 		if (!ginst || !ginst->data) {
 			return;
@@ -596,21 +716,21 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			return;
 		}
 
-		auto compute_surface_mask = [&](const MaterialStorage::MaterialRTData &mat_rt) -> uint8_t {
-			uint8_t mask = 0;
+		auto compute_surface_masks = [&](const MaterialStorage::MaterialRTData &mat_rt, bool p_allow_refl_proxy, uint8_t &r_shadow_mask, uint8_t &r_refl_mask) {
+			r_shadow_mask = 0;
+			r_refl_mask = 0;
 			if (instance_casts_shadows) {
 				if (mat_rt.is_transparent) {
 					if (p_include_translucent_from_visible) {
-						mask |= MASK_TRANSLUCENT_SHADOW;
+						r_shadow_mask |= MASK_TRANSLUCENT_SHADOW;
 					}
 				} else if (mat_rt.casts_shadows) {
-					mask |= MASK_OPAQUE_SHADOW;
+					r_shadow_mask |= MASK_OPAQUE_SHADOW;
 				}
 			}
-			if (p_include_reflections) {
-				mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
+			if (p_include_reflections && p_allow_refl_proxy) {
+				r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
 			}
-			return mask;
 		};
 
 		if (ginst->data->base_type == RSE::INSTANCE_MESH) {
@@ -618,6 +738,23 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			if (!mesh_rid.is_valid() || !mesh_storage->owns_mesh(mesh_rid)) {
 				return;
 			}
+
+			const float inst_dist = dist_to_aabb(ginst->transformed_aabb);
+			const float aabb_diag = ginst->transformed_aabb.size.length();
+			const bool allow_refl_proxy = (min_proxy_size <= 0.0f) || (aabb_diag >= min_proxy_size);
+			if (!instance_casts_shadows && !allow_refl_proxy) {
+				last_stats.culled_small_instances++;
+				return;
+			}
+			if (!instance_casts_shadows && p_include_reflections && inst_dist > refl_max_distance) {
+				last_stats.culled_distance_instances++;
+				return;
+			}
+
+			const bool allow_dynamic_deform = (max_dynamic_mesh_distance > 0.0f) && (inst_dist <= max_dynamic_mesh_distance);
+			const bool want_proxy_refl = (lod_mode != LOD_SIMPLIFY_OFF);
+			const bool want_proxy_shadow = (lod_mode == LOD_SIMPLIFY_ALL) ||
+					(lod_mode == LOD_SIMPLIFY_REFLECTIONS_GI_DISTANT_SHADOWS && inst_dist > shadow_lod0_distance);
 
 			uint32_t surface_count = 0;
 			const RID *mesh_materials = mesh_storage->mesh_get_surface_count_and_materials(mesh_rid, surface_count);
@@ -629,6 +766,10 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			const uint32_t inst_mat_count = ginst->data->surface_materials.size();
 
 			for (uint32_t s = 0; s < surface_count; s++) {
+				if (tlas_instances.size() >= max_tlas_instances) {
+					break;
+				}
+
 				RID mat_rid = ginst->data->material_override.is_valid()
 						? ginst->data->material_override
 						: ((s < inst_mat_count && inst_materials[s].is_valid()) ? inst_materials[s] : mesh_materials[s]);
@@ -636,45 +777,48 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				MaterialStorage::MaterialRTData mat_rt;
 				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
 
-				const uint8_t inst_mask = compute_surface_mask(mat_rt);
-				if (inst_mask == 0) {
+				uint8_t shadow_mask = 0;
+				uint8_t refl_mask = 0;
+				compute_surface_masks(mat_rt, allow_refl_proxy, shadow_mask, refl_mask);
+				const uint8_t full_mask = shadow_mask | refl_mask;
+				if (full_mask == 0) {
+					if (p_include_reflections && !allow_refl_proxy) {
+						last_stats.culled_small_instances++;
+					}
 					continue;
 				}
 
-				MeshStorage::MeshSurfaceRTData surf_rt;
-				if (!mesh_storage->mesh_instance_get_surface_rt_data(ginst->mesh_instance, mesh_rid, s, surf_rt)) {
-					continue;
-				}
+				const BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
 
-				RID blas = surf_rt.is_deformed
-						? _get_or_build_dynamic_surface_blas(ginst->mesh_instance, s, surf_rt)
-						: _get_or_build_surface_blas(mesh_rid, s, surf_rt);
-				if (!blas.is_valid()) {
-					continue;
-				}
+				if (want_proxy_refl) {
+					MeshStorage::MeshSurfaceRTData proxy_rt;
+					RID proxy_blas = resolve_mesh_surface_blas(ginst->mesh_instance, mesh_rid, s, proxy_rt, proxy_lod_bias, allow_dynamic_deform);
+					if (!proxy_blas.is_valid()) {
+						continue;
+					}
 
-				uint32_t inst_idx = gpu_instances.size();
-				// Vulkan instanceCustomIndex is 24-bit.
-				if (inst_idx >= (1u << 24)) {
-					break;
-				}
-
-				gpu_instances.push_back(build_base_gpu_instance(surf_rt, mat_idx));
-
-				RD::AccelerationStructureInstance tlas_inst;
-				if (surf_rt.position_compressed) {
-					Transform3D aabb_xform(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position);
-					tlas_inst.transform = ginst->transform * aabb_xform;
+					if (proxy_rt.lod_index == 0 || shadow_mask == 0 || want_proxy_shadow) {
+						// Single TLAS instance covers both shadows and reflections/GI.
+						push_tlas_instance(proxy_rt, proxy_blas, ginst->transform, mat_idx, inst_flags, full_mask);
+					} else {
+						// Keep exact LOD 0 for nearby RT shadows and simplified Proxy LOD for RT reflections/GI.
+						MeshStorage::MeshSurfaceRTData lod0_rt;
+						RID lod0_blas = resolve_mesh_surface_blas(ginst->mesh_instance, mesh_rid, s, lod0_rt, -1.0f, allow_dynamic_deform);
+						if (lod0_blas.is_valid()) {
+							push_tlas_instance(lod0_rt, lod0_blas, ginst->transform, mat_idx, inst_flags, shadow_mask);
+						}
+						if (refl_mask != 0) {
+							push_tlas_instance(proxy_rt, proxy_blas, ginst->transform, mat_idx, inst_flags, refl_mask);
+						}
+					}
 				} else {
-					tlas_inst.transform = ginst->transform;
+					MeshStorage::MeshSurfaceRTData lod0_rt;
+					RID lod0_blas = resolve_mesh_surface_blas(ginst->mesh_instance, mesh_rid, s, lod0_rt, -1.0f, allow_dynamic_deform);
+					if (!lod0_blas.is_valid()) {
+						continue;
+					}
+					push_tlas_instance(lod0_rt, lod0_blas, ginst->transform, mat_idx, inst_flags, full_mask);
 				}
-				tlas_inst.id = inst_idx;
-				tlas_inst.hit_sbt_range = 0;
-				tlas_inst.blas = blas;
-				tlas_inst.flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
-				tlas_inst.mask = inst_mask;
-
-				tlas_instances.push_back(tlas_inst);
 			}
 		} else if (ginst->data->base_type == RSE::INSTANCE_MULTIMESH) {
 			RID mm_rid = ginst->data->base;
@@ -703,7 +847,13 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				return;
 			}
 
+			const bool want_proxy_refl = (lod_mode != LOD_SIMPLIFY_OFF);
+
 			for (uint32_t s = 0; s < surface_count; s++) {
+				if (tlas_instances.size() >= max_tlas_instances) {
+					break;
+				}
+
 				RID mat_rid = ginst->data->material_override.is_valid()
 						? ginst->data->material_override
 						: mesh_materials[s];
@@ -711,32 +861,49 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				MaterialStorage::MaterialRTData mat_rt;
 				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
 
-				const uint8_t inst_mask = compute_surface_mask(mat_rt);
-				if (inst_mask == 0) {
+				uint8_t base_shadow_mask = 0;
+				uint8_t base_refl_mask = 0;
+				compute_surface_masks(mat_rt, true, base_shadow_mask, base_refl_mask);
+				if ((base_shadow_mask | base_refl_mask) == 0) {
 					continue;
 				}
 
-				MeshStorage::MeshSurfaceRTData surf_rt;
-				if (!mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, surf_rt)) {
+				MeshStorage::MeshSurfaceRTData lod0_rt;
+				if (!mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, lod0_rt, -1.0f)) {
 					continue;
 				}
 
-				RID blas = _get_or_build_surface_blas(mesh_rid, s, surf_rt);
-				if (!blas.is_valid()) {
-					continue;
+				MeshStorage::MeshSurfaceRTData proxy_rt = lod0_rt;
+				bool has_proxy_lod = false;
+				if (want_proxy_refl && mesh_storage->mesh_get_surface_rt_data(mesh_rid, s, proxy_rt, proxy_lod_bias) && proxy_rt.lod_index > 0) {
+					has_proxy_lod = true;
 				}
 
-				HWRTInstanceDataGPU base_gpu_inst = build_base_gpu_instance(surf_rt, mat_idx);
+				RID lod0_blas;
+				RID proxy_blas;
+				if (has_proxy_lod) {
+					proxy_blas = _get_or_build_surface_blas(mesh_rid, s, proxy_rt);
+					if (!proxy_blas.is_valid()) {
+						continue;
+					}
+					if (base_shadow_mask != 0 && lod_mode != LOD_SIMPLIFY_ALL) {
+						lod0_blas = _get_or_build_surface_blas(mesh_rid, s, lod0_rt);
+					}
+				} else {
+					lod0_blas = _get_or_build_surface_blas(mesh_rid, s, lod0_rt);
+					if (!lod0_blas.is_valid()) {
+						continue;
+					}
+				}
+
 				const BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
-				const Transform3D aabb_xform = surf_rt.position_compressed
-						? Transform3D(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position)
-						: Transform3D();
 				const bool apply_instance_color = mm_rt.uses_colors && mat_rt.albedo_from_vertex_color;
+				const float base_diag = lod0_rt.aabb.size.length();
+				const Vector3 parent_scale = ginst->transform.basis.get_scale();
+				const float parent_max_scale = MAX(Math::abs(parent_scale.x), MAX(Math::abs(parent_scale.y), Math::abs(parent_scale.z)));
 
 				for (uint32_t i = 0; i < count; i++) {
-					uint32_t inst_idx = gpu_instances.size();
-					// Vulkan instanceCustomIndex is 24-bit.
-					if (inst_idx >= (1u << 24)) {
+					if (tlas_instances.size() >= max_tlas_instances) {
 						break;
 					}
 
@@ -756,39 +923,62 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 					mm_xform.origin.z = dataptr[11];
 
 					// Skip uninitialized or zero-scaled hidden MultiMesh slots.
-					if (mm_xform.basis.get_column(0).length_squared() < 1e-12f &&
-							mm_xform.basis.get_column(1).length_squared() < 1e-12f &&
-							mm_xform.basis.get_column(2).length_squared() < 1e-12f) {
+					const float sx2 = mm_xform.basis.get_column(0).length_squared();
+					const float sy2 = mm_xform.basis.get_column(1).length_squared();
+					const float sz2 = mm_xform.basis.get_column(2).length_squared();
+					if (sx2 < 1e-12f && sy2 < 1e-12f && sz2 < 1e-12f) {
 						continue;
 					}
 
-					HWRTInstanceDataGPU gpu_inst = base_gpu_inst;
+					const Transform3D world_xform = ginst->transform * mm_xform;
+					const float inst_max_scale = Math::sqrt(MAX(sx2, MAX(sy2, sz2))) * parent_max_scale;
+					const float approx_diag = base_diag * inst_max_scale;
+					const float approx_dist = MAX(0.0f, world_xform.origin.distance_to(cam_pos) - approx_diag * 0.5f);
+
+					uint8_t inst_shadow_mask = base_shadow_mask;
+					uint8_t inst_refl_mask = base_refl_mask;
+					if (inst_refl_mask != 0) {
+						if (min_proxy_size > 0.0f && approx_diag < min_proxy_size) {
+							inst_refl_mask = 0;
+						} else if (approx_dist > refl_max_distance) {
+							inst_refl_mask = 0;
+						}
+					}
+					const uint8_t full_mask = inst_shadow_mask | inst_refl_mask;
+					if (full_mask == 0) {
+						if (min_proxy_size > 0.0f && approx_diag < min_proxy_size) {
+							last_stats.culled_small_instances++;
+						} else {
+							last_stats.culled_distance_instances++;
+						}
+						continue;
+					}
+
+					Color inst_color(1.0f, 1.0f, 1.0f, 1.0f);
+					const Color *color_ptr = nullptr;
 					if (apply_instance_color) {
 						const float *colorptr = dataptr + mm_rt.color_offset_floats;
-						Color c(colorptr[0], colorptr[1], colorptr[2], colorptr[3]);
+						inst_color = Color(colorptr[0], colorptr[1], colorptr[2], colorptr[3]);
 						if (mat_rt.vertex_color_is_srgb) {
-							c = c.srgb_to_linear();
+							inst_color = inst_color.srgb_to_linear();
 						}
-						gpu_inst.instance_color[0] = c.r;
-						gpu_inst.instance_color[1] = c.g;
-						gpu_inst.instance_color[2] = c.b;
-						gpu_inst.instance_color[3] = c.a;
+						color_ptr = &inst_color;
 					}
-					gpu_instances.push_back(gpu_inst);
 
-					RD::AccelerationStructureInstance tlas_inst;
-					if (surf_rt.position_compressed) {
-						tlas_inst.transform = ginst->transform * mm_xform * aabb_xform;
+					if (has_proxy_lod) {
+						const bool use_proxy_shadow = (lod_mode == LOD_SIMPLIFY_ALL) ||
+								(lod_mode == LOD_SIMPLIFY_REFLECTIONS_GI_DISTANT_SHADOWS && approx_dist > shadow_lod0_distance);
+						if (inst_shadow_mask == 0 || use_proxy_shadow || !lod0_blas.is_valid()) {
+							push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, full_mask, color_ptr);
+						} else {
+							push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, inst_shadow_mask, color_ptr);
+							if (inst_refl_mask != 0) {
+								push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, inst_refl_mask, color_ptr);
+							}
+						}
 					} else {
-						tlas_inst.transform = ginst->transform * mm_xform;
+						push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, full_mask, color_ptr);
 					}
-					tlas_inst.id = inst_idx;
-					tlas_inst.hit_sbt_range = 0;
-					tlas_inst.blas = blas;
-					tlas_inst.flags = inst_flags;
-					tlas_inst.mask = inst_mask;
-
-					tlas_instances.push_back(tlas_inst);
 				}
 			}
 		}
@@ -867,6 +1057,14 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	Error err = rd->tlas_build(ring.tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()));
 	rd->draw_command_end_label();
 
+	last_stats.tlas_instances = tlas_instances.size();
+	if (frame_counter == 1 || (frame_counter % 60) == 0) {
+		print_verbose(vformat("HWRTScene: tlas_inst=%d proxy_lod=%d culled_small=%d culled_dist=%d frozen_dyn=%d tris=%d/%d",
+				last_stats.tlas_instances, last_stats.proxy_lod_instances, last_stats.culled_small_instances,
+				last_stats.culled_distance_instances, last_stats.frozen_dynamic_instances,
+				last_stats.actual_triangles, last_stats.lod0_triangles));
+	}
+
 	_prune_caches();
 
 	tlas_valid = (err == OK);
@@ -921,9 +1119,118 @@ RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
 	return uniform_set_cache->get_cache_vec(p_shader, p_set, uniforms);
 }
 
+void HWRTScene::_ensure_debug_initialized() {
+	if (debug_initialized || !is_supported()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (!rd) {
+		return;
+	}
+
+	Vector<String> modes;
+	modes.push_back("");
+	String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(MAX_BINDLESS_TEXTURES) + "\n";
+	debug_shader.initialize(modes, defines);
+	debug_shader_version = debug_shader.version_create();
+	RID shader_rid = debug_shader.version_get_shader(debug_shader_version, 0);
+	if (shader_rid.is_valid()) {
+		debug_pipeline = rd->compute_pipeline_create(shader_rid);
+	}
+	debug_ubo = rd->uniform_buffer_create(sizeof(DebugUBO));
+	debug_initialized = debug_pipeline.is_valid() && debug_ubo.is_valid();
+}
+
+RID HWRTScene::render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_projection, const Transform3D &p_cam_transform, uint32_t p_mode, float p_max_distance) {
+	if (!is_valid() || p_render_buffers.is_null()) {
+		return RID();
+	}
+	_ensure_debug_initialized();
+	if (!debug_initialized) {
+		return RID();
+	}
+
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	if (!rd || !uniform_set_cache) {
+		return RID();
+	}
+
+	Size2i size = p_render_buffers->get_internal_size();
+	if (size.x <= 0 || size.y <= 0) {
+		return RID();
+	}
+
+	if (p_render_buffers->has_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG) && debug_allocated_size != size) {
+		p_render_buffers->clear_context(RB_SCOPE_HWRT_DEBUG);
+	}
+	if (!p_render_buffers->has_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG)) {
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.width = size.x;
+		tf.height = size.y;
+		tf.array_layers = 1;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		p_render_buffers->create_texture_from_format(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG, tf);
+		debug_allocated_size = size;
+	}
+
+	RID out_tex = p_render_buffers->get_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG);
+	RID shader_rid = debug_shader.version_get_shader(debug_shader_version, 0);
+	RID scene_set = get_scene_uniform_set(shader_rid, 0);
+	if (!out_tex.is_valid() || !scene_set.is_valid()) {
+		return RID();
+	}
+
+	Projection correction;
+	correction.set_depth_correction(true);
+	Projection inv_proj = (correction * p_projection).inverse();
+
+	DebugUBO ubo = {};
+	MaterialStorage::store_camera(inv_proj, ubo.inv_projection);
+	MaterialStorage::store_transform(p_cam_transform, ubo.cam_transform);
+	ubo.screen_size[0] = size.x;
+	ubo.screen_size[1] = size.y;
+	ubo.mode = p_mode;
+	ubo.flags = 0;
+	ubo.max_distance = MAX(p_max_distance, 10.0f);
+	rd->buffer_update(debug_ubo, 0, sizeof(DebugUBO), &ubo);
+
+	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 0, out_tex);
+	RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, debug_ubo);
+	RID pass_set = uniform_set_cache->get_cache(shader_rid, 1, u_out, u_params);
+
+	rd->draw_command_begin_label("HWRT Scene Debug View");
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, debug_pipeline);
+	rd->compute_list_bind_uniform_set(cl, scene_set, 0);
+	rd->compute_list_bind_uniform_set(cl, pass_set, 1);
+	rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+
+	return out_tex;
+}
+
 void HWRTScene::clear() {
 	RD *rd = RD::get_singleton();
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+
+	if (debug_pipeline.is_valid() && rd) {
+		rd->free_rid(debug_pipeline);
+		debug_pipeline = RID();
+	}
+	if (debug_shader_version.is_valid()) {
+		debug_shader.version_free(debug_shader_version);
+		debug_shader_version = RID();
+	}
+	if (debug_ubo.is_valid() && rd) {
+		rd->free_rid(debug_ubo);
+		debug_ubo = RID();
+	}
+	debug_initialized = false;
+	debug_allocated_size = Size2i();
 
 	for (uint32_t s = 0; s < FRAME_RING_SLOTS; s++) {
 		FrameRingSlot &ring = ring_slots[s];
@@ -950,12 +1257,12 @@ void HWRTScene::clear() {
 		CachedMesh *cached = E.value;
 		if (cached) {
 			if (rd && mesh_storage && mesh_storage->owns_mesh(cached->mesh_rid)) {
-				for (const KeyValue<uint32_t, SurfaceBLASEntry> &S : cached->surfaces) {
+				for (const KeyValue<uint64_t, SurfaceBLASEntry> &S : cached->surfaces) {
+					uint32_t surf_idx = uint32_t(S.key >> 32);
 					MeshStorage::MeshSurfaceRTData rt_data;
 					if (S.value.blas.is_valid() &&
-							mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, S.key, rt_data) &&
-							rt_data.vertex_buffer == S.value.vertex_buffer &&
-							rt_data.index_buffer == S.value.index_buffer) {
+							mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, surf_idx, rt_data) &&
+							rt_data.vertex_buffer == S.value.vertex_buffer) {
 						rd->free_rid(S.value.blas);
 					}
 				}
@@ -967,10 +1274,11 @@ void HWRTScene::clear() {
 
 	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
 		if (rd && mesh_storage && mesh_storage->owns_mesh_instance(E.key)) {
-			for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+			for (const KeyValue<uint64_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+				uint32_t surf_idx = uint32_t(S.key >> 32);
 				for (uint32_t b = 0; b < 2; b++) {
 					const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
-					if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+					if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, surf_idx, slot.vertex_buffer)) {
 						for (uint32_t k = 0; k < 2; k++) {
 							if (slot.blas[k].is_valid()) {
 								rd->free_rid(slot.blas[k]);

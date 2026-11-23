@@ -103,6 +103,8 @@ public:
 		float normal_bias = 0.01f;
 		bool half_resolution = false;
 		bool raytraced_hit_shadows = true;
+		bool hybrid_ssr = false;
+		bool resolve_ssr = false;
 	};
 
 	struct RenderBuffers {
@@ -223,6 +225,7 @@ public:
 			const RID *p_depth_slices,
 			const RID *p_normal_roughness_slices,
 			const RID *p_occluder_depth_slices,
+			const RID *p_ssr_slices,
 			bool p_trace_opaque_only,
 			const Projection *p_projections,
 			const Transform3D &p_cam_transform,

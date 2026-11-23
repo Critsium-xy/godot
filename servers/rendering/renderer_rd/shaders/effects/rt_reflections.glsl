@@ -23,6 +23,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define RT_REFL_FLAG_HALF_RES (1u << 6)
 #define RT_REFL_FLAG_CHECK_OCCLUDER (1u << 7)
 #define RT_REFL_FLAG_OPAQUE_ONLY (1u << 8)
+#define RT_REFL_FLAG_HYBRID_SSR (1u << 9)
+#define RT_REFL_FLAG_RESOLVE_SSR (1u << 10)
 
 struct RTReflLight {
 	vec4 pos_or_dir;   // xyz = world dir to light (dir) or world pos (pos), w = type (0=dir, 1=omni, 2=spot, 3=area)
@@ -42,6 +44,7 @@ layout(set = 1, binding = 2) uniform sampler2D radiance_octmap;
 layout(rgba16f, set = 1, binding = 3) uniform restrict writeonly image2D output_reflection;
 layout(r16f, set = 1, binding = 4) uniform restrict writeonly image2D output_hit_dist;
 layout(set = 1, binding = 6) uniform sampler2D occluder_depth_buffer;
+layout(set = 1, binding = 7) uniform sampler2D ssr_buffer;
 
 layout(set = 1, binding = 5, std140) uniform RTReflectionParams {
 	mat4 inv_projection;
@@ -324,6 +327,24 @@ void main() {
 	}
 
 	vec2 uv = (vec2(full_pixel) + 0.5) / vec2(params.full_size);
+
+	// Hybrid SSR + RT: skip RT ray trace when SSR already has a solid on-screen hit, seeding the denoiser with SSR radiance for seamless transitions.
+	if (bool(params.flags & RT_REFL_FLAG_HYBRID_SSR)) {
+		vec4 ssr_val = textureLod(ssr_buffer, uv, 0.0);
+		if (bool(params.flags & RT_REFL_FLAG_RESOLVE_SSR)) {
+			const vec3 rec709_luma = vec3(0.2126, 0.7152, 0.0722);
+			ssr_val.rgb /= max(1.0 - dot(ssr_val.rgb, rec709_luma), 1e-4);
+		}
+		float ssr_rough_fade = smoothstep(0.0, 1.0, 1.0 - clamp((roughness - 0.6) / (0.7 - 0.6), 0.0, 1.0));
+		ssr_val *= ssr_rough_fade;
+		if (ssr_val.a >= 0.98) {
+			vec3 ssr_rad = min(max(ssr_val.rgb / max(ssr_val.a, 1e-4), vec3(0.0)), vec3(64.0));
+			imageStore(output_reflection, pixel_pos, vec4(ssr_rad, coverage));
+			imageStore(output_hit_dist, pixel_pos, vec4(0.5));
+			return;
+		}
+	}
+
 	vec4 clip_pos = vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec4 view_pos_h = params.inv_projection * clip_pos;
 	vec3 view_pos = view_pos_h.xyz / view_pos_h.w;
