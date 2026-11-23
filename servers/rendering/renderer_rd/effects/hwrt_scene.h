@@ -125,7 +125,8 @@ private:
 
 	struct DynamicSurfaceBLASEntry {
 		struct BufferSlot {
-			RID blas;
+			RID blas[2];
+			uint32_t active_blas = 0;
 			RID vertex_buffer;
 			RID index_buffer;
 			uint32_t vertex_count = 0;
@@ -150,16 +151,20 @@ private:
 		MaterialStorage::MaterialRTData data;
 	};
 	HashMap<RID, CachedMaterial> material_cache;
+	uint64_t cached_texture_replace_epoch = 0;
 
-	RID tlas;
-	uint32_t tlas_capacity = 0;
+	static constexpr uint32_t FRAME_RING_SLOTS = 3;
+	struct FrameRingSlot {
+		RID tlas;
+		uint32_t tlas_capacity = 0;
+		RID instance_buffer;
+		uint32_t instance_buffer_capacity = 0;
+		RID material_buffer;
+		uint32_t material_buffer_capacity = 0;
+	};
+	FrameRingSlot ring_slots[FRAME_RING_SLOTS];
+	uint32_t current_ring_slot = 0;
 	bool tlas_valid = false;
-
-	RID instance_buffer;
-	uint32_t instance_buffer_capacity = 0;
-
-	RID material_buffer;
-	uint32_t material_buffer_capacity = 0;
 
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 	LocalVector<HWRTInstanceDataGPU> gpu_instances;
@@ -173,20 +178,20 @@ private:
 
 	RID _get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
 	RID _get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data);
-	void _prune_dynamic_blas_cache();
+	void _prune_caches();
 	uint32_t _register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data);
 	int32_t _register_frame_texture(RID p_rd_texture);
-	void _ensure_tlas_capacity(uint32_t p_count);
-	void _ensure_instance_buffer_capacity(uint32_t p_count);
-	void _ensure_material_buffer_capacity(uint32_t p_count);
+	void _ensure_tlas_capacity(FrameRingSlot &r_slot, uint32_t p_count);
+	void _ensure_instance_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count);
+	void _ensure_material_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count);
 
 public:
 	static bool is_supported();
 
 	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false);
-	bool is_valid() const { return tlas_valid && tlas.is_valid(); }
+	bool is_valid() const { return tlas_valid && ring_slots[current_ring_slot].tlas.is_valid(); }
 
-	RID get_tlas() const { return tlas; }
+	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }
 	RID get_scene_uniform_set(RID p_shader, uint32_t p_set) const;
 
 	void clear();

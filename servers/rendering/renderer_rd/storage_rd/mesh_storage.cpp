@@ -737,13 +737,19 @@ bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_m
 
 	const MeshInstance::Surface &mis = mi->surfaces[p_surface_index];
 	uint32_t buf_idx = mis.current_buffer & 1u;
-	if (mis.vertex_buffer[buf_idx].is_valid() && mis.deform_version > 0) {
-		r_data.vertex_buffer = mis.vertex_buffer[buf_idx];
-		r_data.is_deformed = true;
-		r_data.position_compressed = false;
-		r_data.position_stride = r_data.is_2d ? (sizeof(float) * 2) : (sizeof(float) * 3);
-		r_data.buffer_slot = buf_idx;
-		r_data.deform_version = mis.deform_version;
+	if (mis.vertex_buffer[buf_idx].is_valid() && mis.deform_version > 0 && mi->mesh != nullptr && p_surface_index < mi->mesh->surface_count) {
+		const Mesh::Surface *src_surf = mi->mesh->surfaces[p_surface_index];
+		const uint32_t normal_tangent_words = ((src_surf->format & RSE::ARRAY_FORMAT_NORMAL) ? 1u : 0u) + ((src_surf->format & RSE::ARRAY_FORMAT_TANGENT) ? 1u : 0u);
+		const uint32_t total_words_per_vertex = (src_surf->vertex_count > 0) ? ((src_surf->vertex_buffer_size / src_surf->vertex_count) / 4u) : 0u;
+		const uint32_t min_pos_words = r_data.is_2d ? 2u : 3u;
+		if (total_words_per_vertex >= normal_tangent_words + min_pos_words) {
+			r_data.vertex_buffer = mis.vertex_buffer[buf_idx];
+			r_data.is_deformed = true;
+			r_data.position_compressed = false;
+			r_data.position_stride = (total_words_per_vertex - normal_tangent_words) * 4u;
+			r_data.buffer_slot = buf_idx;
+			r_data.deform_version = mis.deform_version;
+		}
 	}
 
 	return true;

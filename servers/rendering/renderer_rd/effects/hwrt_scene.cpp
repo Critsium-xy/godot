@@ -198,25 +198,51 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 	DynamicSurfaceBLASEntry &surf_entry = cached.surfaces[p_surface_index];
 	DynamicSurfaceBLASEntry::BufferSlot &slot = surf_entry.slots[p_rt_data.buffer_slot & 1u];
 
-	if (slot.blas.is_valid() &&
+	if (slot.blas[0].is_valid() &&
 			slot.vertex_buffer == p_rt_data.vertex_buffer &&
 			slot.index_buffer == p_rt_data.index_buffer &&
 			slot.vertex_count == p_rt_data.vertex_count &&
 			slot.index_count == p_rt_data.index_count &&
 			slot.format == p_rt_data.format) {
 		if (slot.built_deform_version != p_rt_data.deform_version) {
-			Error err = rd->blas_build(slot.blas);
+			// Ping-pong between 2 BLAS instances so we never rebuild a BLAS in place while an earlier
+			// viewport or in-flight GPU frame could still be reading it.
+			uint32_t next_idx = slot.active_blas ^ 1u;
+			if (!slot.blas[next_idx].is_valid()) {
+				RD::AccelerationStructureGeometry geom;
+				geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
+				geom.vertex_buffer = p_rt_data.vertex_buffer;
+				geom.vertex_offset = 0;
+				geom.vertex_stride = p_rt_data.position_stride;
+				geom.vertex_count = p_rt_data.vertex_count;
+				geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+				if (p_rt_data.index_buffer.is_valid()) {
+					geom.index_buffer = p_rt_data.index_buffer;
+					geom.index_offset = 0;
+					geom.index_count = p_rt_data.index_count;
+				}
+				RD::AccelerationStructureGeometry geoms[1] = { geom };
+				slot.blas[next_idx] = rd->blas_create(Span<RD::AccelerationStructureGeometry>(geoms, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
+				if (!slot.blas[next_idx].is_valid()) {
+					return RID();
+				}
+			}
+			Error err = rd->blas_build(slot.blas[next_idx]);
 			if (err != OK) {
 				return RID();
 			}
+			slot.active_blas = next_idx;
 			slot.built_deform_version = p_rt_data.deform_version;
 		}
-		return slot.blas;
+		return slot.blas[slot.active_blas];
 	}
 
-	if (slot.blas.is_valid() && mesh_storage &&
-			mesh_storage->mesh_instance_has_surface_vertex_buffer(p_mesh_instance, p_surface_index, slot.vertex_buffer)) {
-		rd->free_rid(slot.blas);
+	if (mesh_storage && mesh_storage->mesh_instance_has_surface_vertex_buffer(p_mesh_instance, p_surface_index, slot.vertex_buffer)) {
+		for (uint32_t k = 0; k < 2; k++) {
+			if (slot.blas[k].is_valid()) {
+				rd->free_rid(slot.blas[k]);
+			}
+		}
 	}
 	slot = DynamicSurfaceBLASEntry::BufferSlot();
 
@@ -245,7 +271,8 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 		return RID();
 	}
 
-	slot.blas = blas;
+	slot.blas[0] = blas;
+	slot.active_blas = 0;
 	slot.vertex_buffer = p_rt_data.vertex_buffer;
 	slot.index_buffer = p_rt_data.index_buffer;
 	slot.vertex_count = p_rt_data.vertex_count;
@@ -255,38 +282,55 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 	return blas;
 }
 
-void HWRTScene::_prune_dynamic_blas_cache() {
-	if (dynamic_blas_cache.is_empty()) {
-		return;
-	}
-
+void HWRTScene::_prune_caches() {
 	RD *rd = RD::get_singleton();
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
-	constexpr uint64_t IDLE_EVICT_FRAMES = 120;
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 
-	LocalVector<RID> to_erase;
-	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
-		bool owned = mesh_storage && mesh_storage->owns_mesh_instance(E.key);
-		if (!owned) {
-			// MeshInstance was freed: MeshStorage already freed its vertex_buffers, which auto-freed dependent BLASes in RD.
-			to_erase.push_back(E.key);
-		} else if (frame_counter - E.value.last_used_frame > IDLE_EVICT_FRAMES) {
-			if (rd) {
-				for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
-					for (uint32_t b = 0; b < 2; b++) {
-						const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
-						if (slot.blas.is_valid() && mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
-							rd->free_rid(slot.blas);
+	if (!dynamic_blas_cache.is_empty()) {
+		constexpr uint64_t IDLE_EVICT_FRAMES = 120;
+
+		LocalVector<RID> to_erase;
+		for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
+			bool owned = mesh_storage && mesh_storage->owns_mesh_instance(E.key);
+			if (!owned) {
+				// MeshInstance was freed: MeshStorage already freed its vertex_buffers, which auto-freed dependent BLASes in RD.
+				to_erase.push_back(E.key);
+			} else if (frame_counter - E.value.last_used_frame > IDLE_EVICT_FRAMES) {
+				if (rd) {
+					for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
+						for (uint32_t b = 0; b < 2; b++) {
+							const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
+							if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+								for (uint32_t k = 0; k < 2; k++) {
+									if (slot.blas[k].is_valid()) {
+										rd->free_rid(slot.blas[k]);
+									}
+								}
+							}
 						}
 					}
 				}
+				to_erase.push_back(E.key);
 			}
-			to_erase.push_back(E.key);
+		}
+
+		for (const RID &rid : to_erase) {
+			dynamic_blas_cache.erase(rid);
 		}
 	}
 
-	for (const RID &rid : to_erase) {
-		dynamic_blas_cache.erase(rid);
+	// Prune freed materials from material_cache so stale RIDs cannot linger or collide after reuse.
+	if (!material_cache.is_empty() && material_storage) {
+		LocalVector<RID> dead_mats;
+		for (const KeyValue<RID, CachedMaterial> &E : material_cache) {
+			if (!material_storage->owns_material(E.key)) {
+				dead_mats.push_back(E.key);
+			}
+		}
+		for (const RID &rid : dead_mats) {
+			material_cache.erase(rid);
+		}
 	}
 }
 
@@ -302,7 +346,8 @@ int32_t HWRTScene::_register_frame_texture(RID p_rd_texture) {
 	if (next_slot >= MAX_BINDLESS_TEXTURES) {
 		return -1;
 	}
-	if (!RD::get_singleton()->texture_is_valid(p_rd_texture)) {
+	RD *rd = RD::get_singleton();
+	if (!rd->texture_is_valid(p_rd_texture) || rd->texture_get_format(p_rd_texture).texture_type != RD::TEXTURE_TYPE_2D) {
 		return -1;
 	}
 	bindless_textures.write[next_slot] = p_rd_texture;
@@ -390,55 +435,55 @@ uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::Ma
 	return mat_idx;
 }
 
-void HWRTScene::_ensure_tlas_capacity(uint32_t p_count) {
+void HWRTScene::_ensure_tlas_capacity(FrameRingSlot &r_slot, uint32_t p_count) {
 	uint32_t needed = MAX(p_count, 64u);
-	if (tlas.is_valid() && tlas_capacity >= needed) {
+	if (r_slot.tlas.is_valid() && r_slot.tlas_capacity >= needed) {
 		return;
 	}
-	if (tlas.is_valid()) {
-		RD::get_singleton()->free_rid(tlas);
-		tlas = RID();
+	if (r_slot.tlas.is_valid()) {
+		RD::get_singleton()->free_rid(r_slot.tlas);
+		r_slot.tlas = RID();
 	}
-	uint32_t new_cap = MAX(256u, tlas_capacity ? tlas_capacity * 2u : 256u);
+	uint32_t new_cap = MAX(256u, r_slot.tlas_capacity ? r_slot.tlas_capacity * 2u : 256u);
 	while (new_cap < needed) {
 		new_cap *= 2u;
 	}
-	tlas = RD::get_singleton()->tlas_create(new_cap, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
-	tlas_capacity = tlas.is_valid() ? new_cap : 0;
+	r_slot.tlas = RD::get_singleton()->tlas_create(new_cap, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	r_slot.tlas_capacity = r_slot.tlas.is_valid() ? new_cap : 0;
 }
 
-void HWRTScene::_ensure_instance_buffer_capacity(uint32_t p_count) {
+void HWRTScene::_ensure_instance_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count) {
 	uint32_t needed = MAX(p_count, 1u);
-	if (instance_buffer.is_valid() && instance_buffer_capacity >= needed) {
+	if (r_slot.instance_buffer.is_valid() && r_slot.instance_buffer_capacity >= needed) {
 		return;
 	}
-	if (instance_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(instance_buffer);
-		instance_buffer = RID();
+	if (r_slot.instance_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(r_slot.instance_buffer);
+		r_slot.instance_buffer = RID();
 	}
-	uint32_t new_cap = MAX(256u, instance_buffer_capacity ? instance_buffer_capacity * 2u : 256u);
+	uint32_t new_cap = MAX(256u, r_slot.instance_buffer_capacity ? r_slot.instance_buffer_capacity * 2u : 256u);
 	while (new_cap < needed) {
 		new_cap *= 2u;
 	}
-	instance_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTInstanceDataGPU));
-	instance_buffer_capacity = instance_buffer.is_valid() ? new_cap : 0;
+	r_slot.instance_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTInstanceDataGPU));
+	r_slot.instance_buffer_capacity = r_slot.instance_buffer.is_valid() ? new_cap : 0;
 }
 
-void HWRTScene::_ensure_material_buffer_capacity(uint32_t p_count) {
+void HWRTScene::_ensure_material_buffer_capacity(FrameRingSlot &r_slot, uint32_t p_count) {
 	uint32_t needed = MAX(p_count, 1u);
-	if (material_buffer.is_valid() && material_buffer_capacity >= needed) {
+	if (r_slot.material_buffer.is_valid() && r_slot.material_buffer_capacity >= needed) {
 		return;
 	}
-	if (material_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(material_buffer);
-		material_buffer = RID();
+	if (r_slot.material_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(r_slot.material_buffer);
+		r_slot.material_buffer = RID();
 	}
-	uint32_t new_cap = MAX(128u, material_buffer_capacity ? material_buffer_capacity * 2u : 128u);
+	uint32_t new_cap = MAX(128u, r_slot.material_buffer_capacity ? r_slot.material_buffer_capacity * 2u : 128u);
 	while (new_cap < needed) {
 		new_cap *= 2u;
 	}
-	material_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTMaterialDataGPU));
-	material_buffer_capacity = material_buffer.is_valid() ? new_cap : 0;
+	r_slot.material_buffer = RD::get_singleton()->storage_buffer_create(new_cap * sizeof(HWRTMaterialDataGPU));
+	r_slot.material_buffer_capacity = r_slot.material_buffer.is_valid() ? new_cap : 0;
 }
 
 void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections) {
@@ -451,6 +496,17 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 	frame_counter++;
+
+	// Invalidate cached MaterialRTData if any texture was replaced (e.g. texture streaming or hot reload).
+	const uint64_t current_tex_epoch = texture_storage->get_rt_texture_replace_epoch();
+	if (cached_texture_replace_epoch != current_tex_epoch) {
+		material_cache.clear();
+		cached_texture_replace_epoch = current_tex_epoch;
+	}
+
+	// Advance ring slot so multiple Editor viewports or in-flight GPU frames never clobber each other's TLAS/SSBOs.
+	current_ring_slot = (current_ring_slot + 1u) % FRAME_RING_SLOTS;
+	FrameRingSlot &ring = ring_slots[current_ring_slot];
 	const uint32_t max_multimesh_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_multimesh_instances"), 64, 65536);
 
 	tlas_instances.clear();
@@ -796,22 +852,22 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		gpu_instances.push_back(dummy_inst);
 	}
 
-	_ensure_instance_buffer_capacity(gpu_instances.size());
-	_ensure_material_buffer_capacity(gpu_materials.size());
-	_ensure_tlas_capacity(tlas_instances.size());
+	_ensure_instance_buffer_capacity(ring, gpu_instances.size());
+	_ensure_material_buffer_capacity(ring, gpu_materials.size());
+	_ensure_tlas_capacity(ring, tlas_instances.size());
 
-	if (!tlas.is_valid() || !instance_buffer.is_valid() || !material_buffer.is_valid()) {
+	if (!ring.tlas.is_valid() || !ring.instance_buffer.is_valid() || !ring.material_buffer.is_valid()) {
 		return;
 	}
 
-	rd->buffer_update(instance_buffer, 0, gpu_instances.size() * sizeof(HWRTInstanceDataGPU), gpu_instances.ptr());
-	rd->buffer_update(material_buffer, 0, gpu_materials.size() * sizeof(HWRTMaterialDataGPU), gpu_materials.ptr());
+	rd->buffer_update(ring.instance_buffer, 0, gpu_instances.size() * sizeof(HWRTInstanceDataGPU), gpu_instances.ptr());
+	rd->buffer_update(ring.material_buffer, 0, gpu_materials.size() * sizeof(HWRTMaterialDataGPU), gpu_materials.ptr());
 
 	rd->draw_command_begin_label("HWRT Build TLAS");
-	Error err = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()));
+	Error err = rd->tlas_build(ring.tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()));
 	rd->draw_command_end_label();
 
-	_prune_dynamic_blas_cache();
+	_prune_caches();
 
 	tlas_valid = (err == OK);
 }
@@ -821,6 +877,7 @@ RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL_V(uniform_set_cache, RID());
 
+	const FrameRingSlot &ring = ring_slots[current_ring_slot];
 	RID linear_repeat_sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(
 			RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
 			RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
@@ -832,21 +889,21 @@ RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
 		u.binding = 0;
-		u.append_id(tlas);
+		u.append_id(ring.tlas);
 		uniforms.push_back(u);
 	}
 	{
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = 1;
-		u.append_id(instance_buffer);
+		u.append_id(ring.instance_buffer);
 		uniforms.push_back(u);
 	}
 	{
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = 2;
-		u.append_id(material_buffer);
+		u.append_id(ring.material_buffer);
 		uniforms.push_back(u);
 	}
 	{
@@ -868,23 +925,26 @@ void HWRTScene::clear() {
 	RD *rd = RD::get_singleton();
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
 
-	if (tlas.is_valid() && rd) {
-		rd->free_rid(tlas);
-		tlas = RID();
-		tlas_capacity = 0;
+	for (uint32_t s = 0; s < FRAME_RING_SLOTS; s++) {
+		FrameRingSlot &ring = ring_slots[s];
+		if (ring.tlas.is_valid() && rd) {
+			rd->free_rid(ring.tlas);
+			ring.tlas = RID();
+			ring.tlas_capacity = 0;
+		}
+		if (ring.instance_buffer.is_valid() && rd) {
+			rd->free_rid(ring.instance_buffer);
+			ring.instance_buffer = RID();
+			ring.instance_buffer_capacity = 0;
+		}
+		if (ring.material_buffer.is_valid() && rd) {
+			rd->free_rid(ring.material_buffer);
+			ring.material_buffer = RID();
+			ring.material_buffer_capacity = 0;
+		}
 	}
+	current_ring_slot = 0;
 	tlas_valid = false;
-
-	if (instance_buffer.is_valid() && rd) {
-		rd->free_rid(instance_buffer);
-		instance_buffer = RID();
-		instance_buffer_capacity = 0;
-	}
-	if (material_buffer.is_valid() && rd) {
-		rd->free_rid(material_buffer);
-		material_buffer = RID();
-		material_buffer_capacity = 0;
-	}
 
 	for (KeyValue<RID, CachedMesh *> &E : mesh_blas_cache) {
 		CachedMesh *cached = E.value;
@@ -910,8 +970,12 @@ void HWRTScene::clear() {
 			for (const KeyValue<uint32_t, DynamicSurfaceBLASEntry> &S : E.value.surfaces) {
 				for (uint32_t b = 0; b < 2; b++) {
 					const DynamicSurfaceBLASEntry::BufferSlot &slot = S.value.slots[b];
-					if (slot.blas.is_valid() && mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
-						rd->free_rid(slot.blas);
+					if (mesh_storage->mesh_instance_has_surface_vertex_buffer(E.key, S.key, slot.vertex_buffer)) {
+						for (uint32_t k = 0; k < 2; k++) {
+							if (slot.blas[k].is_valid()) {
+								rd->free_rid(slot.blas[k]);
+							}
+						}
 					}
 				}
 			}

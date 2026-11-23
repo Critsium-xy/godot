@@ -2097,6 +2097,7 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
 	area_light_atlas_mark_dirty_on_texture(p_texture);
+	rt_texture_replace_epoch++;
 }
 
 void TextureStorage::texture_replace_compatible(RID p_texture, RID p_by_texture) {
@@ -2155,6 +2156,7 @@ void TextureStorage::texture_replace_compatible(RID p_texture, RID p_by_texture)
 	texture_owner.free(p_by_texture);
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
+	rt_texture_replace_epoch++;
 }
 
 void TextureStorage::texture_set_size_override(RID p_texture, int p_width, int p_height) {
