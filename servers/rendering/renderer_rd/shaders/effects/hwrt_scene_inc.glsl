@@ -10,6 +10,10 @@
 #define HWRT_MAX_BINDLESS_TEXTURES 256
 #endif
 
+#ifndef HWRT_SCENE_SET
+#define HWRT_SCENE_SET 0
+#endif
+
 #define HWRT_MASK_OPAQUE_SHADOW (1u << 0)
 #define HWRT_MASK_TRANSLUCENT_SHADOW (1u << 1)
 #define HWRT_MASK_ALL_SHADOW (HWRT_MASK_OPAQUE_SHADOW | HWRT_MASK_TRANSLUCENT_SHADOW)
@@ -67,21 +71,21 @@ struct HWRTMaterialData {
 	float pad2;
 };
 
-// Set 0: Shared HWRT GPU Scene
-layout(set = 0, binding = 0) uniform accelerationStructureEXT hwrt_tlas;
+// Shared HWRT GPU Scene descriptor set (defaults to Set 0, overridable via HWRT_SCENE_SET)
+layout(set = HWRT_SCENE_SET, binding = 0) uniform accelerationStructureEXT hwrt_tlas;
 
-layout(set = 0, binding = 1, std430) restrict readonly buffer HWRTInstanceBuffer {
+layout(set = HWRT_SCENE_SET, binding = 1, std430) restrict readonly buffer HWRTInstanceBuffer {
 	HWRTInstanceData data[];
 }
 hwrt_instances;
 
-layout(set = 0, binding = 2, std430) restrict readonly buffer HWRTMaterialBuffer {
+layout(set = HWRT_SCENE_SET, binding = 2, std430) restrict readonly buffer HWRTMaterialBuffer {
 	HWRTMaterialData data[];
 }
 hwrt_materials;
 
-layout(set = 0, binding = 3) uniform sampler hwrt_linear_repeat_sampler;
-layout(set = 0, binding = 4) uniform texture2D hwrt_textures[HWRT_MAX_BINDLESS_TEXTURES];
+layout(set = HWRT_SCENE_SET, binding = 3) uniform sampler hwrt_linear_repeat_sampler;
+layout(set = HWRT_SCENE_SET, binding = 4) uniform texture2D hwrt_textures[HWRT_MAX_BINDLESS_TEXTURES];
 
 uvec3 hwrt_fetch_triangle_indices(HWRTInstanceData inst, uint prim_id) {
 	if (!bool(inst.geometry_flags & HWRT_GEOM_FLAG_HAS_INDEX) || inst.index_address == uint64_t(0)) {

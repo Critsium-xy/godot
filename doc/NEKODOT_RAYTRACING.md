@@ -38,6 +38,7 @@
 | `rendering/raytracing/shadows/max_lights` | `4` | 单帧最多同时走 RT 阴影的光源数（1~8） |
 | `rendering/raytracing/shadows/normal_bias` | `0.004` | 阴影射线起点法线偏移 |
 | `rendering/raytracing/shadows/max_multimesh_instances` | `8192` | 单个 `MultiMesh` 进入 TLAS 的最大实例数上限 |
+| `rendering/raytracing/shadows/volumetric_fog` | `true` | 开启后，启用 RT 阴影的光源在渲染内建体积雾（Volumetric Fog）时直接通过硬件光追追踪遮挡与彩色半透明透射（支持彩色玻璃丁达尔光柱，并与地面 RT 阴影精确对齐） |
 
 ### 光追反射（RT Reflections）
 | 设置项 | 默认值 | 说明 |

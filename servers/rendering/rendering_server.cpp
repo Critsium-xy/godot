@@ -3729,6 +3729,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/max_lights", PROPERTY_HINT_RANGE, "1,8,1"), 4);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/shadows/normal_bias", PROPERTY_HINT_RANGE, "0.0005,0.05,0.0005"), 0.004);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/shadows/max_multimesh_instances", PROPERTY_HINT_RANGE, "64,65536,64"), 8192);
+	GLOBAL_DEF("rendering/raytracing/shadows/volumetric_fog", true);
 
 	GLOBAL_DEF("rendering/raytracing/reflections/enabled", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/reflections/default_mode", PROPERTY_HINT_ENUM, "Per-Object (Opt-In),All Opaque Surfaces"), 0);

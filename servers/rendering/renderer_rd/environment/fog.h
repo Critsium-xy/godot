@@ -45,6 +45,8 @@ class ClusterBuilderRD;
 
 namespace RendererRD {
 
+class HWRTScene;
+
 class Fog : public RendererFog {
 private:
 	static Fog *singleton;
@@ -144,6 +146,8 @@ private:
 			VOLUMETRIC_FOG_PROCESS_SHADER_FILTER,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FOG,
 			VOLUMETRIC_FOG_PROCESS_SHADER_COPY,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_RT,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI_RT,
 			VOLUMETRIC_FOG_PROCESS_SHADER_MAX,
 		};
 
@@ -183,17 +187,22 @@ private:
 			float temporal_blend;
 
 			float sky_border_size[2];
-			float pad[2];
+			uint32_t rt_shadow_flags;
+			float pad;
 
 			float cam_rotation[12];
 			float to_prev_view[16];
 			float radiance_inverse_xform[12];
+
+			float cam_position[3];
+			float pad2;
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
 
 		RID process_shader_version;
 		PipelineDeferredRD process_pipelines[VOLUMETRIC_FOG_PROCESS_SHADER_MAX];
+		bool rt_shadows_supported = false;
 
 	} volumetric_fog;
 
@@ -370,6 +379,10 @@ public:
 		Ref<GI::RenderBuffersGI> rbgi;
 		RID env;
 		SkyRD *sky;
+		const HWRTScene *hwrt_scene = nullptr;
+		bool use_rt_shadows = false;
+		bool rt_colored_translucent = false;
+		uint32_t rt_max_translucent_bounces = 8;
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 };
