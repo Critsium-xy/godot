@@ -173,7 +173,38 @@ void fragment() {
 
 ---
 
-## 6. 已知架构边界与注意事项
+## 6. 硬件光追环境光遮蔽（RTAO）
+
+RTAO 基于共享 `HWRTScene` 加速结构与 `VK_KHR_ray_query` 内联光追实现，用于在支持光追的显卡上无缝替代屏幕空间 SSAO，彻底消除屏幕边缘衰减与前景假黑晕（Haloing），并提供真实的近景接触阴影。
+
+### 6.1 触发与参数复用规则
+
+- **仅在场景 `Environment.ssao_enabled = true` 时生效**，且需同时开启 `rendering/raytracing/enabled` 与 `rendering/raytracing/ao/enabled`。
+- 开启后会自动跳过软件 SSAO 计算，直接复写 Forward+ 的 `ao_buffer`（并完全兼容编辑器视口调试视图 **Display SSAO**）。
+- 直接复用 `Environment` 的以下 SSAO 参数：
+  - `ssao_radius`：光追最大遮挡半径（带 `smoothstep` 平滑距离衰减）；
+  - `ssao_intensity` & `ssao_power`：遮挡强度与对比度曲线（在降噪后的全分辨率 Resolve 阶段实时应用，调节零拖影）；
+  - `ssao_horizon`：最小仰角偏置，防止低模曲面自身误遮挡；
+  - `ssao_light_affect` & `ssao_ao_channel_affect`：直接光照与材质 AO 通道混合权重。
+- 在 `shadow_lod0_distance` 范围内使用 **LOD 0** 精确网格（独立 Mask `HWRT_MASK_OPAQUE_AO`），避免简化代理网格在曲面上产生虚假自遮挡，同时支持非投影不透明物体、小道具、动态蒙皮/BlendShape、MultiMesh 以及 Alpha Scissor 透贴植被。
+
+### 6.2 `ProjectSettings` 配置项（`rendering/raytracing/ao/*`）
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `rendering/raytracing/ao/enabled` | `false` | 启用硬件 RTAO（仅当 `Environment.ssao_enabled = true` 时替换 SSAO） |
+| `rendering/raytracing/ao/samples_per_pixel` | `2` | 每像素余弦半球采样射线数（1~8） |
+| `rendering/raytracing/ao/half_resolution` | `true` | 半分辨率追踪与降噪 + 全分辨率联合双边上采样（关闭则全分辨率追踪） |
+| `rendering/raytracing/ao/normal_bias` | `0.0008` | 射线起点沿法线偏移系数（自动钳制上限并辅以视线方向微回退，防止紧贴接触面穿透漏光） |
+| `rendering/raytracing/ao/falloff` | `1.0` | 距离衰减指数（`pow(1 - (t/R)^2, falloff)`；`0.0` 为纯物理实心遮挡，越小越扎实，越大越柔和） |
+| `rendering/raytracing/ao/bent_normals` | `true` | 启用光追弯曲法线（零额外射线），驱动方向性天空 IBL 与 GI 采样，呈现类似 CapsuleAO 的立体方向感 |
+| `rendering/raytracing/ao/specular_occlusion` | `true` | 启用基于 Bent Normal 锥体求交的物理镜面遮挡，消除墙角与球底光滑/金属表面的虚假天光泛亮 |
+| `rendering/raytracing/ao/alpha_test` | `true` | 对 Alpha Scissor 材质（树叶/栅栏）进行精确透贴测试 |
+| `rendering/raytracing/ao/denoise_iterations` | `3` | SVGF 方差引导 À-Trous 滤波迭代次数（0~5） |
+
+---
+
+## 7. 已知架构边界与注意事项
 
 1. **几何体支持范围**：
    - 支持静态 `MeshInstance3D`、蒙皮/BlendShape 动态 `MeshInstance3D`（自动每帧更新动态 BLAS）以及 3D `MultiMeshInstance3D`（共享 BLAS + 逐实例变换与颜色）。

@@ -517,7 +517,7 @@ void HWRTScene::_ensure_material_buffer_capacity(FrameRingSlot &r_slot, uint32_t
 	r_slot.material_buffer_capacity = r_slot.material_buffer.is_valid() ? new_cap : 0;
 }
 
-void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections) {
+void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections, bool p_include_ao) {
 	tlas_valid = false;
 	if (!is_supported() || !p_render_data) {
 		return;
@@ -712,13 +712,14 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			return;
 		}
 		const bool instance_casts_shadows = ginst->data->cast_shadows;
-		if (!instance_casts_shadows && !p_include_reflections) {
+		if (!instance_casts_shadows && !p_include_reflections && !p_include_ao) {
 			return;
 		}
 
-		auto compute_surface_masks = [&](const MaterialStorage::MaterialRTData &mat_rt, bool p_allow_refl_proxy, uint8_t &r_shadow_mask, uint8_t &r_refl_mask) {
+		auto compute_surface_masks = [&](const MaterialStorage::MaterialRTData &mat_rt, bool p_allow_refl_proxy, uint8_t &r_shadow_mask, uint8_t &r_refl_mask, uint8_t &r_ao_mask) {
 			r_shadow_mask = 0;
 			r_refl_mask = 0;
+			r_ao_mask = 0;
 			if (instance_casts_shadows) {
 				if (mat_rt.is_transparent) {
 					if (p_include_translucent_from_visible) {
@@ -731,6 +732,9 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			if (p_include_reflections && p_allow_refl_proxy) {
 				r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
 			}
+			if (p_include_ao && !mat_rt.is_transparent) {
+				r_ao_mask |= MASK_OPAQUE_AO;
+			}
 		};
 
 		if (ginst->data->base_type == RSE::INSTANCE_MESH) {
@@ -742,11 +746,11 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			const float inst_dist = dist_to_aabb(ginst->transformed_aabb);
 			const float aabb_diag = ginst->transformed_aabb.size.length();
 			const bool allow_refl_proxy = (min_proxy_size <= 0.0f) || (aabb_diag >= min_proxy_size);
-			if (!instance_casts_shadows && !allow_refl_proxy) {
+			if (!instance_casts_shadows && !p_include_ao && !allow_refl_proxy) {
 				last_stats.culled_small_instances++;
 				return;
 			}
-			if (!instance_casts_shadows && p_include_reflections && inst_dist > refl_max_distance) {
+			if (!instance_casts_shadows && !p_include_ao && p_include_reflections && inst_dist > refl_max_distance) {
 				last_stats.culled_distance_instances++;
 				return;
 			}
@@ -779,8 +783,10 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 
 				uint8_t shadow_mask = 0;
 				uint8_t refl_mask = 0;
-				compute_surface_masks(mat_rt, allow_refl_proxy, shadow_mask, refl_mask);
-				const uint8_t full_mask = shadow_mask | refl_mask;
+				uint8_t ao_mask = 0;
+				compute_surface_masks(mat_rt, allow_refl_proxy, shadow_mask, refl_mask, ao_mask);
+				const uint8_t lod0_mask = shadow_mask | ao_mask;
+				const uint8_t full_mask = lod0_mask | refl_mask;
 				if (full_mask == 0) {
 					if (p_include_reflections && !allow_refl_proxy) {
 						last_stats.culled_small_instances++;
@@ -797,15 +803,15 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 						continue;
 					}
 
-					if (proxy_rt.lod_index == 0 || shadow_mask == 0 || want_proxy_shadow) {
-						// Single TLAS instance covers both shadows and reflections/GI.
+					if (proxy_rt.lod_index == 0 || lod0_mask == 0 || want_proxy_shadow) {
+						// Single TLAS instance covers shadows, AO, and reflections/GI.
 						push_tlas_instance(proxy_rt, proxy_blas, ginst->transform, mat_idx, inst_flags, full_mask);
 					} else {
-						// Keep exact LOD 0 for nearby RT shadows and simplified Proxy LOD for RT reflections/GI.
+						// Keep exact LOD 0 for nearby RT shadows & RTAO (prevents curved-surface proxy self-occlusion) and Proxy LOD for RT reflections.
 						MeshStorage::MeshSurfaceRTData lod0_rt;
 						RID lod0_blas = resolve_mesh_surface_blas(ginst->mesh_instance, mesh_rid, s, lod0_rt, -1.0f, allow_dynamic_deform);
 						if (lod0_blas.is_valid()) {
-							push_tlas_instance(lod0_rt, lod0_blas, ginst->transform, mat_idx, inst_flags, shadow_mask);
+							push_tlas_instance(lod0_rt, lod0_blas, ginst->transform, mat_idx, inst_flags, lod0_mask);
 						}
 						if (refl_mask != 0) {
 							push_tlas_instance(proxy_rt, proxy_blas, ginst->transform, mat_idx, inst_flags, refl_mask);
@@ -863,8 +869,9 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 
 				uint8_t base_shadow_mask = 0;
 				uint8_t base_refl_mask = 0;
-				compute_surface_masks(mat_rt, true, base_shadow_mask, base_refl_mask);
-				if ((base_shadow_mask | base_refl_mask) == 0) {
+				uint8_t base_ao_mask = 0;
+				compute_surface_masks(mat_rt, true, base_shadow_mask, base_refl_mask, base_ao_mask);
+				if ((base_shadow_mask | base_refl_mask | base_ao_mask) == 0) {
 					continue;
 				}
 
@@ -886,7 +893,7 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 					if (!proxy_blas.is_valid()) {
 						continue;
 					}
-					if (base_shadow_mask != 0 && lod_mode != LOD_SIMPLIFY_ALL) {
+					if ((base_shadow_mask | base_ao_mask) != 0 && lod_mode != LOD_SIMPLIFY_ALL) {
 						lod0_blas = _get_or_build_surface_blas(mesh_rid, s, lod0_rt);
 					}
 				} else {
@@ -937,6 +944,7 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 
 					uint8_t inst_shadow_mask = base_shadow_mask;
 					uint8_t inst_refl_mask = base_refl_mask;
+					uint8_t inst_ao_mask = base_ao_mask;
 					if (inst_refl_mask != 0) {
 						if (min_proxy_size > 0.0f && approx_diag < min_proxy_size) {
 							inst_refl_mask = 0;
@@ -944,7 +952,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 							inst_refl_mask = 0;
 						}
 					}
-					const uint8_t full_mask = inst_shadow_mask | inst_refl_mask;
+					const uint8_t inst_lod0_mask = inst_shadow_mask | inst_ao_mask;
+					const uint8_t full_mask = inst_lod0_mask | inst_refl_mask;
 					if (full_mask == 0) {
 						if (min_proxy_size > 0.0f && approx_diag < min_proxy_size) {
 							last_stats.culled_small_instances++;
@@ -968,10 +977,10 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 					if (has_proxy_lod) {
 						const bool use_proxy_shadow = (lod_mode == LOD_SIMPLIFY_ALL) ||
 								(lod_mode == LOD_SIMPLIFY_REFLECTIONS_GI_DISTANT_SHADOWS && approx_dist > shadow_lod0_distance);
-						if (inst_shadow_mask == 0 || use_proxy_shadow || !lod0_blas.is_valid()) {
+						if (inst_lod0_mask == 0 || use_proxy_shadow || !lod0_blas.is_valid()) {
 							push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, full_mask, color_ptr);
 						} else {
-							push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, inst_shadow_mask, color_ptr);
+							push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, inst_lod0_mask, color_ptr);
 							if (inst_refl_mask != 0) {
 								push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, inst_refl_mask, color_ptr);
 							}
@@ -1020,8 +1029,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		}
 	}
 
-	// 4. Collect off-screen/behind-camera nearby instances for ray-traced reflections.
-	if (p_include_reflections && p_render_data->rt_extra_reflection_instances) {
+	// 4. Collect off-screen/behind-camera nearby instances for ray-traced reflections and RTAO.
+	if ((p_include_reflections || p_include_ao) && p_render_data->rt_extra_reflection_instances) {
 		const LocalVector<RenderGeometryInstance *> &extra_refl = *p_render_data->rt_extra_reflection_instances;
 		for (uint32_t i = 0; i < extra_refl.size(); i++) {
 			const RenderGeometryInstance *gi = extra_refl[i];

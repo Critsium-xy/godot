@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/rt_ao.h"
 #include "servers/rendering/renderer_rd/effects/rt_reflections.h"
 #include "servers/rendering/renderer_rd/effects/rt_shadows.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
@@ -138,6 +139,8 @@ public:
 			RendererRD::RTReflectionsEffect::RenderBuffers rt_reflections_transparent;
 			bool rt_reflections_transparent_active = false;
 			uint64_t prev_rt_refl_selection_hash = 0;
+			RendererRD::RTAOEffect::RenderBuffers rt_ao;
+			bool rt_ao_active = false;
 		} ss_effects_data;
 
 		enum DepthFrameBufferType {
@@ -359,6 +362,8 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS = (1 << 8),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS = (1 << 9),
 		SCREEN_SPACE_EFFECTS_FLAGS_HYBRID_SSR_RT = (1 << 10),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_BENT_NORMAL = (1 << 11),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_SPEC_OCCLUSION = (1 << 12),
 	};
 
 	struct SceneState {
@@ -830,6 +835,7 @@ private:
 	RendererRD::HWRTScene *hwrt_scene = nullptr;
 	RendererRD::RTShadowsEffect *rt_shadows_effect = nullptr;
 	RendererRD::RTReflectionsEffect *rt_reflections_effect = nullptr;
+	RendererRD::RTAOEffect *rt_ao_effect = nullptr;
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
@@ -863,7 +869,7 @@ private:
 	void _process_ssr(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_slices, bool p_use_transparent_ssr, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform, bool p_depth_pyramid_is_built);
 	void _process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, float p_taa_frame_count);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
-	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_rt_reflections_opaque, bool p_use_rt_reflections_opaque_selective, bool p_use_rt_reflections_transparent, RID p_radiance_texture, const Color &p_default_bg_color, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
+	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_rt_ao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_rt_reflections_opaque, bool p_use_rt_reflections_opaque_selective, bool p_use_rt_reflections_transparent, RID p_radiance_texture, const Color &p_default_bg_color, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 
 	/* Debug */

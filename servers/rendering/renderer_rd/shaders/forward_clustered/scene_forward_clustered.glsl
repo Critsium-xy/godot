@@ -1690,11 +1690,31 @@ void fragment_shader(in SceneData scene_data) {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef AMBIENT_LIGHT_DISABLED
-// Use bent normal for indirect lighting where possible
-#ifdef BENT_NORMAL_MAP_USED
-	vec3 indirect_normal = bent_normal_vector;
+	// Use bent normal for indirect lighting where possible (material baked bent normal and/or Ray-Traced Bent Normal from RTAO).
+	bool has_rtao_bent_normal = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
+			bool(implementation_data.ss_effects_flags & (SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_BENT_NORMAL | SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_SPEC_OCCLUSION));
+	vec3 rtao_bent_normal = normal;
+	if (has_rtao_bent_normal) {
+#ifdef USE_MULTIVIEW
+		vec3 bn_raw = texture(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex)).gba * 2.0 - 1.0;
 #else
-	vec3 indirect_normal = normal;
+		vec3 bn_raw = texture(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv).gba * 2.0 - 1.0;
+#endif
+		float bn_len = length(bn_raw);
+		if (bn_len > 1e-3) {
+			rtao_bent_normal = bn_raw / bn_len;
+			// Keep bent normal in the valid hemisphere of the material normal map.
+			if (dot(rtao_bent_normal, normal) < 0.05) {
+				rtao_bent_normal = normalize(mix(normal, rtao_bent_normal, 0.5));
+			}
+		}
+	}
+	bool apply_rtao_bent_normal = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
+			bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_BENT_NORMAL);
+#ifdef BENT_NORMAL_MAP_USED
+	vec3 indirect_normal = apply_rtao_bent_normal ? normalize(bent_normal_vector + rtao_bent_normal) : bent_normal_vector;
+#else
+	vec3 indirect_normal = apply_rtao_bent_normal ? rtao_bent_normal : normal;
 #endif
 
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
@@ -2168,53 +2188,63 @@ void fragment_shader(in SceneData scene_data) {
 		ambient_light *= ao;
 #endif // MULTI_BOUNCE_OCCLUSION_ENABLED
 #ifndef SPECULAR_OCCLUSION_DISABLED
+	{
+		bool use_cone_spec_occlusion = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
+				bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_SPEC_OCCLUSION);
 #ifdef BENT_NORMAL_MAP_USED
-		// Apply cone to cone intersection with cosine weighted assumption:
-		// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
-		float cos_a_v = sqrt(1.0 - ao);
-		float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
-		float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
-		float cos_b = dot(bent_normal_vector, reflect(-view, normal));
+		use_cone_spec_occlusion = true;
+		vec3 spec_occ_bent_normal = apply_rtao_bent_normal ? normalize(bent_normal_vector + rtao_bent_normal) : bent_normal_vector;
+#else
+		vec3 spec_occ_bent_normal = rtao_bent_normal;
+#endif
+		if (use_cone_spec_occlusion) {
+			// Apply cone to cone intersection with cosine weighted assumption:
+			// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
+			float cos_a_v = sqrt(clamp(1.0 - ao, 0.0, 1.0));
+			float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
+			float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
+			float cos_b = clamp(dot(spec_occ_bent_normal, reflect(-view, normal)), -1.0, 1.0);
 
-		// Intersection between the spherical caps of the visibility and specular cone.
-		// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
-		// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
-		float r1 = acos(cos_a_v);
-		float r2 = acos(cos_a_s);
-		float d = acos(cos_b);
-		float area = 0.0;
+			// Intersection between the spherical caps of the visibility and specular cone.
+			// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
+			// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
+			float r1 = acos(cos_a_v);
+			float r2 = acos(cos_a_s);
+			float d = acos(cos_b);
+			float area = 0.0;
 
-		if (d <= max(r1, r2) - min(r1, r2)) {
-			// One cap is enclosed in the other.
-			area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
-		} else if (d >= r1 + r2) {
-			// No intersection.
-			area = 0.0;
+			if (d <= max(r1, r2) - min(r1, r2)) {
+				// One cap is enclosed in the other.
+				area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+			} else if (d >= r1 + r2) {
+				// No intersection.
+				area = 0.0;
+			} else {
+				float delta = abs(r1 - r2);
+				float x = 1.0 - clamp((d - delta) / max(r1 + r2 - delta, 1e-5), 0.0, 1.0);
+				area = smoothstep(0.0, 1.0, x);
+				area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+			}
+
+			float specular_occlusion = clamp(area / max(M_TAU * (1.0 - cos_a_s), 1e-5), 0.0, 1.0);
+			if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) {
+				specular_occlusion = mix(1.0, specular_occlusion, hddagi_reflection_coverage);
+			}
+			indirect_specular_light *= specular_occlusion;
 		} else {
-			float delta = abs(r1 - r2);
-			float x = 1.0 - clamp((d - delta) / (r1 + r2 - delta), 0.0, 1.0);
-			area = smoothstep(0.0, 1.0, x);
-			area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
-		}
+			float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
+			specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
 
-		float specular_occlusion = area / (M_TAU * (1.0 - cos_a_s));
-		if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) {
-			specular_occlusion = mix(1.0, specular_occlusion, hddagi_reflection_coverage);
+			float reflective_f = (1.0 - roughness) * metallic;
+			// 10.0 is a magic number, it gives the intended effect in most scenarios.
+			// Low enough for occlusion, high enough for reaction to lights and shadows.
+			specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
+			if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) {
+				specular_occlusion = mix(1.0, specular_occlusion, hddagi_reflection_coverage);
+			}
+			indirect_specular_light *= specular_occlusion;
 		}
-		indirect_specular_light *= specular_occlusion;
-#else // BENT_NORMAL_MAP_USED
-		float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
-		specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
-
-		float reflective_f = (1.0 - roughness) * metallic;
-		// 10.0 is a magic number, it gives the intended effect in most scenarios.
-		// Low enough for occlusion, high enough for reaction to lights and shadows.
-		specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
-		if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) {
-			specular_occlusion = mix(1.0, specular_occlusion, hddagi_reflection_coverage);
-		}
-		indirect_specular_light *= specular_occlusion;
-#endif // BENT_NORMAL_MAP_USED
+	}
 #endif // SPECULAR_OCCLUSION_DISABLED
 		ambient_light *= albedo.rgb;
 

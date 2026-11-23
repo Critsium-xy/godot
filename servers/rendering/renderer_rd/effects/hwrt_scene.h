@@ -59,6 +59,7 @@ public:
 		MASK_OPAQUE_REFLECTION = (1 << 2),
 		MASK_TRANSLUCENT_REFLECTION = (1 << 3),
 		MASK_ALL_REFLECTION = MASK_OPAQUE_REFLECTION | MASK_TRANSLUCENT_REFLECTION,
+		MASK_OPAQUE_AO = (1 << 4),
 	};
 
 	enum GeometryFlags : uint32_t {
@@ -244,7 +245,7 @@ private:
 public:
 	static bool is_supported();
 
-	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false);
+	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false, bool p_include_ao = false);
 	bool is_valid() const { return tlas_valid && ring_slots[current_ring_slot].tlas.is_valid(); }
 
 	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }

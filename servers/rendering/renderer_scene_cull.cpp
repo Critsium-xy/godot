@@ -3554,6 +3554,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	const bool collect_rt_reflections = p_reflection_probe.is_null() &&
 			rt_enabled_global &&
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/enabled");
+	const bool collect_rt_ao = p_reflection_probe.is_null() &&
+			p_environment.is_valid() &&
+			scene_render->environment_get_ssao_enabled(p_environment) &&
+			rt_enabled_global &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/ao/enabled");
 	const bool rt_default_all_lights = collect_rt_stationary_casters && GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/default_mode") == 1;
 	bool rt_extra_mesh_instances_dirty = false;
 
@@ -3749,9 +3754,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
-	if (collect_rt_reflections) {
-		const float refl_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
-		const float min_proxy_size = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/min_proxy_size"), 0.0f, 5.0f);
+	if (collect_rt_reflections || collect_rt_ao) {
+		const float refl_dist = collect_rt_reflections
+				? CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f)
+				: MAX(scene_render->environment_get_ssao_radius(p_environment) * 4.0f, 16.0f);
+		const float min_proxy_size = collect_rt_ao ? 0.0f : CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/min_proxy_size"), 0.0f, 5.0f);
 		const float min_proxy_size_sq = min_proxy_size * min_proxy_size;
 		const float max_dyn_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/max_dynamic_mesh_distance"), 0.0f, 200.0f);
 		const float max_dyn_dist_sq = max_dyn_dist * max_dyn_dist;
