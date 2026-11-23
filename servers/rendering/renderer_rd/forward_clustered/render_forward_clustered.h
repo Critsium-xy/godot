@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/rt_reflections.h"
 #include "servers/rendering/renderer_rd/effects/rt_shadows.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
@@ -59,6 +60,10 @@
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
 #define RB_TEX_TRANSPARENT_SSR_DEPTH SNAME("transparent_ssr_depth")
 #define RB_TEX_TRANSPARENT_SSR_NORMAL_ROUGHNESS SNAME("transparent_ssr_normal_roughness")
+#define RB_TEX_RT_REFL_OPAQUE_DEPTH SNAME("rt_refl_opaque_depth")
+#define RB_TEX_RT_REFL_OPAQUE_NORMAL_ROUGHNESS SNAME("rt_refl_opaque_normal_roughness")
+#define RB_TEX_RT_REFL_TRANSPARENT_DEPTH SNAME("rt_refl_transparent_depth")
+#define RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS SNAME("rt_refl_transparent_normal_roughness")
 
 namespace RendererSceneRenderImplementation {
 
@@ -86,6 +91,8 @@ class RenderForwardClustered : public RendererSceneRenderRD {
 		RENDER_LIST_ALPHA, //used for transparent objects
 		RENDER_LIST_SECONDARY, //used for shadows and other objects
 		RENDER_LIST_TRANSPARENT_SSR, //used for the depth, normal and roughness of transparent objects that receive SSR
+		RENDER_LIST_RT_REFLECTION_OPAQUE, //used for selective opaque objects receiving RT reflections
+		RENDER_LIST_RT_REFLECTION_TRANSPARENT, //used for transparent objects (e.g. water, glass) receiving RT reflections
 		RENDER_LIST_MAX
 	};
 
@@ -126,6 +133,11 @@ public:
 			RendererRD::SSEffects::SSCSRenderBuffers sscs;
 			RendererRD::RTShadowsEffect::RenderBuffers rt_shadows;
 			bool rt_shadows_active = false;
+			RendererRD::RTReflectionsEffect::RenderBuffers rt_reflections;
+			bool rt_reflections_active = false;
+			RendererRD::RTReflectionsEffect::RenderBuffers rt_reflections_transparent;
+			bool rt_reflections_transparent_active = false;
+			uint64_t prev_rt_refl_selection_hash = 0;
 		} ss_effects_data;
 
 		enum DepthFrameBufferType {
@@ -162,6 +174,19 @@ public:
 		RID get_transparent_ssr_depth(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_TRANSPARENT_SSR_DEPTH, p_layer, 0); }
 		RID get_transparent_ssr_normal_roughness(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_TRANSPARENT_SSR_NORMAL_ROUGHNESS, p_layer, 0); }
 
+		// Selective opaque & transparent RT reflection pre-pass buffers (never multisampled).
+		void ensure_rt_refl_opaque();
+		bool has_rt_refl_opaque() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH); }
+		RID get_rt_refl_opaque_depth() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH); }
+		RID get_rt_refl_opaque_depth(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH, p_layer, 0); }
+		RID get_rt_refl_opaque_normal_roughness(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_NORMAL_ROUGHNESS, p_layer, 0); }
+
+		void ensure_rt_refl_transparent();
+		bool has_rt_refl_transparent() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH); }
+		RID get_rt_refl_transparent_depth() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH); }
+		RID get_rt_refl_transparent_depth(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH, p_layer, 0); }
+		RID get_rt_refl_transparent_normal_roughness(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS, p_layer, 0); }
+
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
@@ -179,6 +204,8 @@ public:
 		RID get_specular_only_fb();
 		RID get_velocity_only_fb();
 		RID get_transparent_ssr_fb();
+		RID get_rt_refl_opaque_fb();
+		RID get_rt_refl_transparent_fb();
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 		virtual void free_data() override;
@@ -297,6 +324,8 @@ private:
 
 	// When changing any of these enums, remember to change the corresponding enums in the shader files as well.
 	enum {
+		INSTANCE_DATA_FLAG_USE_RT_REFLECTIONS = 1 << 0,
+		INSTANCE_DATA_FLAG_USE_TRANSPARENT_RT_REFLECTIONS = 1 << 1,
 		INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT = 1 << 2,
 		INSTANCE_DATA_FLAGS_DYNAMIC = 1 << 3,
 		INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE = 1 << 4,
@@ -327,6 +356,8 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_SSR = (1 << 5),
 		SCREEN_SPACE_EFFECTS_FLAGS_HDDAGI_UNIFIED_SPECULAR = (1 << 6),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS = (1 << 7),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS = (1 << 8),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS = (1 << 9),
 	};
 
 	struct SceneState {
@@ -446,7 +477,7 @@ private:
 		uint32_t max_lightmaps;
 		RID lightmap_buffer;
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_TRANSPARENT_SSR") };
+		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_TRANSPARENT_SSR"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_TRANSPARENT") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		LightmapCaptureData *lightmap_captures = nullptr;
@@ -462,6 +493,8 @@ private:
 		bool used_sss = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+		bool has_rt_reflection_disabled_opaque = false;
+		uint64_t rt_reflection_selection_hash = 0;
 
 		struct ShadowPass {
 			uint32_t element_from;
@@ -795,6 +828,7 @@ private:
 	RendererRD::SSEffects *ss_effects = nullptr;
 	RendererRD::HWRTScene *hwrt_scene = nullptr;
 	RendererRD::RTShadowsEffect *rt_shadows_effect = nullptr;
+	RendererRD::RTReflectionsEffect *rt_reflections_effect = nullptr;
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
@@ -828,7 +862,7 @@ private:
 	void _process_ssr(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_slices, bool p_use_transparent_ssr, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform, bool p_depth_pyramid_is_built);
 	void _process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, float p_taa_frame_count);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
-	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
+	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_rt_reflections_opaque, bool p_use_rt_reflections_opaque_selective, bool p_use_rt_reflections_transparent, RID p_radiance_texture, const Color &p_default_bg_color, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 
 	/* Debug */

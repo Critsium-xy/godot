@@ -183,6 +183,8 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 
 layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 
+#define INSTANCE_FLAGS_USE_RT_REFLECTIONS (1 << 0)
+#define INSTANCE_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS (1 << 1)
 #define INSTANCE_FLAGS_DYNAMIC (1 << 3)
 #define INSTANCE_FLAGS_NON_UNIFORM_SCALE (1 << 4)
 #define INSTANCE_FLAGS_USE_GI_BUFFERS (1 << 5)
@@ -205,6 +207,8 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_SSR (1 << 5)
 #define SCREEN_SPACE_EFFECTS_FLAGS_HDDAGI_UNIFIED_SPECULAR (1 << 6)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS (1 << 7)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS (1 << 8)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS (1 << 9)
 #define CLUSTERED_RT_SHADOWS_SUPPORTED
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
@@ -488,6 +492,8 @@ layout(set = 1, binding = 37) uniform texture2DArray ssr_mip_level_buffer;
 layout(set = 1, binding = 40) uniform texture2DArray sscs_buffer;
 layout(set = 1, binding = 41) uniform texture2DArray transparent_ssr_depth_buffer;
 layout(set = 1, binding = 42) uniform texture2DArray rt_shadow_buffer;
+layout(set = 1, binding = 43) uniform texture2DArray rt_reflection_buffer;
+layout(set = 1, binding = 44) uniform texture2DArray rt_reflection_transparent_depth_buffer;
 #else
 layout(set = 1, binding = 35) uniform texture2D ssil_buffer;
 layout(set = 1, binding = 36) uniform texture2D ssr_buffer;
@@ -495,6 +501,8 @@ layout(set = 1, binding = 37) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 40) uniform texture2DArray sscs_buffer;
 layout(set = 1, binding = 41) uniform texture2D transparent_ssr_depth_buffer;
 layout(set = 1, binding = 42) uniform texture2DArray rt_shadow_buffer;
+layout(set = 1, binding = 43) uniform texture2D rt_reflection_buffer;
+layout(set = 1, binding = 44) uniform texture2D rt_reflection_transparent_depth_buffer;
 #endif // USE_MULTIVIEW
 
 #endif

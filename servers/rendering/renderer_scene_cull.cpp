@@ -777,6 +777,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance->set_instance_shader_uniforms_offset(instance->instance_uniforms.location());
 				geom->geometry_instance->set_cast_double_sided_shadows(instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_DOUBLE_SIDED);
 				geom->geometry_instance->set_cast_shadows(instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
+				geom->geometry_instance->set_raytraced_reflection_mode(instance->raytraced_reflection_mode);
 				if (instance->lightmap_sh.size() == 9) {
 					geom->geometry_instance->set_lightmap_capture(instance->lightmap_sh.ptr());
 				}
@@ -1382,6 +1383,24 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 
 		geom->geometry_instance->set_cast_double_sided_shadows(instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_DOUBLE_SIDED);
 		geom->geometry_instance->set_cast_shadows(instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
+	}
+
+	_instance_queue_update(instance, false, true);
+}
+
+void RendererSceneCull::instance_geometry_set_raytraced_reflection_mode(RID p_instance, RSE::InstanceRayTracedReflectionMode p_mode) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+
+	if (instance->raytraced_reflection_mode == p_mode) {
+		return;
+	}
+	instance->raytraced_reflection_mode = p_mode;
+
+	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
+		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+		ERR_FAIL_NULL(geom->geometry_instance);
+		geom->geometry_instance->set_raytraced_reflection_mode(p_mode);
 	}
 
 	_instance_queue_update(instance, false, true);
@@ -3527,9 +3546,14 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	max_shadows_used = 0;
 	rt_extra_shadow_casters.clear();
+	rt_extra_reflection_instances.clear();
+	const bool rt_enabled_global = GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled");
 	const bool collect_rt_stationary_casters = p_using_shadows && p_reflection_probe.is_null() &&
-			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+			rt_enabled_global &&
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled");
+	const bool collect_rt_reflections = p_reflection_probe.is_null() &&
+			rt_enabled_global &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/enabled");
 	const bool rt_default_all_lights = collect_rt_stationary_casters && GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/default_mode") == 1;
 	bool rt_extra_mesh_instances_dirty = false;
 
@@ -3725,6 +3749,39 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
+	if (collect_rt_reflections) {
+		const float refl_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+		const AABB refl_aabb(camera_position - Vector3(refl_dist, refl_dist, refl_dist), Vector3(refl_dist * 2.0f, refl_dist * 2.0f, refl_dist * 2.0f));
+		struct CullRTReflection {
+			LocalVector<RenderGeometryInstance *> *out = nullptr;
+			uint32_t visible_layers = 0;
+			bool *mesh_dirty = nullptr;
+			_FORCE_INLINE_ bool operator()(void *p_data) {
+				Instance *geo_ins = (Instance *)p_data;
+				if (!geo_ins || !geo_ins->visible ||
+						(geo_ins->base_type != RSE::INSTANCE_MESH && geo_ins->base_type != RSE::INSTANCE_MULTIMESH) ||
+						!geo_ins->base_data || !(geo_ins->layer_mask & visible_layers)) {
+					return false;
+				}
+				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(geo_ins->base_data);
+				if (!geom->geometry_instance) {
+					return false;
+				}
+				if (geo_ins->mesh_instance.is_valid()) {
+					RSG::mesh_storage->mesh_instance_check_for_update(geo_ins->mesh_instance);
+					*mesh_dirty = true;
+				}
+				out->push_back(geom->geometry_instance);
+				return false;
+			}
+		};
+		CullRTReflection cull_refl;
+		cull_refl.out = &rt_extra_reflection_instances;
+		cull_refl.visible_layers = p_visible_layers;
+		cull_refl.mesh_dirty = &rt_extra_mesh_instances_dirty;
+		scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(refl_aabb, cull_refl);
+	}
+
 	if (rt_extra_mesh_instances_dirty) {
 		RSG::mesh_storage->update_mesh_instances();
 	}
@@ -3789,9 +3846,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	RENDER_TIMESTAMP("Render 3D Scene");
 	scene_render->set_rt_extra_shadow_casters(rt_extra_shadow_casters.is_empty() ? nullptr : &rt_extra_shadow_casters);
+	scene_render->set_rt_extra_reflection_instances(rt_extra_reflection_instances.is_empty() ? nullptr : &rt_extra_reflection_instances);
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_hddagi_data, cull.hddagi.region_count, p_window_output_max_value, &hddagi_update_data, r_render_info);
 	scene_render->set_rt_extra_shadow_casters(nullptr);
+	scene_render->set_rt_extra_reflection_instances(nullptr);
 	rt_extra_shadow_casters.clear();
+	rt_extra_reflection_instances.clear();
 
 	if (p_viewport.is_valid()) {
 		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);

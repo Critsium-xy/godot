@@ -790,6 +790,7 @@ public:
 
 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled) = 0;
 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting) = 0;
+	virtual void instance_geometry_set_raytraced_reflection_mode(RID p_instance, RSE::InstanceRayTracedReflectionMode p_mode) = 0;
 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_visibility_range(RID p_instance, float p_min, float p_max, float p_min_margin, float p_max_margin, RSE::VisibilityRangeFadeMode p_fade_mode) = 0;
@@ -1137,6 +1138,7 @@ VARIANT_ENUM_CAST_EXT(RSE::LightType, RenderingServer::LightType);
 VARIANT_ENUM_CAST_EXT(RSE::LightParam, RenderingServer::LightParam);
 VARIANT_ENUM_CAST_EXT(RSE::LightBakeMode, RenderingServer::LightBakeMode);
 VARIANT_ENUM_CAST_EXT(RSE::LightRayTracedShadowMode, RenderingServer::LightRayTracedShadowMode);
+VARIANT_ENUM_CAST_EXT(RSE::InstanceRayTracedReflectionMode, RenderingServer::InstanceRayTracedReflectionMode);
 VARIANT_ENUM_CAST_EXT(RSE::LightOmniShadowMode, RenderingServer::LightOmniShadowMode);
 VARIANT_ENUM_CAST_EXT(RSE::LightDirectionalShadowMode, RenderingServer::LightDirectionalShadowMode);
 VARIANT_ENUM_CAST_EXT(RSE::LightDirectionalSkyMode, RenderingServer::LightDirectionalSkyMode);

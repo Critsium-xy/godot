@@ -115,6 +115,26 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_transparen
 	}
 }
 
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_refl_opaque() {
+	ERR_FAIL_NULL(render_buffers);
+
+	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH)) {
+		bool can_be_storage = render_buffers->get_can_be_storage();
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH, RenderSceneBuffersRD::get_depth_format(false, false, can_be_storage), RenderSceneBuffersRD::get_depth_usage_bits(false, false, can_be_storage));
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_NORMAL_ROUGHNESS, get_normal_roughness_format(), get_normal_roughness_usage_bits(false, false, can_be_storage));
+	}
+}
+
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_refl_transparent() {
+	ERR_FAIL_NULL(render_buffers);
+
+	if (!render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH)) {
+		bool can_be_storage = render_buffers->get_can_be_storage();
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH, RenderSceneBuffersRD::get_depth_format(false, false, can_be_storage), RenderSceneBuffersRD::get_depth_usage_bits(false, false, can_be_storage));
+		render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS, get_normal_roughness_format(), get_normal_roughness_usage_bits(false, false, can_be_storage));
+	}
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
 	if (fsr2_context == nullptr) {
 		fsr2_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
@@ -151,6 +171,13 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_shadows.history_valid = false;
 	ss_effects_data.rt_shadows.warmup_frames = 0;
 	ss_effects_data.rt_shadows_active = false;
+	ss_effects_data.rt_reflections.history_valid = false;
+	ss_effects_data.rt_reflections.warmup_frames = 0;
+	ss_effects_data.rt_reflections_active = false;
+	ss_effects_data.rt_reflections_transparent.history_valid = false;
+	ss_effects_data.rt_reflections_transparent.warmup_frames = 0;
+	ss_effects_data.rt_reflections_transparent_active = false;
+	ss_effects_data.prev_rt_refl_selection_hash = 0;
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
@@ -162,6 +189,8 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		render_buffers->clear_context(RB_SCOPE_SSR_TRANSPARENT);
 		render_buffers->clear_context(RB_SCOPE_SSCS);
 		render_buffers->clear_context(RB_SCOPE_RT_SHADOWS);
+		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS);
+		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT);
 	}
 
 	if (cluster_builder) {
@@ -313,6 +342,28 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_transparent_ss
 
 	RID depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_TRANSPARENT_SSR_DEPTH);
 	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_TRANSPARENT_SSR_NORMAL_ROUGHNESS);
+
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness);
+}
+
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_rt_refl_opaque_fb() {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	ensure_rt_refl_opaque();
+
+	RID depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_DEPTH);
+	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_OPAQUE_NORMAL_ROUGHNESS);
+
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness);
+}
+
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_rt_refl_transparent_fb() {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	ensure_rt_refl_transparent();
+
+	RID depth = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_DEPTH);
+	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS);
 
 	return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness);
 }
@@ -891,10 +942,21 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.ss_effects_flags = 0;
 	}
 
-	if (get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && p_render_data->reflection_probe.is_null() && p_opaque_render_buffers && rd.is_valid() && rd->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
+	if (get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && p_render_data->reflection_probe.is_null() && rd.is_valid() && rd->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
 		Ref<RenderBufferDataForwardClustered> rb_data = rd->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
-		if (rb_data.is_valid() && rb_data->ss_effects_data.rt_shadows_active && rd->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS)) {
-			scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS;
+		if (rb_data.is_valid()) {
+			if (p_opaque_render_buffers) {
+				if (rb_data->ss_effects_data.rt_shadows_active && rd->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS)) {
+					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS;
+				}
+				if (rb_data->ss_effects_data.rt_reflections_active && rd->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS)) {
+					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS;
+				}
+			} else {
+				if (rb_data->ss_effects_data.rt_reflections_transparent_active && rd->has_texture(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, RB_RT_REFLECTIONS)) {
+					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS;
+				}
+			}
 		}
 	}
 
@@ -1062,6 +1124,8 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		scene_state.used_depth_texture = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
+		scene_state.has_rt_reflection_disabled_opaque = false;
+		scene_state.rt_reflection_selection_hash = 14695981039346656037ULL;
 	}
 	uint32_t lightmap_captures_used = 0;
 
@@ -1079,8 +1143,17 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			render_list[RENDER_LIST_MOTION].clear();
 			render_list[RENDER_LIST_ALPHA].clear();
 			render_list[RENDER_LIST_TRANSPARENT_SSR].clear();
+			render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].clear();
+			render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].clear();
 		}
 	}
+
+	const bool rt_refl_enabled_global = (p_render_list == RENDER_LIST_OPAQUE && p_pass_mode == PASS_MODE_COLOR &&
+			p_render_data->reflection_probe.is_null() &&
+			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/enabled"));
+	const bool rt_refl_default_all = rt_refl_enabled_global && (GLOBAL_GET_CACHED(int, "rendering/raytracing/reflections/default_mode") == 1);
 
 	//fill list
 
@@ -1213,6 +1286,14 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				}
 			}
 		}
+		const RSE::InstanceRayTracedReflectionMode rt_refl_mode = (inst->data != nullptr) ? inst->data->raytraced_reflection_mode : RSE::INSTANCE_RT_REFLECTION_AUTO;
+		const bool inst_opaque_rt_refl = rt_refl_enabled_global &&
+				(rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_ENABLED || (rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_AUTO && rt_refl_default_all));
+		if (inst_opaque_rt_refl) {
+			flags |= INSTANCE_DATA_FLAG_USE_RT_REFLECTIONS;
+		} else if (rt_refl_enabled_global && rt_refl_default_all && rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_DISABLED) {
+			scene_state.has_rt_reflection_disabled_opaque = true;
+		}
 		inst->flags_cache = flags;
 
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
@@ -1281,6 +1362,11 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
 					rl->add_element(surf);
+					if (inst_opaque_rt_refl) {
+						render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].add_element(surf);
+						scene_state.rt_reflection_selection_hash ^= uint64_t(uintptr_t(inst));
+						scene_state.rt_reflection_selection_hash *= 1099511628211ULL;
+					}
 				}
 
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
@@ -1288,6 +1374,15 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					render_list[RENDER_LIST_ALPHA].add_element(surf);
 					if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_TRANSPARENT_SSR) {
 						render_list[RENDER_LIST_TRANSPARENT_SSR].add_element(surf);
+					}
+					if (rt_refl_enabled_global &&
+							(rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_ENABLED ||
+									((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_TRANSPARENT_SSR) &&
+											rt_refl_mode != RSE::INSTANCE_RT_REFLECTION_DISABLED))) {
+						render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].add_element(surf);
+						inst->flags_cache |= INSTANCE_DATA_FLAG_USE_TRANSPARENT_RT_REFLECTIONS;
+						scene_state.rt_reflection_selection_hash ^= (uint64_t(uintptr_t(inst)) ^ 0x9e3779b97f4a7c15ULL);
+						scene_state.rt_reflection_selection_hash *= 1099511628211ULL;
 					}
 					if (uses_gi) {
 						surf->sort.uses_forward_gi = 1;
@@ -1711,7 +1806,7 @@ void RenderForwardClustered::_copy_framebuffer_to_ss_effects(Ref<RenderSceneBuff
 	ss_effects->copy_internal_texture_to_last_frame(p_render_buffers, *copy_effects);
 }
 
-void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
+void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_depth_pre_pass_completed, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_transparent_ssr, bool p_use_sscs, bool p_use_rt_shadows, bool p_use_rt_reflections_opaque, bool p_use_rt_reflections_opaque_selective, bool p_use_rt_reflections_transparent, RID p_radiance_texture, const Color &p_default_bg_color, bool p_use_hddagi, bool p_use_hddagi_screen_probes, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
 	// Render shadows while GI is rendering, due to how barriers are handled, this should happen at the same time
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
@@ -1940,8 +2035,13 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	LocalVector<RendererRD::RTShadowsEffect::LightDesc> rt_shadow_lights;
 	const bool prev_rt_shadows_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_shadows_active : false;
 	const uint64_t prev_rt_lights_hash = rb_data.is_valid() ? rb_data->ss_effects_data.rt_shadows.prev_lights_hash : 0;
+	const bool prev_rt_reflections_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_reflections_active : false;
+	const bool prev_rt_reflections_transparent_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_reflections_transparent_active : false;
+	const uint64_t prev_rt_refl_selection_hash = rb_data.is_valid() ? rb_data->ss_effects_data.prev_rt_refl_selection_hash : 0;
 	if (rb_data.is_valid()) {
 		rb_data->ss_effects_data.rt_shadows_active = false;
+		rb_data->ss_effects_data.rt_reflections_active = false;
+		rb_data->ss_effects_data.rt_reflections_transparent_active = false;
 	}
 	if (p_use_rt_shadows && p_depth_pre_pass_completed && rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr && rt_shadows_effect->is_initialized() && using_shadows) {
 		max_rt_shadow_lights = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_lights"), 1, (int)RendererRD::RTShadowsEffect::MAX_RT_SHADOW_LIGHTS);
@@ -1951,44 +2051,312 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, max_rt_shadow_lights, max_rt_shadow_lights > 0 ? &rt_shadow_lights : nullptr, rt_default_all_lights);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
+	const bool run_rt_shadows = !rt_shadow_lights.is_empty() && rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr;
+	const bool rt_refl_ready = p_depth_pre_pass_completed && rb_data.is_valid() && hwrt_scene != nullptr && rt_reflections_effect != nullptr && rt_reflections_effect->is_initialized();
+	const bool run_rt_refl_opaque = rt_refl_ready && p_use_rt_reflections_opaque;
+	const bool run_rt_refl_transparent = rt_refl_ready && p_use_rt_reflections_transparent;
+	const bool run_rt_reflections = run_rt_refl_opaque || run_rt_refl_transparent;
+
 	bool rt_settings_changed = false;
-	if (!rt_shadow_lights.is_empty() && rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr) {
-		RENDER_TIMESTAMP("Ray Traced Shadows");
+	bool rt_refl_settings_changed = false;
+
+	if (run_rt_shadows || run_rt_reflections) {
 		RendererRD::RTShadowsEffect::Settings rt_settings;
-		rt_settings.colored_translucent_shadows = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
-		rt_settings.max_translucent_bounces = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
-		rt_settings.soft_shadow_samples = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/soft_shadow_samples"), 1, 8);
-		rt_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/shadows/normal_bias"), 0.0005f, 0.05f);
+		if (run_rt_shadows) {
+			rt_settings.colored_translucent_shadows = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
+			rt_settings.max_translucent_bounces = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
+			rt_settings.soft_shadow_samples = CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/soft_shadow_samples"), 1, 8);
+			rt_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/shadows/normal_bias"), 0.0005f, 0.05f);
 
-		uint64_t settings_hash = uint64_t(rt_settings.colored_translucent_shadows ? 1 : 0) |
-				(uint64_t(rt_settings.max_translucent_bounces) << 1) |
-				(uint64_t(rt_settings.soft_shadow_samples) << 8) |
-				(uint64_t(Math::round(rt_settings.normal_bias * 100000.0f)) << 16);
-		if (rb_data->ss_effects_data.rt_shadows.prev_settings_hash != settings_hash) {
-			rb_data->ss_effects_data.rt_shadows.prev_settings_hash = settings_hash;
-			rb_data->ss_effects_data.rt_shadows.history_valid = false;
-			rt_settings_changed = true;
+			uint64_t settings_hash = uint64_t(rt_settings.colored_translucent_shadows ? 1 : 0) |
+					(uint64_t(rt_settings.max_translucent_bounces) << 1) |
+					(uint64_t(rt_settings.soft_shadow_samples) << 8) |
+					(uint64_t(Math::round(rt_settings.normal_bias * 100000.0f)) << 16);
+			if (rb_data->ss_effects_data.rt_shadows.prev_settings_hash != settings_hash) {
+				rb_data->ss_effects_data.rt_shadows.prev_settings_hash = settings_hash;
+				rb_data->ss_effects_data.rt_shadows.history_valid = false;
+				rt_settings_changed = true;
+			}
 		}
 
-		hwrt_scene->update(p_render_data, rt_settings.colored_translucent_shadows);
+		RendererRD::RTReflectionsEffect::Settings refl_settings;
+		if (run_rt_reflections) {
+			refl_settings.max_roughness = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_roughness"), 0.05f, 1.0f);
+			refl_settings.max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+			refl_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/normal_bias"), 0.001f, 0.1f);
+			refl_settings.half_resolution = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/half_resolution");
+			refl_settings.raytraced_hit_shadows = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/raytraced_hit_shadows");
+
+			uint64_t refl_hash = uint64_t(Math::round(refl_settings.max_roughness * 1000.0f)) |
+					(uint64_t(Math::round(refl_settings.max_distance * 10.0f)) << 12) |
+					(uint64_t(Math::round(refl_settings.normal_bias * 10000.0f)) << 28) |
+					(uint64_t(refl_settings.half_resolution ? 1 : 0) << 44) |
+					(uint64_t(refl_settings.raytraced_hit_shadows ? 1 : 0) << 45) |
+					(uint64_t(p_use_rt_reflections_opaque_selective ? 1 : 0) << 46);
+			if (rb_data->ss_effects_data.rt_reflections.prev_settings_hash != refl_hash) {
+				rb_data->ss_effects_data.rt_reflections.prev_settings_hash = refl_hash;
+				rb_data->ss_effects_data.rt_reflections.history_valid = false;
+				rb_data->ss_effects_data.rt_reflections_transparent.history_valid = false;
+				rt_refl_settings_changed = true;
+			}
+		}
+
+		// Build shared HWRTScene TLAS once per frame for both RT Shadows and RT Reflections.
+		hwrt_scene->update(p_render_data, run_rt_shadows ? rt_settings.colored_translucent_shadows : false, run_rt_reflections);
+
 		if (hwrt_scene->is_valid()) {
-			rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings);
-			rb_data->ss_effects_data.rt_shadows_active = rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS);
+			if (run_rt_shadows) {
+				RENDER_TIMESTAMP("Ray Traced Shadows");
+				rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings);
+				rb_data->ss_effects_data.rt_shadows_active = rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS);
+			}
+
+			if (run_rt_reflections) {
+				RENDER_TIMESTAMP("Ray Traced Reflections");
+
+				// Build environment description matching Forward+ IBL & ambient lighting.
+				RendererRD::RTReflectionsEffect::EnvironmentDesc env_desc;
+				env_desc.radiance_texture = p_radiance_texture;
+				env_desc.radiance_is_array = is_using_radiance_octmap_array();
+				env_desc.max_roughness_lod = float(get_roughness_layers() - 1);
+				env_desc.radiance_border_size = p_render_data->scene_data->radiance_border_size;
+
+				const RID env = p_render_data->environment;
+				if (env.is_valid()) {
+					RSE::EnvironmentBG env_bg = environment_get_background(env);
+					RSE::EnvironmentAmbientSource ambient_src = environment_get_ambient_source(env);
+					float bg_energy_multiplier = environment_get_bg_energy_multiplier(env);
+					env_desc.bg_energy_multiplier = bg_energy_multiplier;
+					env_desc.ambient_color_sky_mix = environment_get_ambient_sky_contribution(env);
+
+					if (ambient_src == RSE::ENV_AMBIENT_SOURCE_BG && (env_bg == RSE::ENV_BG_CLEAR_COLOR || env_bg == RSE::ENV_BG_COLOR)) {
+						Color color = (env_bg == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(env)).srgb_to_linear();
+						env_desc.ambient_color_energy = Color(color.r * bg_energy_multiplier, color.g * bg_energy_multiplier, color.b * bg_energy_multiplier, 1.0f);
+						env_desc.use_ambient_light = true;
+					} else {
+						float energy = environment_get_ambient_light_energy(env);
+						Color color = environment_get_ambient_light(env).srgb_to_linear();
+						env_desc.ambient_color_energy = Color(color.r * energy, color.g * energy, color.b * energy, 1.0f);
+						env_desc.use_ambient_cubemap = (ambient_src == RSE::ENV_AMBIENT_SOURCE_BG && env_bg == RSE::ENV_BG_SKY) || ambient_src == RSE::ENV_AMBIENT_SOURCE_SKY;
+						env_desc.use_ambient_light = env_desc.use_ambient_cubemap || ambient_src == RSE::ENV_AMBIENT_SOURCE_COLOR;
+					}
+
+					RSE::EnvironmentReflectionSource ref_src = environment_get_reflection_source(env);
+					if ((ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_SKY) || ref_src == RSE::ENV_REFLECTION_SOURCE_SKY) {
+						env_desc.use_reflection_cubemap = true;
+					} else if ((ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_COLOR) ||
+							(ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_CLEAR_COLOR)) {
+						env_desc.use_reflection_color = true;
+						Color color = (env_bg == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(env)).srgb_to_linear() * bg_energy_multiplier;
+						env_desc.reflection_color = color;
+					}
+
+					if (env_desc.use_ambient_cubemap || env_desc.use_reflection_cubemap) {
+						env_desc.sky_inv_orientation = environment_get_sky_orientation(env).inverse();
+					}
+				} else {
+					Color clear_color = p_default_bg_color.srgb_to_linear();
+					env_desc.use_ambient_light = true;
+					env_desc.ambient_color_energy = clear_color;
+					env_desc.use_reflection_color = true;
+					env_desc.reflection_color = clear_color;
+				}
+
+				if (p_render_data->camera_attributes.is_valid()) {
+					float exposure_norm = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+					env_desc.emissive_exposure_normalization = exposure_norm;
+					if (env.is_valid()) {
+						RID sky_rid = environment_get_sky(env);
+						if (sky_rid.is_valid()) {
+							float current_exposure = exposure_norm * environment_get_bg_intensity(env) / rb->get_luminance_multiplier();
+							env_desc.ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
+						}
+					}
+				}
+
+				// Extract active scene lights (directional first, then nearest positional lights) for reflected hit shading.
+				LocalVector<RendererRD::RTReflectionsEffect::LightDesc> refl_lights;
+				if (p_render_data->lights != nullptr) {
+					const bool physical_units = is_using_physical_light_units();
+					const float exposure_norm = p_render_data->camera_attributes.is_valid()
+							? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes)
+							: 1.0f;
+					const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
+
+					struct PositionalCandidate {
+						float dist_sq;
+						RendererRD::RTReflectionsEffect::LightDesc desc;
+					};
+					LocalVector<PositionalCandidate> pos_candidates;
+
+					const PagedArray<RID> &lights_arr = *p_render_data->lights;
+					for (uint32_t i = 0; i < lights_arr.size(); i++) {
+						RID li = lights_arr[i];
+						RID base = light_storage->light_instance_get_base_light(li);
+						if (!base.is_valid()) {
+							continue;
+						}
+						RSE::LightType ltype = light_storage->light_get_type(base);
+						if (ltype == RSE::LIGHT_DIRECTIONAL && light_storage->light_directional_get_sky_mode(base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+							continue;
+						}
+
+						Transform3D xform = light_storage->light_instance_get_base_transform(li);
+						float sign = light_storage->light_is_negative(base) ? -1.0f : 1.0f;
+						float energy = sign * light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+						Color linear_col = light_storage->light_get_color(base).srgb_to_linear();
+
+						RendererRD::RTReflectionsEffect::LightDesc desc;
+						desc.casts_shadow = using_shadows && light_storage->light_has_shadow(base);
+						desc.shadow_opacity = light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY);
+
+						if (ltype == RSE::LIGHT_DIRECTIONAL) {
+							if (physical_units) {
+								energy *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
+							} else {
+								energy *= Math::PI;
+							}
+							energy *= exposure_norm;
+							desc.type = RendererRD::RTReflectionsEffect::LIGHT_TYPE_DIRECTIONAL;
+							desc.world_pos_or_dir = xform.basis.xform(Vector3(0, 0, 1)).normalized();
+							desc.linear_color_energy = Color(linear_col.r * energy, linear_col.g * energy, linear_col.b * energy, 1.0f);
+							if (refl_lights.size() < RendererRD::RTReflectionsEffect::MAX_REFLECTION_LIGHTS) {
+								refl_lights.push_back(desc);
+							}
+						} else {
+							float dist = cam_origin.distance_to(xform.origin);
+							if (light_storage->light_is_distance_fade_enabled(base)) {
+								float fade_begin = light_storage->light_get_distance_fade_begin(base);
+								float fade_length = light_storage->light_get_distance_fade_length(base);
+								if (dist > fade_begin) {
+									if (dist > fade_begin + fade_length) {
+										continue;
+									}
+									energy *= Math::smoothstep(0.0f, 1.0f, 1.0f - (dist - fade_begin) / MAX(fade_length, 1e-4f));
+								}
+							}
+							if (physical_units) {
+								energy *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
+								if (ltype == RSE::LIGHT_OMNI) {
+									energy *= 1.0f / (Math::PI * 4.0f);
+								} else if (ltype == RSE::LIGHT_AREA) {
+									energy *= 1.0f / (Math::PI * 2.0f);
+								} else {
+									energy *= 1.0f / Math::PI;
+								}
+							} else {
+								energy *= Math::PI;
+							}
+							energy *= exposure_norm;
+
+							float range = MAX(0.001f, light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE));
+							desc.inv_radius = 1.0f / range;
+							desc.attenuation = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
+							desc.world_pos_or_dir = xform.origin;
+							desc.world_spot_dir = xform.basis.xform(Vector3(0, 0, -1)).normalized();
+							desc.linear_color_energy = Color(linear_col.r * energy, linear_col.g * energy, linear_col.b * energy, 1.0f);
+
+							if (ltype == RSE::LIGHT_OMNI) {
+								desc.type = RendererRD::RTReflectionsEffect::LIGHT_TYPE_OMNI;
+							} else if (ltype == RSE::LIGHT_SPOT) {
+								desc.type = RendererRD::RTReflectionsEffect::LIGHT_TYPE_SPOT;
+								desc.cos_spot_angle = Math::cos(Math::deg_to_rad(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE)));
+								desc.inv_spot_attenuation = 1.0f / MAX(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ATTENUATION), 1e-4f);
+							} else {
+								desc.type = RendererRD::RTReflectionsEffect::LIGHT_TYPE_AREA;
+							}
+
+							PositionalCandidate cand;
+							cand.dist_sq = dist * dist;
+							cand.desc = desc;
+							pos_candidates.push_back(cand);
+						}
+					}
+
+					// Select nearest positional lights for remaining slots.
+					while (refl_lights.size() < RendererRD::RTReflectionsEffect::MAX_REFLECTION_LIGHTS && !pos_candidates.is_empty()) {
+						uint32_t best = 0;
+						for (uint32_t j = 1; j < pos_candidates.size(); j++) {
+							if (pos_candidates[j].dist_sq < pos_candidates[best].dist_sq) {
+								best = j;
+							}
+						}
+						refl_lights.push_back(pos_candidates[best].desc);
+						pos_candidates.remove_at_unordered(best);
+					}
+				}
+
+				RID main_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					main_depth_views[v] = rb->get_depth_texture(v);
+				}
+
+				if (run_rt_refl_opaque) {
+					if (p_use_rt_reflections_opaque_selective && rb_data->has_rt_refl_opaque()) {
+						RID sel_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+						RID sel_nr_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+						for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+							sel_depth_views[v] = rb_data->get_rt_refl_opaque_depth(v);
+							sel_nr_views[v] = rb_data->get_rt_refl_opaque_normal_roughness(v);
+						}
+						rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, sel_depth_views, sel_nr_views, main_depth_views, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings);
+					} else {
+						rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, main_depth_views, p_normal_roughness_slices, nullptr, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings);
+					}
+					rb_data->ss_effects_data.rt_reflections_active = rb->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS);
+				}
+
+				if (run_rt_refl_transparent && rb_data->has_rt_refl_transparent()) {
+					RID trans_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+					RID trans_nr_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
+					for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+						trans_depth_views[v] = rb_data->get_rt_refl_transparent_depth(v);
+						trans_nr_views[v] = rb_data->get_rt_refl_transparent_normal_roughness(v);
+					}
+					// Transparent reflectors (e.g. water, glass) trace against opaque reflection geometry to prevent self-intersection.
+					rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, rb_data->ss_effects_data.rt_reflections_transparent, *hwrt_scene, trans_depth_views, trans_nr_views, main_depth_views, true, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings);
+					rb_data->ss_effects_data.rt_reflections_transparent_active = rb->has_texture(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, RB_RT_REFLECTIONS);
+				}
+			}
 		}
-	} else if (rb_data.is_valid()) {
-		rb_data->ss_effects_data.rt_shadows.history_valid = false;
 	}
 
 	if (rb_data.is_valid()) {
+		if (!run_rt_shadows) {
+			rb_data->ss_effects_data.rt_shadows.history_valid = false;
+		}
+		if (!run_rt_refl_opaque) {
+			rb_data->ss_effects_data.rt_reflections.history_valid = false;
+		}
+		if (!run_rt_refl_transparent) {
+			rb_data->ss_effects_data.rt_reflections_transparent.history_valid = false;
+		}
+
 		const bool rt_mode_changed = (rb_data->ss_effects_data.rt_shadows_active != prev_rt_shadows_active) ||
 				(rb_data->ss_effects_data.rt_shadows_active && (rb_data->ss_effects_data.rt_shadows.prev_lights_hash != prev_rt_lights_hash || rt_settings_changed));
 		if (rt_mode_changed) {
-			// Clear TAA history so toggling RT shadows ON/OFF or switching lights updates 100% immediately even in Editor Low Processor Usage Mode.
 			rb->clear_context(SNAME("taa"));
 			rb_data->ss_effects_data.rt_shadows.warmup_frames = rb_data->ss_effects_data.rt_shadows_active ? 8u : 1u;
 		}
 		if (rb_data->ss_effects_data.rt_shadows.warmup_frames > 0) {
 			rb_data->ss_effects_data.rt_shadows.warmup_frames--;
+			RenderingServerDefault::redraw_request();
+		}
+
+		const bool selection_changed = (scene_state.rt_reflection_selection_hash != prev_rt_refl_selection_hash);
+		rb_data->ss_effects_data.prev_rt_refl_selection_hash = scene_state.rt_reflection_selection_hash;
+		const bool any_rt_refl_active = rb_data->ss_effects_data.rt_reflections_active || rb_data->ss_effects_data.rt_reflections_transparent_active;
+		const bool rt_refl_mode_changed = (rb_data->ss_effects_data.rt_reflections_active != prev_rt_reflections_active) ||
+				(rb_data->ss_effects_data.rt_reflections_transparent_active != prev_rt_reflections_transparent_active) ||
+				(any_rt_refl_active && (rt_refl_settings_changed || selection_changed));
+		if (rt_refl_mode_changed) {
+			rb->clear_context(SNAME("taa"));
+			rb_data->ss_effects_data.rt_reflections.history_valid = false;
+			rb_data->ss_effects_data.rt_reflections_transparent.history_valid = false;
+			rb_data->ss_effects_data.rt_reflections.warmup_frames = any_rt_refl_active ? 8u : 1u;
+		}
+		if (rb_data->ss_effects_data.rt_reflections.warmup_frames > 0) {
+			rb_data->ss_effects_data.rt_reflections.warmup_frames--;
 			RenderingServerDefault::redraw_request();
 		}
 	}
@@ -2195,6 +2563,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_ssr = false;
 	bool using_sscs = false;
 	bool using_rt_shadows = false;
+	bool using_rt_reflections = false;
 	bool using_hddagi = false;
 	bool using_hddagi_screen_probes = false;
 	bool using_hddagi_screen_radiance = false;
@@ -2284,6 +2653,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
+		if (rb_data.is_valid() && hwrt_scene != nullptr && rt_reflections_effect != nullptr && rt_reflections_effect->is_initialized() &&
+				get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/enabled")) {
+			using_rt_reflections = true;
+		}
+
 		if (p_render_data->scene_data->view_count > 1) {
 			color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
 			// Try enabling here in case is_xr_enabled() returns false.
@@ -2314,12 +2690,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 	render_list[RENDER_LIST_TRANSPARENT_SSR].sort_by_key();
+	if (using_rt_reflections) {
+		render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].sort_by_key();
+		render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].sort_by_key();
+	}
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
 	_fill_instance_data(RENDER_LIST_TRANSPARENT_SSR);
+	if (using_rt_reflections) {
+		_fill_instance_data(RENDER_LIST_RT_REFLECTION_OPAQUE);
+		_fill_instance_data(RENDER_LIST_RT_REFLECTION_TRANSPARENT);
+	}
+
+	const bool rt_refl_default_all = using_rt_reflections && (GLOBAL_GET_CACHED(int, "rendering/raytracing/reflections/default_mode") == 1);
+	const bool using_rt_reflections_opaque = using_rt_reflections && rb_data.is_valid() && render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].elements.size() > 0;
+	const bool using_rt_reflections_opaque_selective = using_rt_reflections_opaque && (!rt_refl_default_all || scene_state.has_rt_reflection_disabled_opaque);
+	const bool using_rt_reflections_transparent = using_rt_reflections && rb_data.is_valid() && render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].elements.size() > 0;
+	using_rt_reflections = using_rt_reflections_opaque || using_rt_reflections_transparent;
 
 	// Transparent surfaces that opted in get reflections of their own, traced from a dedicated pre-pass.
 	bool using_transparent_ssr = using_ssr && rb_data.is_valid() && render_list[RENDER_LIST_TRANSPARENT_SSR].elements.size() > 0;
@@ -2336,12 +2726,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					using_ssil ||
 					using_sscs ||
 					using_rt_shadows ||
+					using_rt_reflections ||
 					ce_needs_normal_roughness ||
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
 					scene_state.used_normal_texture) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 			}
-		} else if (using_rt_shadows || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
+		} else if (using_rt_shadows || using_rt_reflections || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2397,7 +2788,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	// Update the global pipeline requirements with all the features found to be in use in this scene.
-	if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || global_surface_data.normal_texture_used) {
+	if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || global_surface_data.normal_texture_used || using_rt_reflections_opaque_selective || using_rt_reflections_transparent) {
 		global_pipeline_data_required.use_normal_and_roughness = true;
 	}
 
@@ -2522,7 +2913,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
 	bool debug_hddagi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_PROBES;
-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_rt_shadows || using_ssil || using_hddagi_screen_probes;
+	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_rt_shadows || using_rt_reflections || using_ssil || using_hddagi_screen_probes;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
 	// The transparent SSR pre-pass and its shading read the opaque depth and normal/roughness from the depth pre-pass.
@@ -2550,7 +2941,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
-		bool finish_depth = using_ssao || using_ssil || using_rt_shadows || using_hddagi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
+		bool finish_depth = using_ssao || using_ssil || using_rt_shadows || using_rt_reflections || using_hddagi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		const uint32_t depth_pass_flags = hddagi_screen_probe_motion_vectors_required ? COLOR_PASS_FLAG_MOTION_VECTORS : 0;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, depth_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
@@ -2589,6 +2980,32 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	if (depth_pre_pass && using_rt_reflections_opaque_selective) {
+		RENDER_TIMESTAMP("Render Selective RT Reflection Pre-Pass (Opaque)");
+		RD::get_singleton()->draw_command_begin_label("Render Selective RT Reflection Pre-Pass (Opaque)");
+
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_RT_REFLECTION_OPAQUE, p_render_data, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+
+		Vector<Color> rt_refl_clear = { Color(0, 0, 0, 0) };
+		RenderListParameters render_list_params(render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].elements.ptr(), render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].elements.size(), reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+		_render_list_with_draw_list(&render_list_params, rb_data->get_rt_refl_opaque_fb(), RD::DRAW_CLEAR_ALL, rt_refl_clear, 0.0f, 0u, p_render_data->render_region);
+
+		RD::get_singleton()->draw_command_end_label();
+	}
+
+	if (depth_pre_pass && using_rt_reflections_transparent) {
+		RENDER_TIMESTAMP("Render RT Reflection Pre-Pass (Transparent)");
+		RD::get_singleton()->draw_command_begin_label("Render RT Reflection Pre-Pass (Transparent)");
+
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_RT_REFLECTION_TRANSPARENT, p_render_data, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+
+		Vector<Color> rt_refl_clear = { Color(0, 0, 0, 0) };
+		RenderListParameters render_list_params(render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].elements.ptr(), render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].element_info.ptr(), render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].elements.size(), reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+		_render_list_with_draw_list(&render_list_params, rb_data->get_rt_refl_transparent_fb(), RD::DRAW_CLEAR_ALL, rt_refl_clear, 0.0f, 0u, p_render_data->render_region);
+
+		RD::get_singleton()->draw_command_end_label();
+	}
+
 	{
 		if (ce_pre_opaque_resolved_color) {
 			// We haven't rendered color data yet so...
@@ -2619,7 +3036,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 	}
-	_pre_opaque_render(p_render_data, depth_pre_pass, using_ssao, using_ssil, using_ssr, using_transparent_ssr, using_sscs, using_rt_shadows, using_hddagi, using_hddagi_screen_probes, using_hddagi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+	const bool all_opaque_use_rt_refl = using_rt_reflections_opaque && !using_rt_reflections_opaque_selective;
+	_pre_opaque_render(p_render_data, depth_pre_pass, using_ssao, using_ssil, using_ssr && (!all_opaque_use_rt_refl || using_transparent_ssr), using_transparent_ssr, using_sscs, using_rt_shadows, using_rt_reflections_opaque, using_rt_reflections_opaque_selective, using_rt_reflections_transparent, radiance_texture, p_default_bg_color, using_hddagi, using_hddagi_screen_probes, using_hddagi || using_voxelgi, normal_roughness_views, voxel_gi_views);
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
@@ -4610,6 +5028,30 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
+	{
+		RD::Uniform u;
+		u.binding = 43;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+
+		const StringName rt_refl_scope = (p_render_list == RENDER_LIST_ALPHA) ? RB_SCOPE_RT_REFLECTIONS_TRANSPARENT : RB_SCOPE_RT_REFLECTIONS;
+		RID rt_refl_tex;
+		if (rb_data.is_valid() && rb->has_texture(rt_refl_scope, RB_RT_REFLECTIONS)) {
+			rt_refl_tex = rb->get_texture(rt_refl_scope, RB_RT_REFLECTIONS);
+		}
+		RID texture = rt_refl_tex.is_valid() ? rt_refl_tex : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 44;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+
+		RID rt_trans_depth = (p_render_list == RENDER_LIST_ALPHA && rb_data.is_valid() && rb_data->has_rt_refl_transparent()) ? rb_data->get_rt_refl_transparent_depth() : RID();
+		RID texture = rt_trans_depth.is_valid() ? rt_trans_depth : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		u.append_id(texture);
+		uniforms.push_back(u);
+	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
 		RD::Uniform u;
@@ -6191,6 +6633,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	if (RendererRD::HWRTScene::is_supported()) {
 		hwrt_scene = memnew(RendererRD::HWRTScene);
 		rt_shadows_effect = memnew(RendererRD::RTShadowsEffect);
+		rt_reflections_effect = memnew(RendererRD::RTReflectionsEffect);
 	}
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
@@ -6199,6 +6642,11 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (rt_reflections_effect != nullptr) {
+		memdelete(rt_reflections_effect);
+		rt_reflections_effect = nullptr;
+	}
+
 	if (rt_shadows_effect != nullptr) {
 		memdelete(rt_shadows_effect);
 		rt_shadows_effect = nullptr;

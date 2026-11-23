@@ -1,0 +1,159 @@
+# Nekodot 硬件光线追踪（Vulkan Inline Ray Tracing）使用与着色器规范
+
+本文档说明 Nekodot 基于 Vulkan `VK_KHR_ray_query` + `bufferDeviceAddress` 实现的**硬件光追阴影（RT Shadows）**与**硬件光追反射（RT Reflections）**的配置方式、逐光源/逐物体控制规则，以及**自定义 Shader 材质的 Uniform 命名规范**。
+
+---
+
+## 1. 运行要求
+
+- 渲染后端：**Forward+**（Vulkan）。
+- 硬件特性：GPU 与驱动需支持 `VK_KHR_acceleration_structure`、`VK_KHR_ray_query` 与 `VK_KHR_buffer_device_address`（如 NVIDIA RTX / AMD RDNA2+ / Intel Arc 等）。
+- 不支持的设备上会自动跳过光追初始化，安全回退到传统 ShadowMap / IBL / SSR 管线。
+
+---
+
+## 2. 项目设置（Project Settings）
+
+所有开关位于 **Project Settings → Rendering → Raytracing**（需开启 Advanced Settings）：
+
+### 全局总开关
+| 设置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `rendering/raytracing/enabled` | `true` | 硬件光追总开关 |
+
+### 光追阴影（RT Shadows）
+| 设置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `rendering/raytracing/shadows/enabled` | `true` | 启用 RT 阴影子系统 |
+| `rendering/raytracing/shadows/default_mode` | `0 (Per-Light Opt-In)` | `0` = 仅开启设为 `Enabled` 的光源；`1` = 所有投射阴影的光源默认启用 |
+| `rendering/raytracing/shadows/colored_translucent_shadows` | `true` | 多层彩色半透明透射阴影（如彩绘玻璃） |
+| `rendering/raytracing/shadows/max_translucent_bounces` | `8` | 单条阴影射线最多穿透的半透明层数（1~32） |
+| `rendering/raytracing/shadows/soft_shadow_samples` | `1` | 软阴影每像素采样数（1~8，配合 SVGF 时空降噪） |
+| `rendering/raytracing/shadows/max_lights` | `4` | 单帧最多同时走 RT 阴影的光源数（1~8） |
+| `rendering/raytracing/shadows/normal_bias` | `0.004` | 阴影射线起点法线偏移 |
+| `rendering/raytracing/shadows/max_multimesh_instances` | `8192` | 单个 `MultiMesh` 进入 TLAS 的最大实例数上限 |
+
+### 光追反射（RT Reflections）
+| 设置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `rendering/raytracing/reflections/enabled` | `false` | 启用 RT 反射子系统 |
+| `rendering/raytracing/reflections/default_mode` | `0 (Per-Object Opt-In)` | `0` = 仅开启设为 `Enabled` 的物体；`1` = 所有不透明物体默认启用 |
+| `rendering/raytracing/reflections/max_roughness` | `0.75` | 追踪 RT 反射的最大粗糙度，接近该值时平滑淡出回退至 IBL / Probe |
+| `rendering/raytracing/reflections/max_distance` | `100.0` | 反射射线最大追踪距离，同时决定相机周围视锥外几何体的收集半径 |
+| `rendering/raytracing/reflections/normal_bias` | `0.01` | 反射射线起点法线偏移 |
+| `rendering/raytracing/reflections/half_resolution` | `false` | 半分辨率追踪与降噪（性能优先模式） |
+| `rendering/raytracing/reflections/raytraced_hit_shadows` | `true` | 在反射命中点发射二次硬阴影射线，使阴影呈现在反射画面中 |
+
+---
+
+## 3. 逐光源 / 逐物体控制规则（`Auto` / `Enabled` / `Disabled`）
+
+- 光源属性：`Light3D.shadow_raytraced_mode`
+- 物体属性：`GeometryInstance3D.raytraced_reflection_mode`（位于 Inspector 的 **Geometry** 分组）
+
+两者均遵循统一的真值表：
+
+| 节点 / 光源设置 | `default_mode = Opt-In`（默认） | `default_mode = All` |
+| :--- | :--- | :--- |
+| **`Auto`**（默认） | **关闭**（走传统管线） | **开启**（走光追管线） |
+| **`Enabled`** | **开启**（强制走光追） | **开启**（强制走光追） |
+| **`Disabled`** | **关闭**（强制走传统） | **关闭**（强制走传统） |
+
+### 半透明物体（如水面、玻璃）开启 RT 反射
+- 将半透明 `GeometryInstance3D` 的 **`raytraced_reflection_mode` 设为 `Enabled`** 即可直接进入独立的半透明 RT 反射通道，**无需修改水面 Shader 的 `render_mode`**。
+- 若半透明材质本身已开启 `transparent_ssr`（StandardMaterial3D 属性或 `render_mode transparent_ssr;`），在 `Auto` 模式下也会自动升级为半透明 RT 反射；若想强制禁用，将节点设为 `Disabled` 即可。
+- **注意**：半透明物体需写入深度（默认 `depth_draw_opaque` 或 `depth_draw_always` 均可；不要设置 `render_mode depth_draw_never;`），才能在半透明 Pre-Pass 中记录精确的表面深度与波纹法线。
+
+---
+
+## 4. 自定义 Shader 材质规范（重要）
+
+Nekodot 的光追使用 **Inline Ray Query（单一 Compute Shader 追踪）**，射线命中三角面时**不会执行**被命中材质的自定义 `fragment()` 或 `light()` 代码，而是由引擎在 CPU 端（`MaterialStorage::material_get_rt_data()`）按 **StandardMaterial3D 的标准 Uniform 命名**静态提取材质参数，再在 GPU 端统一求值：
+
+```glsl
+hit_albedo   = albedo * texture_albedo(uv * uv1_scale.xy + uv1_offset.xy) * instance_color [* vertex_color];
+hit_rough    = roughness * texture_roughness(...).g;
+hit_emission = emission * emission_energy + texture_emission(...).rgb * emission_energy;
+```
+
+### 4.1 引擎识别的标准 Uniform 列表
+
+如果希望自定义 `ShaderMaterial` 在 **RT 阴影（Alpha 镂空 / 彩色透射）** 与 **RT 反射（命中点颜色 / 粗糙度 / 自发光）** 中表现一致，请遵循以下命名规范：
+
+| Uniform 名称 | 建议声明类型 | 作用 | 未定义时的默认值 |
+| :--- | :--- | :--- | :--- |
+| `albedo` | `uniform vec4 albedo : source_color = vec4(1.0);` | 基础色与透明度（会自动做 sRGB → Linear 转换） | `Color(1, 1, 1, 1)`（纯白） |
+| `texture_albedo` | `uniform sampler2D texture_albedo : source_color;` | 主颜色贴图（RGB 乘入 Albedo，A 用于 Alpha Scissor 与半透明透射） | 无贴图 |
+| `roughness` | `uniform float roughness : hint_range(0.0, 1.0) = 1.0;` | 反射命中点的粗糙度 | `1.0` |
+| `texture_roughness` | `uniform sampler2D texture_roughness;` | 粗糙度贴图（读取 `.g` 通道并与 `roughness` 相乘） | 无贴图 |
+| `metallic` | `uniform float metallic : hint_range(0.0, 1.0) = 0.0;` | 反射命中点的金属度 | `0.0` |
+| `emission` | `uniform vec4 emission : source_color = vec4(0.0);` | 反射命中点的自发光颜色（sRGB → Linear） | `Color(0, 0, 0, 0)` |
+| `emission_energy` | `uniform float emission_energy = 1.0;` | 自发光强度倍率 | `1.0` |
+| `texture_emission` | `uniform sampler2D texture_emission : source_color;` | 自发光贴图（叠加模式） | 无贴图 |
+| `uv1_scale` | `uniform vec3 uv1_scale = vec3(1.0);` | UV1 缩放（取 `.xy`） | `(1, 1, 1)` |
+| `uv1_offset` | `uniform vec3 uv1_offset = vec3(0.0);` | UV1 偏移（取 `.xy`） | `(0, 0, 0)` |
+| `alpha_scissor_threshold` | `uniform float alpha_scissor_threshold = 0.5;` | Alpha 镂空阈值（需同时在 Shader 中使用 `ALPHA_SCISSOR_THRESHOLD`） | `0.5` |
+| `shadow_transmittance` | `uniform float shadow_transmittance = 1.0;` | 彩色半透明阴影透射倍率（可选扩展参数） | `1.0` |
+
+> **贴图类型要求**：`texture_albedo`、`texture_roughness`、`texture_emission` 必须为普通 2D 纹理（`TEXTURE_TYPE_2D`）。
+
+### 4.2 常见自定义 Shader 适配示例
+
+#### A. 镂空植被 / 铁丝网（Alpha Scissor，同时适配 RT 阴影与 RT 反射）
+```glsl
+shader_type spatial;
+render_mode cull_disabled;
+
+uniform vec4 albedo : source_color = vec4(1.0);
+uniform sampler2D texture_albedo : source_color, filter_linear_mipmap;
+uniform float alpha_scissor_threshold : hint_range(0.0, 1.0) = 0.5;
+uniform float roughness : hint_range(0.0, 1.0) = 0.8;
+
+void fragment() {
+	vec4 tex = texture(texture_albedo, UV) * albedo;
+	ALBEDO = tex.rgb;
+	ALPHA = tex.a;
+	ALPHA_SCISSOR_THRESHOLD = alpha_scissor_threshold;
+	ROUGHNESS = roughness;
+}
+```
+
+#### B. 程序化着色材质（如地形混合、风格化渐变、无单一 Albedo 贴图）
+如果 `fragment()` 通过噪声、高度或 Splatmap 程序化计算颜色，RT 反射无法执行这些逻辑；若不声明 `albedo`，反射命中时会默认变成白色。只需声明一个代表色 `albedo` 供光追读取即可（即使 `fragment()` 不直接使用它，或用作整体色调）：
+```glsl
+shader_type spatial;
+
+// 供 RT 反射在二次命中时读取的代表色（例如草地/岩壁主色调）
+uniform vec4 albedo : source_color = vec4(0.28, 0.42, 0.22, 1.0);
+uniform float roughness = 0.85;
+```
+
+#### C. 反射用自定义水面 Shader
+水面作为**反射接收面**时，其自身深度、波纹法线（`NORMAL_MAP` / `NORMAL`）和粗糙度（`ROUGHNESS`）会通过专用 Pre-Pass 精确光栅化，因此**完全支持任意自定义水面波纹、菲涅尔与屏幕空间折射**：
+```glsl
+shader_type spatial;
+render_mode blend_mix, cull_disabled; // 注意：不要使用 depth_draw_never
+
+void fragment() {
+	// 自由编写波纹法线、折射、深度雾化等逻辑
+	NORMAL_MAP = compute_water_ripple_normal(UV, TIME);
+	ALBEDO = vec3(0.04, 0.16, 0.22);
+	ROUGHNESS = 0.03;
+	METALLIC = 0.0;
+	ALPHA = 0.6;
+}
+```
+在场景中选中该水面节点，将 **Geometry → Raytraced Reflection Mode** 设为 **`Enabled`** 即可。
+> 说明：未声明 `albedo` / `texture_albedo` 的自定义半透明 Shader，在被**其它镜面**的二次反射射线命中时会自动按完全透明处理，避免在镜子中变成白色实心片。
+
+---
+
+## 5. 已知架构边界与注意事项
+
+1. **几何体支持范围**：
+   - 支持静态 `MeshInstance3D`、蒙皮/BlendShape 动态 `MeshInstance3D`（自动每帧更新动态 BLAS）以及 3D `MultiMeshInstance3D`（共享 BLAS + 逐实例变换与颜色）。
+   - **不支持自定义 `vertex()` 着色器顶点动画（WPO）**：例如草地/树叶通过 Shader `vertex()` 实现的风吹晃动，其形变仅存在于光栅化顶点阶段，未写回 BLAS 顶点缓冲，因此光追阴影和反射仍使用静止网格几何（这与 UE5 Lumen / 多数实时光追管线的标准一致；若需要动画物体参与光追形变，请使用骨骼蒙皮或 BlendShape）。
+2. **自定义光照模型**：
+   - 反射命中点统一使用标准 PBR（Lambert + GGX 直接光 + 天空 Octmap IBL + 自发光）着色，不执行自定义 `light()` 函数（如赛璐璐色阶光照）。
+3. **非投影自发光物体**：
+   - 即使 `cast_shadow = Off`，只要处于反射 `max_distance` 范围内，该物体仍会进入反射 TLAS（但不进入阴影 Mask），因此可以正常出现在镜面和水面反射中且不产生虚假阴影。

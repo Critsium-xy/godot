@@ -2896,7 +2896,9 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 	}
 	if (v_emission.get_type() == Variant::COLOR) {
 		Color e = Color(v_emission).srgb_to_linear();
-		r_data.emission_color = Color(e.r * emission_energy, e.g * emission_energy, e.b * emission_energy, 1.0f);
+		r_data.emission_color = Color(e.r * emission_energy, e.g * emission_energy, e.b * emission_energy, emission_energy);
+	} else {
+		r_data.emission_color.a = emission_energy;
 	}
 
 	Variant v_uv1_scale = get_param(s_uv1_scale);
@@ -2933,6 +2935,11 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 			r_data.is_double_sided = (sd_clustered->cull_mode == RSE::CULL_MODE_DISABLED);
 			r_data.albedo_from_vertex_color = sd_clustered->code.contains("albedo_tex *= COLOR");
 			r_data.vertex_color_is_srgb = sd_clustered->code.contains("Vertex Color is sRGB");
+			// Custom transparent shaders (e.g. procedural water/VFX) without standard `albedo` uniform or texture
+			// would otherwise default to opaque white (1,1,1,1) in secondary ray hits.
+			if (r_data.is_transparent && v_albedo.get_type() == Variant::NIL && !r_data.albedo_texture_rd.is_valid()) {
+				r_data.albedo_color.a = 0.0f;
+			}
 		}
 #endif // FORWARD_RD_ENABLED
 	}

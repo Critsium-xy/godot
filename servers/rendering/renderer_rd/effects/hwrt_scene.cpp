@@ -382,6 +382,7 @@ uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::Ma
 	}
 	gpu_mat.flags = flags;
 	gpu_mat.alpha_scissor_threshold = r_rt_data.alpha_scissor_threshold;
+	gpu_mat.emission_energy = r_rt_data.emission_color.a;
 
 	uint32_t mat_idx = gpu_materials.size();
 	gpu_materials.push_back(gpu_mat);
@@ -440,7 +441,7 @@ void HWRTScene::_ensure_material_buffer_capacity(uint32_t p_count) {
 	material_buffer_capacity = material_buffer.is_valid() ? new_cap : 0;
 }
 
-void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible) {
+void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections) {
 	tlas_valid = false;
 	if (!is_supported() || !p_render_data) {
 		return;
@@ -482,6 +483,9 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		}
 		if (surf_rt.compressed) {
 			gflags |= GEOM_FLAG_COMPRESSED;
+		}
+		if (surf_rt.position_compressed) {
+			gflags |= GEOM_FLAG_POS_COMPRESSED;
 		}
 		if (surf_rt.uv_offset != UINT32_MAX && surf_rt.attribute_buffer.is_valid()) {
 			gflags |= GEOM_FLAG_HAS_UV;
@@ -528,9 +532,30 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 
 	auto add_geometry_instance = [&](const RenderGeometryInstance *p_gi) {
 		const RenderGeometryInstanceBase *ginst = static_cast<const RenderGeometryInstanceBase *>(p_gi);
-		if (!ginst || !ginst->data || !ginst->data->cast_shadows) {
+		if (!ginst || !ginst->data) {
 			return;
 		}
+		const bool instance_casts_shadows = ginst->data->cast_shadows;
+		if (!instance_casts_shadows && !p_include_reflections) {
+			return;
+		}
+
+		auto compute_surface_mask = [&](const MaterialStorage::MaterialRTData &mat_rt) -> uint8_t {
+			uint8_t mask = 0;
+			if (instance_casts_shadows) {
+				if (mat_rt.is_transparent) {
+					if (p_include_translucent_from_visible) {
+						mask |= MASK_TRANSLUCENT_SHADOW;
+					}
+				} else if (mat_rt.casts_shadows) {
+					mask |= MASK_OPAQUE_SHADOW;
+				}
+			}
+			if (p_include_reflections) {
+				mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
+			}
+			return mask;
+		};
 
 		if (ginst->data->base_type == RSE::INSTANCE_MESH) {
 			RID mesh_rid = ginst->data->base;
@@ -555,11 +580,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				MaterialStorage::MaterialRTData mat_rt;
 				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
 
-				if (mat_rt.is_transparent) {
-					if (!p_include_translucent_from_visible) {
-						continue;
-					}
-				} else if (!mat_rt.casts_shadows) {
+				const uint8_t inst_mask = compute_surface_mask(mat_rt);
+				if (inst_mask == 0) {
 					continue;
 				}
 
@@ -594,7 +616,7 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				tlas_inst.hit_sbt_range = 0;
 				tlas_inst.blas = blas;
 				tlas_inst.flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
-				tlas_inst.mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
+				tlas_inst.mask = inst_mask;
 
 				tlas_instances.push_back(tlas_inst);
 			}
@@ -633,11 +655,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				MaterialStorage::MaterialRTData mat_rt;
 				uint32_t mat_idx = _register_frame_material(mat_rid, mat_rt);
 
-				if (mat_rt.is_transparent) {
-					if (!p_include_translucent_from_visible) {
-						continue;
-					}
-				} else if (!mat_rt.casts_shadows) {
+				const uint8_t inst_mask = compute_surface_mask(mat_rt);
+				if (inst_mask == 0) {
 					continue;
 				}
 
@@ -653,7 +672,6 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 
 				HWRTInstanceDataGPU base_gpu_inst = build_base_gpu_instance(surf_rt, mat_idx);
 				const BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
-				const uint8_t inst_mask = mat_rt.is_transparent ? MASK_TRANSLUCENT_SHADOW : MASK_OPAQUE_SHADOW;
 				const Transform3D aabb_xform = surf_rt.position_compressed
 						? Transform3D(Basis::from_scale(surf_rt.aabb.size), surf_rt.aabb.position)
 						: Transform3D();
@@ -744,11 +762,23 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		}
 	}
 
-	// 3. Collect all camera-visible shadow-casting instances (opaque, alpha-scissor, and transparent).
+	// 3. Collect all camera-visible instances (opaque, alpha-scissor, transparent, and non-shadow-casters when reflections are enabled).
 	if (p_render_data->instances) {
 		const PagedArray<RenderGeometryInstance *> &vis_instances = *p_render_data->instances;
 		for (uint32_t i = 0; i < vis_instances.size(); i++) {
 			const RenderGeometryInstance *gi = vis_instances[i];
+			if (gi && !seen_instances.has(gi)) {
+				seen_instances.insert(gi);
+				add_geometry_instance(gi);
+			}
+		}
+	}
+
+	// 4. Collect off-screen/behind-camera nearby instances for ray-traced reflections.
+	if (p_include_reflections && p_render_data->rt_extra_reflection_instances) {
+		const LocalVector<RenderGeometryInstance *> &extra_refl = *p_render_data->rt_extra_reflection_instances;
+		for (uint32_t i = 0; i < extra_refl.size(); i++) {
+			const RenderGeometryInstance *gi = extra_refl[i];
 			if (gi && !seen_instances.has(gi)) {
 				seen_instances.insert(gi);
 				add_geometry_instance(gi);

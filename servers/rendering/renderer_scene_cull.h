@@ -431,6 +431,7 @@ public:
 		Vector<RID> materials;
 
 		RSE::ShadowCastingSetting cast_shadows;
+		RSE::InstanceRayTracedReflectionMode raytraced_reflection_mode;
 
 		uint32_t layer_mask;
 		// Fit in 32 bits.
@@ -575,6 +576,7 @@ public:
 				update_item(this) {
 			base_type = RSE::INSTANCE_NONE;
 			cast_shadows = RSE::SHADOW_CASTING_SETTING_ON;
+			raytraced_reflection_mode = RSE::INSTANCE_RT_REFLECTION_AUTO;
 			receive_shadows = true;
 			visible = true;
 			layer_mask = 1;
@@ -1016,6 +1018,7 @@ public:
 	RendererSceneRender::RenderShadowData render_shadow_data[MAX_UPDATE_SHADOWS];
 	uint32_t max_shadows_used = 0;
 	LocalVector<RenderGeometryInstance *> rt_extra_shadow_casters;
+	LocalVector<RenderGeometryInstance *> rt_extra_reflection_instances;
 
 	RendererSceneRender::RenderHDDAGIData render_hddagi_data[HDDAGI_MAX_CASCADES * HDDAGI_MAX_REGIONS_PER_CASCADE];
 	RendererSceneRender::RenderHDDAGIUpdateData hddagi_update_data;
@@ -1065,6 +1068,7 @@ public:
 
 	virtual void instance_geometry_set_flag(RID p_instance, RSE::InstanceFlags p_flags, bool p_enabled);
 	virtual void instance_geometry_set_cast_shadows_setting(RID p_instance, RSE::ShadowCastingSetting p_shadow_casting_setting);
+	virtual void instance_geometry_set_raytraced_reflection_mode(RID p_instance, RSE::InstanceRayTracedReflectionMode p_mode);
 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material);
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material);
 

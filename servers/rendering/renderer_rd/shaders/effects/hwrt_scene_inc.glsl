@@ -13,12 +13,16 @@
 #define HWRT_MASK_OPAQUE_SHADOW (1u << 0)
 #define HWRT_MASK_TRANSLUCENT_SHADOW (1u << 1)
 #define HWRT_MASK_ALL_SHADOW (HWRT_MASK_OPAQUE_SHADOW | HWRT_MASK_TRANSLUCENT_SHADOW)
+#define HWRT_MASK_OPAQUE_REFLECTION (1u << 2)
+#define HWRT_MASK_TRANSLUCENT_REFLECTION (1u << 3)
+#define HWRT_MASK_ALL_REFLECTION (HWRT_MASK_OPAQUE_REFLECTION | HWRT_MASK_TRANSLUCENT_REFLECTION)
 
 #define HWRT_GEOM_FLAG_INDEX_16BIT (1u << 0)
 #define HWRT_GEOM_FLAG_COMPRESSED (1u << 1)
 #define HWRT_GEOM_FLAG_HAS_UV (1u << 2)
 #define HWRT_GEOM_FLAG_HAS_COLOR (1u << 3)
 #define HWRT_GEOM_FLAG_HAS_INDEX (1u << 4)
+#define HWRT_GEOM_FLAG_POS_COMPRESSED (1u << 5)
 
 #define HWRT_MAT_FLAG_TRANSPARENT (1u << 0)
 #define HWRT_MAT_FLAG_ALPHA_SCISSOR (1u << 1)
@@ -56,7 +60,7 @@ struct HWRTMaterialData {
 	int emission_tex_index;
 	uint flags;
 	float alpha_scissor_threshold;
-	float pad0;
+	float emission_energy;
 	float pad1;
 	float pad2;
 };
@@ -171,4 +175,82 @@ vec4 hwrt_evaluate_albedo_alpha(HWRTInstanceData inst, HWRTMaterialData mat, uin
 	}
 
 	return result;
+}
+
+vec3 hwrt_fetch_vertex_position(HWRTInstanceData inst, HWRTUintBuffer vtx_buf, uint v_idx) {
+	uint word_offset = (v_idx * inst.vertex_stride) >> 2u;
+	if (bool(inst.geometry_flags & HWRT_GEOM_FLAG_POS_COMPRESSED)) {
+		vec2 xy = unpackUnorm2x16(vtx_buf.data[word_offset]);
+		vec2 zw = unpackUnorm2x16(vtx_buf.data[word_offset + 1u]);
+		return vec3(xy.x, xy.y, zw.x);
+	} else {
+		return vec3(
+				uintBitsToFloat(vtx_buf.data[word_offset]),
+				uintBitsToFloat(vtx_buf.data[word_offset + 1u]),
+				uintBitsToFloat(vtx_buf.data[word_offset + 2u]));
+	}
+}
+
+vec3 hwrt_fetch_triangle_world_normal(HWRTInstanceData inst, uvec3 tri, mat4x3 world_to_object, vec3 ray_dir) {
+	if (inst.vertex_address == uint64_t(0)) {
+		return -ray_dir;
+	}
+	HWRTUintBuffer vtx_buf = HWRTUintBuffer(inst.vertex_address);
+	vec3 p0 = hwrt_fetch_vertex_position(inst, vtx_buf, tri.x);
+	vec3 p1 = hwrt_fetch_vertex_position(inst, vtx_buf, tri.y);
+	vec3 p2 = hwrt_fetch_vertex_position(inst, vtx_buf, tri.z);
+	vec3 obj_n = cross(p1 - p0, p2 - p0);
+	// Covariant normal transform: n_world = transpose(mat3(world_to_object)) * obj_n = obj_n * mat3(world_to_object).
+	vec3 world_n = obj_n * mat3(world_to_object);
+	float len2 = dot(world_n, world_n);
+	if (len2 < 1e-12) {
+		return -ray_dir;
+	}
+	world_n *= inversesqrt(len2);
+	if (dot(world_n, ray_dir) > 0.0) {
+		world_n = -world_n;
+	}
+	return world_n;
+}
+
+void hwrt_evaluate_surface_material(
+		HWRTInstanceData inst,
+		HWRTMaterialData mat,
+		uvec3 tri,
+		vec2 bary,
+		out vec4 out_albedo,
+		out vec3 out_emission,
+		out float out_roughness,
+		out float out_metallic) {
+	out_albedo = mat.albedo_color * inst.instance_color;
+	out_emission = mat.emission_roughness.rgb;
+	out_roughness = clamp(mat.emission_roughness.a, 0.0, 1.0);
+	out_metallic = clamp(mat.uv1_scale_metallic.a, 0.0, 1.0);
+
+	bool need_uv = (mat.albedo_tex_index >= 0) || (mat.roughness_tex_index >= 0) || (mat.emission_tex_index >= 0);
+	vec2 uv = vec2(0.0);
+	if (need_uv) {
+		uv = hwrt_fetch_triangle_uv(inst, tri, bary);
+		uv = uv * mat.uv1_scale_metallic.xy + mat.uv1_offset_trans.xy;
+	}
+
+	if (mat.albedo_tex_index >= 0 && mat.albedo_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+		vec4 tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.albedo_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
+		out_albedo *= tex;
+	}
+
+	if (bool(mat.flags & HWRT_MAT_FLAG_ALBEDO_FROM_VCOLOR)) {
+		vec4 vc = hwrt_fetch_triangle_color(inst, tri, bary, bool(mat.flags & HWRT_MAT_FLAG_VCOLOR_SRGB));
+		out_albedo *= vc;
+	}
+
+	if (mat.roughness_tex_index >= 0 && mat.roughness_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+		float r_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.roughness_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0).g;
+		out_roughness = clamp(out_roughness * r_tex, 0.0, 1.0);
+	}
+
+	if (mat.emission_tex_index >= 0 && mat.emission_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+		vec3 e_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.emission_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0).rgb;
+		out_emission += e_tex * mat.emission_energy;
+	}
 }

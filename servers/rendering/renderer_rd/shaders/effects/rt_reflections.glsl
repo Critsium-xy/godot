@@ -1,0 +1,459 @@
+#[compute]
+
+#version 460
+
+#VERSION_DEFINES
+
+#include "hwrt_scene_inc.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef RT_REFL_MAX_LIGHTS
+#define RT_REFL_MAX_LIGHTS 16
+#endif
+
+#define RT_PI 3.14159265359
+
+#define RT_REFL_FLAG_ORTHOGONAL (1u << 0)
+#define RT_REFL_FLAG_HIT_SHADOWS (1u << 1)
+#define RT_REFL_FLAG_USE_REFL_CUBEMAP (1u << 2)
+#define RT_REFL_FLAG_USE_REFL_COLOR (1u << 3)
+#define RT_REFL_FLAG_USE_AMBIENT_LIGHT (1u << 4)
+#define RT_REFL_FLAG_USE_AMBIENT_CUBEMAP (1u << 5)
+#define RT_REFL_FLAG_HALF_RES (1u << 6)
+#define RT_REFL_FLAG_CHECK_OCCLUDER (1u << 7)
+#define RT_REFL_FLAG_OPAQUE_ONLY (1u << 8)
+
+struct RTReflLight {
+	vec4 pos_or_dir;   // xyz = world dir to light (dir) or world pos (pos), w = type (0=dir, 1=omni, 2=spot, 3=area)
+	vec4 color_range;  // rgb = linear color * energy * exposure, a = inv_radius
+	vec4 spot_dir_cos; // xyz = world forward dir, w = cos_spot_angle
+	vec4 params;       // x = attenuation, y = inv_spot_attenuation, z = casts_shadow, w = shadow_opacity
+};
+
+// Set 1: Reflection pass inputs & outputs
+layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
+layout(set = 1, binding = 1) uniform sampler2D normal_roughness_buffer;
+#ifdef MODE_OCTMAP_ARRAY
+layout(set = 1, binding = 2) uniform sampler2DArray radiance_octmap;
+#else
+layout(set = 1, binding = 2) uniform sampler2D radiance_octmap;
+#endif
+layout(rgba16f, set = 1, binding = 3) uniform restrict writeonly image2D output_reflection;
+layout(r16f, set = 1, binding = 4) uniform restrict writeonly image2D output_hit_dist;
+layout(set = 1, binding = 6) uniform sampler2D occluder_depth_buffer;
+
+layout(set = 1, binding = 5, std140) uniform RTReflectionParams {
+	mat4 inv_projection;
+	mat4 cam_transform;
+	mat4 sky_inv_orientation;
+	vec4 ambient_color_energy;     // rgb = linear ambient * energy, a = bg_energy_multiplier
+	vec4 reflection_color_sky_mix; // rgb = linear reflection color, a = ambient_color_sky_mix
+	vec4 sky_params;               // x = border_size, y = max_roughness_lod, z = ibl_exposure_norm, w = emissive_exposure_norm
+	ivec2 trace_size;
+	ivec2 full_size;
+	float max_roughness;
+	float max_distance;
+	float normal_bias;
+	uint frame_index;
+	uint flags;
+	uint light_count;
+	uint pad0;
+	uint pad1;
+	RTReflLight lights[RT_REFL_MAX_LIGHTS];
+}
+params;
+
+float decode_roughness(float raw_w) {
+	float r = raw_w;
+	if (r > 0.5) {
+		r = 1.0 - r;
+	}
+	return clamp(r / (127.0 / 255.0), 0.0, 1.0);
+}
+
+vec2 dir_to_oct_uv(vec3 n) {
+	vec3 p = n / (abs(n.x) + abs(n.y) + abs(n.z));
+	vec2 uv = p.xy;
+	if (p.z < 0.0) {
+		vec2 s = vec2(uv.x >= 0.0 ? 1.0 : -1.0, uv.y >= 0.0 ? 1.0 : -1.0);
+		uv = (1.0 - abs(uv.yx)) * s;
+	}
+	uv = uv * 0.5 + 0.5;
+	float border = params.sky_params.x;
+	return uv * (1.0 - border * 2.0) + border;
+}
+
+vec3 sample_radiance_octmap(vec3 world_dir, float roughness_val) {
+	vec3 sky_dir = normalize((params.sky_inv_orientation * vec4(world_dir, 0.0)).xyz);
+	vec2 oct_uv = dir_to_oct_uv(sky_dir);
+	float max_lod = params.sky_params.y;
+	float lod = clamp(sqrt(clamp(roughness_val, 0.0, 1.0)) * max_lod, 0.0, max_lod);
+
+#ifdef MODE_OCTMAP_ARRAY
+	float layer_lo = floor(lod);
+	float layer_hi = min(layer_lo + 1.0, max_lod);
+	float frac = lod - layer_lo;
+	vec3 a = textureLod(radiance_octmap, vec3(oct_uv, layer_lo), 0.0).rgb;
+	vec3 b = textureLod(radiance_octmap, vec3(oct_uv, layer_hi), 0.0).rgb;
+	return mix(a, b, frac);
+#else
+	return textureLod(radiance_octmap, oct_uv, lod).rgb;
+#endif
+}
+
+vec3 evaluate_sky_reflection(vec3 world_dir, float roughness_val) {
+	if (bool(params.flags & RT_REFL_FLAG_USE_REFL_CUBEMAP)) {
+		vec3 rad = sample_radiance_octmap(world_dir, roughness_val);
+		return rad * params.sky_params.z * params.ambient_color_energy.a;
+	} else if (bool(params.flags & RT_REFL_FLAG_USE_REFL_COLOR)) {
+		return params.reflection_color_sky_mix.rgb;
+	}
+	return vec3(0.0);
+}
+
+vec3 evaluate_ambient_irradiance(vec3 world_normal) {
+	if (!bool(params.flags & RT_REFL_FLAG_USE_AMBIENT_LIGHT)) {
+		return vec3(0.0);
+	}
+	vec3 amb = params.ambient_color_energy.rgb;
+	if (bool(params.flags & RT_REFL_FLAG_USE_AMBIENT_CUBEMAP)) {
+		vec3 sky_amb = sample_radiance_octmap(world_normal, 1.0) * params.sky_params.z * params.ambient_color_energy.a;
+		amb = mix(amb, sky_amb, params.reflection_color_sky_mix.a);
+	}
+	return amb;
+}
+
+vec2 pixel_rand_2d(ivec2 px, uint frame) {
+	// Spatiotemporal low-discrepancy pair combining screen hash and R2 golden progression.
+	float h1 = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+	float h2 = fract(37.4193721 * fract(dot(vec2(px) + vec2(17.0, 31.0), vec2(0.04391271, 0.01173829))));
+	float f = float(frame & 1023u);
+	return vec2(
+			fract(h1 + f * 0.7548776662466927),
+			fract(h2 + f * 0.5698402909980532));
+}
+
+void make_tangent_frame(vec3 n, out vec3 t, out vec3 b) {
+	vec3 ref_axis = (abs(n.y) < 0.999) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+	t = normalize(cross(ref_axis, n));
+	b = cross(n, t);
+}
+
+vec3 sample_ggx_reflection_dir(vec3 view_dir, vec3 normal_dir, float roughness, vec2 xi) {
+	float alpha = max(roughness * roughness, 0.0016);
+	float alpha2 = alpha * alpha;
+	// Gently trim extreme grazing tail of the GGX distribution to reduce firefly variance.
+	float u1 = xi.x * 0.90;
+	float phi = 2.0 * RT_PI * xi.y;
+	float cos_theta = sqrt(clamp((1.0 - u1) / max(1.0 + (alpha2 - 1.0) * u1, 1e-6), 0.0, 1.0));
+	float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+
+	vec3 t;
+	vec3 b;
+	make_tangent_frame(normal_dir, t, b);
+	vec3 half_vec = normalize(t * (sin_theta * cos(phi)) + b * (sin_theta * sin(phi)) + normal_dir * cos_theta);
+	vec3 refl = reflect(-view_dir, half_vec);
+
+	// Keep sampled ray strictly in the upper hemisphere of the shading normal.
+	if (dot(refl, normal_dir) <= 0.005) {
+		refl = reflect(-view_dir, normal_dir);
+	}
+	return normalize(refl);
+}
+
+float compute_radial_attenuation(float dist, float inv_range, float decay) {
+	float nd = dist * inv_range;
+	nd *= nd;
+	nd *= nd;
+	nd = max(1.0 - nd, 0.0);
+	nd *= nd;
+	return nd * pow(max(dist, 0.0001), -decay);
+}
+
+float trace_secondary_shadow(vec3 origin, vec3 dir, float max_t) {
+	rayQueryEXT shadow_rq;
+	rayQueryInitializeEXT(
+			shadow_rq,
+			hwrt_tlas,
+			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+			HWRT_MASK_OPAQUE_SHADOW,
+			origin,
+			0.002,
+			dir,
+			max_t);
+	while (rayQueryProceedEXT(shadow_rq)) {
+	}
+	return (rayQueryGetIntersectionTypeEXT(shadow_rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+vec3 shade_reflected_hit(
+		vec3 hit_pos,
+		vec3 hit_normal,
+		vec3 view_dir,
+		vec3 albedo,
+		vec3 emission,
+		float roughness,
+		float metallic) {
+	vec3 diffuse_color = albedo * (1.0 - metallic);
+	vec3 f0 = mix(vec3(0.04), albedo, metallic);
+
+	// 1. Emission + Indirect IBL (diffuse ambient + sky specular on metallic/glossy hit surfaces)
+	vec3 total = emission * params.sky_params.w;
+	total += diffuse_color * evaluate_ambient_irradiance(hit_normal);
+
+	vec3 bounce_dir = reflect(-view_dir, hit_normal);
+	float ndotv = clamp(dot(hit_normal, view_dir), 0.001, 1.0);
+	vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+	total += fresnel_ibl * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12));
+
+	// 2. Direct Lighting from Active Scene Lights
+	bool do_hit_shadows = bool(params.flags & RT_REFL_FLAG_HIT_SHADOWS);
+	float spec_rough = max(roughness, 0.12); // Secondary bounce roughness regularization
+	float a = spec_rough * spec_rough;
+	float a2 = a * a;
+	float k_vis = (spec_rough + 1.0);
+	k_vis = (k_vis * k_vis) * 0.125;
+
+	for (uint i = 0u; i < params.light_count; i++) {
+		RTReflLight l = params.lights[i];
+		uint ltype = uint(l.pos_or_dir.w + 0.5);
+
+		vec3 light_dir;
+		float atten = 1.0;
+		float shadow_dist = params.max_distance;
+
+		if (ltype == 0u) {
+			// Directional light
+			light_dir = normalize(l.pos_or_dir.xyz);
+		} else {
+			// Omni, Spot, or Area (approximated from center with radial falloff)
+			vec3 to_light = l.pos_or_dir.xyz - hit_pos;
+			float dist = length(to_light);
+			if (dist <= 1e-4 || dist * l.color_range.a >= 1.0) {
+				continue;
+			}
+			light_dir = to_light / dist;
+			atten = compute_radial_attenuation(dist, l.color_range.a, l.params.x);
+			shadow_dist = max(dist - 0.02, 0.005);
+
+			if (ltype == 2u) {
+				float cos_theta = dot(-light_dir, normalize(l.spot_dir_cos.xyz));
+				float spot_denom = max(1.0 - l.spot_dir_cos.w, 1e-4);
+				float spot_factor = clamp((cos_theta - l.spot_dir_cos.w) / spot_denom, 0.0, 1.0);
+				atten *= pow(spot_factor, max(l.params.y, 0.01));
+			} else if (ltype == 3u) {
+				float front = max(dot(-light_dir, normalize(l.spot_dir_cos.xyz)), 0.0);
+				atten *= front;
+			}
+		}
+
+		float ndotl = dot(hit_normal, light_dir);
+		if (ndotl <= 0.0 || atten <= 1e-5) {
+			continue;
+		}
+
+		float shadow = 1.0;
+		if (do_hit_shadows && l.params.z > 0.5 && l.params.w > 0.001) {
+			float hit_bias = max(params.normal_bias * 2.0, 0.015);
+			float vis = trace_secondary_shadow(hit_pos + hit_normal * hit_bias, light_dir, shadow_dist);
+			shadow = mix(1.0, vis, l.params.w);
+		}
+
+		if (shadow <= 1e-4) {
+			continue;
+		}
+
+		// Diffuse Lambert (Godot LightStorage energy already includes PI scaling)
+		vec3 brdf = diffuse_color * (1.0 / RT_PI);
+
+		// Compact GGX specular term
+		vec3 h = normalize(view_dir + light_dir);
+		float ndoth = max(dot(hit_normal, h), 0.0);
+		float vdoth = max(dot(view_dir, h), 0.0);
+		float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+		float D = a2 / max(RT_PI * denom * denom, 1e-5);
+		float g_v = ndotv / (ndotv * (1.0 - k_vis) + k_vis);
+		float g_l = ndotl / (ndotl * (1.0 - k_vis) + k_vis);
+		vec3 F = f0 + (1.0 - f0) * pow(1.0 - vdoth, 5.0);
+		vec3 spec = (D * g_v * g_l) * F / max(4.0 * ndotv * ndotl, 1e-4);
+		brdf += min(spec, vec3(8.0));
+
+		total += brdf * l.color_range.rgb * (ndotl * atten * shadow);
+	}
+
+	// Clamp extreme HDR spikes for numerical stability in downstream denoising.
+	return min(max(total, vec3(0.0)), vec3(64.0));
+}
+
+void main() {
+	ivec2 pixel_pos = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(pixel_pos, params.trace_size))) {
+		return;
+	}
+
+	ivec2 full_pixel = bool(params.flags & RT_REFL_FLAG_HALF_RES) ? (pixel_pos * 2) : pixel_pos;
+	full_pixel = clamp(full_pixel, ivec2(0), params.full_size - ivec2(1));
+
+	float depth = texelFetch(depth_buffer, full_pixel, 0).x;
+	if (depth <= 0.0) {
+		imageStore(output_reflection, pixel_pos, vec4(0.0));
+		imageStore(output_hit_dist, pixel_pos, vec4(0.0));
+		return;
+	}
+
+	// Skip pixels occluded by closer opaque scene geometry (Reverse-Z: larger depth is closer).
+	if (bool(params.flags & RT_REFL_FLAG_CHECK_OCCLUDER)) {
+		float occ_depth = texelFetch(occluder_depth_buffer, full_pixel, 0).x;
+		if (depth < occ_depth - 1e-4) {
+			imageStore(output_reflection, pixel_pos, vec4(0.0));
+			imageStore(output_hit_dist, pixel_pos, vec4(0.0));
+			return;
+		}
+	}
+
+	vec4 nr_raw = texelFetch(normal_roughness_buffer, full_pixel, 0);
+	float roughness = decode_roughness(nr_raw.w);
+	float fade_start = max(params.max_roughness - 0.12, 0.0);
+	float coverage = 1.0 - smoothstep(fade_start, params.max_roughness, roughness);
+
+	if (coverage <= 0.001) {
+		imageStore(output_reflection, pixel_pos, vec4(0.0));
+		imageStore(output_hit_dist, pixel_pos, vec4(0.0));
+		return;
+	}
+
+	vec2 uv = (vec2(full_pixel) + 0.5) / vec2(params.full_size);
+	vec4 clip_pos = vec4(uv * 2.0 - 1.0, depth, 1.0);
+	vec4 view_pos_h = params.inv_projection * clip_pos;
+	vec3 view_pos = view_pos_h.xyz / view_pos_h.w;
+	vec3 world_pos = (params.cam_transform * vec4(view_pos, 1.0)).xyz;
+
+	vec3 view_normal = normalize(nr_raw.xyz * 2.0 - 1.0);
+	vec3 world_normal = normalize(mat3(params.cam_transform) * view_normal);
+
+	vec3 view_dir;
+	if (bool(params.flags & RT_REFL_FLAG_ORTHOGONAL)) {
+		view_dir = normalize(params.cam_transform[2].xyz);
+	} else {
+		view_dir = normalize(params.cam_transform[3].xyz - world_pos);
+	}
+
+	// Ensure shading normal faces the viewer to prevent self-intersection on grazing normal-mapped edges.
+	if (dot(world_normal, view_dir) < 0.001) {
+		world_normal = normalize(world_normal + view_dir * (0.05 - dot(world_normal, view_dir)));
+	}
+
+	vec3 ray_dir;
+	if (roughness < 0.04) {
+		ray_dir = normalize(reflect(-view_dir, world_normal));
+	} else {
+		vec2 xi = pixel_rand_2d(pixel_pos, params.frame_index);
+		ray_dir = sample_ggx_reflection_dir(view_dir, world_normal, roughness, xi);
+	}
+
+	float dist_bias = max(abs(view_pos.z) * 0.0012, params.normal_bias);
+	vec3 ray_origin = world_pos + world_normal * dist_bias;
+
+	// Track up to 2 foreground transparent glass surfaces encountered along the reflection ray.
+	float trans_t0 = 1e30;
+	float trans_t1 = 1e30;
+	vec4 trans_c0 = vec4(0.0);
+	vec4 trans_c1 = vec4(0.0);
+
+	uint ray_mask = bool(params.flags & RT_REFL_FLAG_OPAQUE_ONLY) ? HWRT_MASK_OPAQUE_REFLECTION : HWRT_MASK_ALL_REFLECTION;
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(
+			rq,
+			hwrt_tlas,
+			gl_RayFlagsNoneEXT,
+			ray_mask,
+			ray_origin,
+			0.001,
+			ray_dir,
+			params.max_distance);
+
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint inst_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			HWRTInstanceData inst = hwrt_instances.data[inst_id];
+			HWRTMaterialData mat = hwrt_materials.data[inst.material_index];
+
+			uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+			vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+			vec4 alb = hwrt_evaluate_albedo_alpha(inst, mat, prim_id, bary);
+
+			if (bool(mat.flags & HWRT_MAT_FLAG_ALPHA_SCISSOR)) {
+				if (alb.a >= mat.alpha_scissor_threshold) {
+					rayQueryConfirmIntersectionEXT(rq);
+				}
+			} else if (bool(mat.flags & HWRT_MAT_FLAG_TRANSPARENT)) {
+				float cand_t = rayQueryGetIntersectionTEXT(rq, false);
+				float a_glass = clamp(alb.a, 0.0, 0.95);
+				vec3 glass_lit = alb.rgb * (evaluate_ambient_irradiance(vec3(0.0, 1.0, 0.0)) + vec3(0.25)) + mat.emission_roughness.rgb * params.sky_params.w;
+				if (a_glass > 0.01) {
+					if (cand_t < trans_t0) {
+						trans_t1 = trans_t0;
+						trans_c1 = trans_c0;
+						trans_t0 = cand_t;
+						trans_c0 = vec4(glass_lit, a_glass);
+					} else if (cand_t < trans_t1) {
+						trans_t1 = cand_t;
+						trans_c1 = vec4(glass_lit, a_glass);
+					}
+				}
+			} else {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+
+	vec3 radiance;
+	float hit_dist;
+
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+		hit_dist = rayQueryGetIntersectionTEXT(rq, true);
+		uint inst_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+		uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+		vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+		mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+
+		HWRTInstanceData inst = hwrt_instances.data[inst_id];
+		HWRTMaterialData mat = hwrt_materials.data[inst.material_index];
+		uvec3 tri = hwrt_fetch_triangle_indices(inst, prim_id);
+
+		vec3 hit_pos = ray_origin + ray_dir * hit_dist;
+		vec3 hit_normal = hwrt_fetch_triangle_world_normal(inst, tri, w2o, ray_dir);
+
+		vec4 hit_albedo;
+		vec3 hit_emission;
+		float hit_roughness;
+		float hit_metallic;
+		hwrt_evaluate_surface_material(inst, mat, tri, bary, hit_albedo, hit_emission, hit_roughness, hit_metallic);
+
+		radiance = shade_reflected_hit(
+				hit_pos,
+				hit_normal,
+				-ray_dir,
+				hit_albedo.rgb,
+				hit_emission,
+				hit_roughness,
+				hit_metallic);
+	} else {
+		hit_dist = params.max_distance;
+		radiance = evaluate_sky_reflection(ray_dir, roughness);
+	}
+
+	// Composite foreground transparent layers (back-to-front: farther layer t1 first, then nearer t0).
+	if (trans_t1 < hit_dist && trans_c1.a > 0.01) {
+		radiance = mix(radiance, trans_c1.rgb, trans_c1.a);
+	}
+	if (trans_t0 < hit_dist && trans_c0.a > 0.01) {
+		radiance = mix(radiance, trans_c0.rgb, trans_c0.a);
+		hit_dist = min(hit_dist, trans_t0);
+	}
+
+	imageStore(output_reflection, pixel_pos, vec4(radiance, coverage));
+	imageStore(output_hit_dist, pixel_pos, vec4(hit_dist, 0.0, 0.0, 0.0));
+}

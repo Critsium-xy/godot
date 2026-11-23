@@ -138,6 +138,10 @@ void RenderGeometryInstanceBase::set_cast_shadows(bool p_enable) {
 	data->cast_shadows = p_enable;
 }
 
+void RenderGeometryInstanceBase::set_raytraced_reflection_mode(RSE::InstanceRayTracedReflectionMode p_mode) {
+	data->raytraced_reflection_mode = p_mode;
+}
+
 void RenderGeometryInstanceBase::reset_motion_vectors() {
 }
 

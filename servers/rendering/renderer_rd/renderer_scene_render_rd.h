@@ -261,12 +261,16 @@ public:
 	virtual void set_rt_extra_shadow_casters(const LocalVector<RenderGeometryInstance *> *p_casters) override {
 		rt_extra_shadow_casters = p_casters;
 	}
+	virtual void set_rt_extra_reflection_instances(const LocalVector<RenderGeometryInstance *> *p_instances) override {
+		rt_extra_reflection_instances = p_instances;
+	}
 	_FORCE_INLINE_ uint64_t get_scene_pass() {
 		return scene_pass;
 	}
 
 private:
 	const LocalVector<RenderGeometryInstance *> *rt_extra_shadow_casters = nullptr;
+	const LocalVector<RenderGeometryInstance *> *rt_extra_reflection_instances = nullptr;
 
 public:
 

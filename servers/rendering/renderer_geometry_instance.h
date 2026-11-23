@@ -62,6 +62,7 @@ public:
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) = 0;
 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
 	virtual void set_cast_shadows(bool p_enable) {}
+	virtual void set_raytraced_reflection_mode(RSE::InstanceRayTracedReflectionMode p_mode) {}
 
 	virtual void reset_motion_vectors() = 0;
 
@@ -127,6 +128,7 @@ public:
 		bool use_dynamic_gi = false;
 		bool cast_shadows = true;
 		bool cast_double_sided_shadows = false;
+		RSE::InstanceRayTracedReflectionMode raytraced_reflection_mode = RSE::INSTANCE_RT_REFLECTION_AUTO;
 		bool dirty_dependencies = false;
 
 		DependencyTracker dependency_tracker;
@@ -151,6 +153,7 @@ public:
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) override;
 	virtual void set_cast_double_sided_shadows(bool p_enable) override;
 	virtual void set_cast_shadows(bool p_enable) override;
+	virtual void set_raytraced_reflection_mode(RSE::InstanceRayTracedReflectionMode p_mode) override;
 
 	virtual void reset_motion_vectors() override;
 

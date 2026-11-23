@@ -50,6 +50,9 @@ public:
 		MASK_OPAQUE_SHADOW = (1 << 0),
 		MASK_TRANSLUCENT_SHADOW = (1 << 1),
 		MASK_ALL_SHADOW = MASK_OPAQUE_SHADOW | MASK_TRANSLUCENT_SHADOW,
+		MASK_OPAQUE_REFLECTION = (1 << 2),
+		MASK_TRANSLUCENT_REFLECTION = (1 << 3),
+		MASK_ALL_REFLECTION = MASK_OPAQUE_REFLECTION | MASK_TRANSLUCENT_REFLECTION,
 	};
 
 	enum GeometryFlags : uint32_t {
@@ -58,6 +61,7 @@ public:
 		GEOM_FLAG_HAS_UV = (1u << 2),
 		GEOM_FLAG_HAS_COLOR = (1u << 3),
 		GEOM_FLAG_HAS_INDEX = (1u << 4),
+		GEOM_FLAG_POS_COMPRESSED = (1u << 5),
 	};
 
 	enum MaterialFlags : uint32_t {
@@ -95,7 +99,8 @@ public:
 		int32_t emission_tex_index = -1;
 		uint32_t flags = 0;
 		float alpha_scissor_threshold = 0.5f;
-		float pad[3] = {};
+		float emission_energy = 1.0f;
+		float pad[2] = {};
 	};
 	static_assert(sizeof(HWRTMaterialDataGPU) == 96);
 
@@ -178,7 +183,7 @@ private:
 public:
 	static bool is_supported();
 
-	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true);
+	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false);
 	bool is_valid() const { return tlas_valid && tlas.is_valid(); }
 
 	RID get_tlas() const { return tlas; }

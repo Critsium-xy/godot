@@ -100,6 +100,12 @@ public:
 		SHADOW_CASTING_SETTING_SHADOWS_ONLY = RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY,
 	};
 
+	enum RayTracedReflectionMode {
+		RAYTRACED_REFLECTION_AUTO = RSE::INSTANCE_RT_REFLECTION_AUTO,
+		RAYTRACED_REFLECTION_ENABLED = RSE::INSTANCE_RT_REFLECTION_ENABLED,
+		RAYTRACED_REFLECTION_DISABLED = RSE::INSTANCE_RT_REFLECTION_DISABLED,
+	};
+
 	enum GIMode {
 		GI_MODE_DISABLED,
 		GI_MODE_STATIC,
@@ -122,6 +128,7 @@ public:
 
 private:
 	ShadowCastingSetting shadow_casting_setting = SHADOW_CASTING_SETTING_ON;
+	RayTracedReflectionMode raytraced_reflection_mode = RAYTRACED_REFLECTION_AUTO;
 	Ref<Material> material_override;
 	Ref<Material> material_overlay;
 
@@ -159,6 +166,9 @@ protected:
 public:
 	void set_cast_shadows_setting(ShadowCastingSetting p_shadow_casting_setting);
 	ShadowCastingSetting get_cast_shadows_setting() const;
+
+	void set_raytraced_reflection_mode(RayTracedReflectionMode p_mode);
+	RayTracedReflectionMode get_raytraced_reflection_mode() const;
 
 	void set_transparency(float p_transparency);
 	float get_transparency() const;
@@ -218,6 +228,7 @@ public:
 };
 
 VARIANT_ENUM_CAST(GeometryInstance3D::ShadowCastingSetting);
+VARIANT_ENUM_CAST(GeometryInstance3D::RayTracedReflectionMode);
 VARIANT_ENUM_CAST(GeometryInstance3D::GIMode);
 VARIANT_ENUM_CAST(GeometryInstance3D::LightmapScale);
 VARIANT_ENUM_CAST(GeometryInstance3D::VisibilityRangeFadeMode);
