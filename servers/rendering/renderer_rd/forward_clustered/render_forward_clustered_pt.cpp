@@ -161,8 +161,8 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// here and reused at trace-dispatch time below so the uniform set and the
 	// pipeline agree on spec-constant values.
 	uint32_t rt_flags = SceneShaderRaytracing::RT_FLAG_NONE;
-	// Captured from build_tlas/update_uniform_set so the trace-dispatch block
-	// below can bind without RenderRaytracing keeping hidden "current" state.
+	// Captured from build_tlas so update_uniform_set can run after sky + volumetric fog updates.
+	RTViewportState *rt_state = nullptr;
 	RID rt_uniform_set;
 	bool using_depth_reconstruct = false;
 
@@ -180,10 +180,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			raytracing->dlss_rr_free_buffers(rb.ptr());
 		}
 
-		RTViewportState *rt_state = raytracing->build_tlas(p_render_data, rt_flags);
-		if (rt_state) {
-			rt_uniform_set = raytracing->update_uniform_set(rt_state, p_render_data, rt_flags);
-		}
+		rt_state = raytracing->build_tlas(p_render_data, rt_flags);
 	} else if (rb_data.is_valid() && raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
 		// No RT shader available: free DLSS RR buffers so DLSS falls back to SR.
 		raytracing->dlss_rr_free_buffers(rb.ptr());
@@ -207,6 +204,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
 	float sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
 	float sky_brightness_multiplier = 1.0;
+	float sky_exposure_multiplier = 1.0;
 
 	Color clear_color;
 
@@ -215,12 +213,13 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	} else if (is_environment(p_render_data->environment)) {
 		RSE::EnvironmentBG bg_mode = environment_get_background(p_render_data->environment);
 		float bg_energy_multiplier = environment_get_bg_energy_multiplier(p_render_data->environment);
-		bg_energy_multiplier *= environment_get_bg_intensity(p_render_data->environment);
+		sky_exposure_multiplier = environment_get_bg_intensity(p_render_data->environment);
 		RSE::EnvironmentReflectionSource reflection_source = environment_get_reflection_source(p_render_data->environment);
 
 		if (p_render_data->camera_attributes.is_valid()) {
-			bg_energy_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+			sky_exposure_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 		}
+		bg_energy_multiplier *= sky_exposure_multiplier;
 
 		switch (bg_mode) {
 			case RSE::ENV_BG_CLEAR_COLOR:
@@ -265,7 +264,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid()) {
-				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_brightness_multiplier);
+				// Radiance buffers bake physical sky intensity and camera exposure normalization only;
+				// bg_energy_multiplier is applied dynamically by PT and IBL consumers so changes
+				// take effect immediately without rebaking and are never applied twice.
+				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_exposure_multiplier);
 				radiance_texture = sky.sky_get_radiance_texture_rd(sky_rid);
 			} else {
 				// do not try to draw sky if invalid
@@ -310,17 +312,39 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
 	}
 
-	// The path tracer produces the opaque color, but transparents are still
-	// rasterized on top, which needs the reflection-probe / light / decal buffers
+	// The path tracer produces the opaque color, while volumetric fog and
+	// rasterized transparents need the reflection-probe / light / decal buffers
 	// and the cluster grid to be valid for the current frame.
+	// Raster shadow maps are not rendered in path tracing mode, so disable
+	// shadow sampling on the clustered light buffers to avoid stale atlas reads.
 	{
 		uint32_t pt_directional_light_count = 0;
 		uint32_t pt_positional_light_count = 0;
-		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count);
+		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count, false);
+
+		if (rb_data.is_valid()) {
+			RENDER_TIMESTAMP("Update Volumetric Fog");
+			float vfog_ibl_exposure_normalization = 1.0f;
+			if (p_render_data->camera_attributes.is_valid() && p_render_data->environment.is_valid()) {
+				const RID sky_rid = environment_get_sky(p_render_data->environment);
+				if (sky_rid.is_valid()) {
+					const float current_exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) * environment_get_bg_intensity(p_render_data->environment) / rb->get_luminance_multiplier();
+					vfog_ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
+				}
+			}
+			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, false, false, 8u);
+		}
+	}
+
+	// Build RT uniform set after sky radiance and volumetric fog are up to date,
+	// with a fresh scene UBO carrying post-bake IBL exposure normalization.
+	if (rt_state && raytracing && raytracing->get_shader()) {
+		uint32_t rt_scene_ubo_index = _setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
+		rt_uniform_set = raytracing->update_uniform_set(rt_state, p_render_data, rt_flags, rt_scene_ubo_index);
 	}
 
 	// Execute raytracing (replaces the opaque + motion vector pass).
-	if (rb_data.is_valid() && raytracing && raytracing->get_shader()) {
+	if (rb_data.is_valid() && raytracing && raytracing->get_shader() && rt_uniform_set.is_valid()) {
 		RD::get_singleton()->draw_command_begin_label("Raytracing");
 		RENDER_TIMESTAMP("TLAS Build");
 

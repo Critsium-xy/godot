@@ -30,6 +30,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
+#include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
@@ -2954,7 +2955,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 // Uniform set update
 // ---------------------------------------------------------------------------
 
-RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderDataRD *p_render_data, uint32_t p_rt_flags) {
+RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderDataRD *p_render_data, uint32_t p_rt_flags, uint32_t p_scene_ubo_index) {
 	ERR_FAIL_NULL_V(p_state, RID());
 
 	Ref<RenderForwardClustered::RenderBufferDataForwardClustered> rb_data;
@@ -2995,7 +2996,7 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		RD::Uniform u;
 		u.binding = 2;
 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-		u.append_id(owner->scene_state.uniform_buffers[0]);
+		u.append_id(owner->scene_state.uniform_buffers[p_scene_ubo_index]);
 		uniforms.push_back(u);
 	}
 
@@ -3068,6 +3069,16 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = (float)env_storage->environment_get_pathtracing_samples_per_pixel(env);
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = (float)env_storage->environment_get_pathtracing_max_bounces(env);
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_DENOISER] = (float)(int)env_storage->environment_get_pathtracing_denoiser(env);
+
+			if (rb->has_custom_data(RB_SCOPE_FOG) && owner->environment_get_volumetric_fog_enabled(env)) {
+				Ref<RendererRD::Fog::VolumetricFog> fog = rb->get_custom_data(RB_SCOPE_FOG);
+				if (fog.is_valid() && fog->fog_map.is_valid()) {
+					rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VOLUMETRIC_FOG_INV_LENGTH] = (fog->length > 0.0f) ? (1.0f / fog->length) : 1.0f;
+					rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VOLUMETRIC_FOG_DETAIL_SPREAD] = (fog->spread > 0.0f) ? (1.0f / fog->spread) : 1.0f;
+					rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT] = owner->environment_get_volumetric_fog_sky_affect(env);
+					rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND] = owner->fog_use_legacy_blending_get() ? 1.0f : 0.0f;
+				}
+			}
 		}
 
 		// rt_params layout (see RaytracingParamIndex enum):
@@ -3243,6 +3254,26 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		u.binding = 28;
 		u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
 		u.append_id(rb->get_velocity_buffer(false));
+		uniforms.push_back(u);
+	}
+
+	// Binding 29: Volumetric fog 3D texture.
+	{
+		RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+		RID vfog;
+		if (rb->has_custom_data(RB_SCOPE_FOG)) {
+			Ref<RendererRD::Fog::VolumetricFog> fog = rb->get_custom_data(RB_SCOPE_FOG);
+			if (fog.is_valid()) {
+				vfog = fog->fog_map;
+			}
+		}
+		if (vfog.is_null()) {
+			vfog = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+		}
+		RD::Uniform u;
+		u.binding = 29;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(vfog);
 		uniforms.push_back(u);
 	}
 

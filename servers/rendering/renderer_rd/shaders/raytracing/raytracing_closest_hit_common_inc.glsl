@@ -231,20 +231,24 @@ vec3 fog_sample_radiance(vec3 vertex, float mip_level) {
 	vec2 cube_uv = vec3_to_oct_with_border(cube_view, border);
 	// mip_level is a normalized roughness (0..1); radiance_octmap_sample maps it
 	// onto the prefiltered roughness array layers.
-	return radiance_octmap_sample(cube_uv, mip_level);
+	return radiance_octmap_sample(cube_uv, mip_level) * scene_data_block.data.IBL_exposure_normalization * scene_data_block.data.ambient_light_color_energy.a;
 }
 
 #include "../fog_inc.glsl"
 
-/// Apply environment fog for the ray segment that was just traversed.
+/// Apply environment fog (volumetric on primary rays + fixed fog) for the ray segment that was just traversed.
 /// Attenuates throughput and adds in-scattered fog color.
-void apply_segment_fog(float segment_dist, inout vec3 radiance, inout vec3 throughput) {
-	if ((RT_FLAGS & RT_FLAG_FOG_ENABLED) == 0u) {
+void apply_segment_fog(float segment_dist, uint total_bounces, inout vec3 radiance, inout vec3 throughput) {
+	bool use_fixed_fog = (RT_FLAGS & RT_FLAG_FOG_ENABLED) != 0u;
+	float vfog_inv_length = get_rt_param(RT_PARAM_VOLUMETRIC_FOG_INV_LENGTH);
+	bool use_volumetric_fog = (total_bounces == 0u) && (vfog_inv_length > 0.0);
+
+	if (!use_fixed_fog && !use_volumetric_fog) {
 		return;
 	}
 
 	// Build a view-space vertex along the ray direction at the hit distance.
-	// fog_process needs view-space position for distance and height calculations.
+	// Both fixed fog and volumetric fog need view-space position.
 	mat4 view_mat = transpose(mat4(
 			scene_data_block.data.view_matrix[0],
 			scene_data_block.data.view_matrix[1],
@@ -253,9 +257,29 @@ void apply_segment_fog(float segment_dist, inout vec3 radiance, inout vec3 throu
 	vec3 world_hit = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * segment_dist;
 	vec3 vertex = (view_mat * vec4(world_hit, 1.0)).xyz;
 
-	vec4 fog = fog_process(scene_data_block.data, vertex);
-	radiance += throughput * fog.rgb * fog.a;
-	throughput *= (1.0 - fog.a);
+	// Composite volumetric fog in front of fixed fog (matches scene_forward_clustered.glsl).
+	if (use_volumetric_fog) {
+		vec2 screen_uv = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
+		vec3 fog_pos = vec3(screen_uv, -vertex.z * vfog_inv_length);
+		if (fog_pos.z >= 0.0) {
+			if (fog_pos.z < 1.0) {
+				fog_pos.z = pow(fog_pos.z, get_rt_param(RT_PARAM_VOLUMETRIC_FOG_DETAIL_SPREAD));
+			}
+			vec4 vfog = textureLod(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos, 0.0);
+			if (get_rt_param(RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND) > 0.5) {
+				radiance += throughput * vfog.rgb * (1.0 - vfog.a);
+			} else {
+				radiance += throughput * vfog.rgb;
+			}
+			throughput *= vfog.a;
+		}
+	}
+
+	if (use_fixed_fog) {
+		vec4 fog = fog_process(scene_data_block.data, vertex);
+		radiance += throughput * fog.rgb * fog.a;
+		throughput *= (1.0 - fog.a);
+	}
 }
 
 /// Converts specular parameter [0..1] to dielectric F0.
@@ -453,7 +477,7 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 	uint diffuse_bounces = get_diffuse_bounces(ps.packed_bounces_flags);
 
 	// Environment fog for this ray segment (before surface contribution).
-	apply_segment_fog(gl_HitTEXT, ps.radiance, ps.throughput);
+	apply_segment_fog(gl_HitTEXT, total_bounces, ps.radiance, ps.throughput);
 
 	// Emissive contribution.
 	ps.radiance += ps.throughput * m.emissive;

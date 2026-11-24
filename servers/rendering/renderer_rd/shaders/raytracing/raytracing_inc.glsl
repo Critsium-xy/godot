@@ -19,7 +19,11 @@
 #define RT_PARAM_SAMPLE_COUNT 1 // rt_params[0].y - Samples per pixel
 #define RT_PARAM_MAX_BOUNCES 2 // rt_params[0].z - Maximum ray bounces
 #define RT_PARAM_DENOISER 3 // rt_params[0].w - Denoiser selection (0=none, 1=DLSS RR)
-// Indices 4-13 reserved for future use
+#define RT_PARAM_VOLUMETRIC_FOG_INV_LENGTH 4 // rt_params[1].x - 1 / volumetric_fog_length (0 = disabled)
+#define RT_PARAM_VOLUMETRIC_FOG_DETAIL_SPREAD 5 // rt_params[1].y - 1 / volumetric_fog_detail_spread
+#define RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT 6 // rt_params[1].z - volumetric_fog_sky_affect
+#define RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND 7 // rt_params[1].w - 1.0 if fog_use_legacy_blending else 0.0
+// Indices 8-13 reserved for future use
 #define RT_PARAM_LIGHT_COUNT 14 // rt_params[3].z - Number of active lights in light buffer
 #define RT_PARAM_FRAME_INDEX 15 // rt_params[3].w - Frame counter for temporal variation
 

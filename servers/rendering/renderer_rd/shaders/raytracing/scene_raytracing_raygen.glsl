@@ -204,19 +204,36 @@ void main() {
 			1.0 - scene_data_block.data.radiance_border_size * 2.0);
 	vec2 sky_uv = vec3_to_oct_with_border(sky_dir, border);
 
-	vec3 sky_color = radiance_octmap_sample(sky_uv, 0.0);
-	sky_color *= scene_data_block.data.IBL_exposure_normalization;
+	float sky_energy = scene_data_block.data.IBL_exposure_normalization * scene_data_block.data.ambient_light_color_energy.a;
+
+	vec3 sky_color = radiance_octmap_sample(sky_uv, 0.0) * sky_energy;
 
 	if ((RT_FLAGS & RT_FLAG_FOG_ENABLED) != 0u) {
 		vec3 fog_color = scene_data_block.data.fog_light_color;
 
 		if (scene_data_block.data.fog_aerial_perspective > 0.0) {
-			vec3 sky_fog = radiance_octmap_sample(sky_uv, 1.0 / MAX_ROUGHNESS_LOD);
-			sky_fog *= scene_data_block.data.IBL_exposure_normalization;
+			vec3 sky_fog = radiance_octmap_sample(sky_uv, 1.0 / MAX_ROUGHNESS_LOD) * sky_energy;
 			fog_color = mix(fog_color, sky_fog, scene_data_block.data.fog_aerial_perspective);
 		}
 
 		sky_color = mix(sky_color, fog_color, scene_data_block.data.fog_sky_affect);
+	}
+
+	// Composite volumetric fog over the sky on primary rays (matches sky.glsl).
+	{
+		uint total_bounces = get_total_bounces(ps.packed_bounces_flags);
+		float vfog_inv_length = get_rt_param(RT_PARAM_VOLUMETRIC_FOG_INV_LENGTH);
+		if (total_bounces == 0u && vfog_inv_length > 0.0) {
+			vec2 screen_uv = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
+			vec4 vfog = textureLod(sampler3D(volumetric_fog_texture, radiance_sampler), vec3(screen_uv, 1.0), 0.0);
+			float sky_affect = get_rt_param(RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT);
+			if (get_rt_param(RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND) > 0.5) {
+				sky_color = mix(sky_color, vfog.rgb, (1.0 - vfog.a) * sky_affect);
+			} else {
+				vec3 fogged_sky = sky_color * vfog.a + vfog.rgb;
+				sky_color = mix(sky_color, fogged_sky, sky_affect);
+			}
+		}
 	}
 
 #ifdef DLSS_RR_ENABLED
