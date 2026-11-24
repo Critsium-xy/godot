@@ -94,7 +94,7 @@ void main() {
 			}
 			vec3 s_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, p, 0).xyz);
 			float n_dot = dot(cur_view_normal, s_view_normal);
-			if (n_dot < 0.85) {
+			if (n_dot < 0.35) {
 				continue;
 			}
 			vec3 s_view_pos = reconstruct_view_pos((vec2(p) + 0.5) * inv_size, s_depth);
@@ -104,7 +104,7 @@ void main() {
 			}
 
 			vec3 c = texelFetch(current_shadow, p, 0).rgb;
-			float w = exp(-plane_dist / max(plane_scale * 0.5, 0.005));
+			float w = exp(-plane_dist / max(plane_scale * 0.5, 0.005)) * (n_dot * n_dot);
 			m1 += c * w;
 			m2 += (c * c) * w;
 			w_sum += w;
@@ -170,31 +170,37 @@ void main() {
 	}
 
 	float hist_len = max(hist.a, 1.0);
-	// Relax clamping as history matures (1.75 -> 3.0 sigma) so stationary 1 SPP penumbras lock rock-solid,
-	// while still clamping hard outliers when lights or casters actually move.
-	float clamp_gamma = mix(1.75, 3.0, clamp((hist_len - 1.0) / 10.0, 0.0, 1.0));
-	vec3 clamp_pad = spatial_sigma * clamp_gamma + vec3(0.02);
+	// Relax clamping as history matures (2.0 -> 3.5 sigma) so stationary 1 SPP penumbras lock rock-solid,
+	// and guard against variance collapse on steep normal-mapped bumps or thin features where w_sum is small.
+	float clamp_gamma = mix(2.0, 3.5, clamp((hist_len - 1.0) / 10.0, 0.0, 1.0));
+	float low_sample_pad = mix(0.35, 0.0, clamp((w_sum - 1.0) / 5.0, 0.0, 1.0));
+	vec3 clamp_pad = spatial_sigma * clamp_gamma + vec3(0.03 + low_sample_pad);
 	vec3 clamp_min = clamp(spatial_mean - clamp_pad, vec3(0.0), vec3(1.0));
 	vec3 clamp_max = clamp(spatial_mean + clamp_pad, vec3(0.0), vec3(1.0));
 	vec3 clamped_hist = clamp(hist.rgb, clamp_min, clamp_max);
 
-	// Detect genuine shadow movement (history pulled significantly outside the 5x5 variance envelope) and react quickly.
+	// Detect genuine shadow movement (history pulled far outside a well-populated 5x5 variance envelope).
+	// Use soft history pulling so a single unlucky 1-SPP all-0/all-1 neighborhood frame at a narrow penumbra edge
+	// cannot instantaneously wipe 20+ frames of converged shadow history, while moving shadows still snap within ~2 frames.
 	float clamp_delta = length(hist.rgb - clamped_hist);
-	if (clamp_delta > 0.12) {
+	float pull = 0.25;
+	if (w_sum >= 6.0 && clamp_delta > 0.25) {
 		hist_len = min(hist_len, 4.0);
+		pull = 0.65;
 	}
+	vec3 guided_hist = mix(hist.rgb, clamped_hist, pull);
 
 	float accum_count = min(hist_len + 1.0, params.max_history_weight);
 	float alpha_color = 1.0 / accum_count;
-	float alpha_moments = max(alpha_color, 0.12);
+	float alpha_moments = max(alpha_color, 0.05);
 
-	vec3 result = mix(clamped_hist, cur.rgb, alpha_color);
+	vec3 result = mix(guided_hist, cur.rgb, alpha_color);
 	vec2 moments = mix(prev_m, vec2(cur_lum, cur_lum * cur_lum), alpha_moments);
 
 	float temporal_var = max(moments.y - moments.x * moments.x, 0.0);
-	// Blend spatial variance during early accumulation (< 8 frames) and retain a fraction of spatial variance
-	// in active penumbras so wide soft shadows stay silky smooth even when color channels vary isoluminantly.
-	float spatial_weight = clamp((8.0 - accum_count) / 7.0, 0.25, 1.0);
+	// Use spatial variance only during early accumulation (< 6 frames) before temporal moments converge,
+	// so converged penumbras are never destabilized by frame-to-frame 1-SPP raw spatial variance spikes.
+	float spatial_weight = clamp((6.0 - accum_count) / 5.0, 0.0, 1.0);
 	float out_variance = max(temporal_var, spatial_var * spatial_weight);
 
 	if (any(isnan(result)) || any(isinf(result))) {
@@ -294,7 +300,7 @@ void main() {
 	}
 
 	// Fast skip for uniform fully-lit or fully-occluded regions (zero variance -> crisp edges, zero wasted work).
-	if (filtered_var < 1e-5) {
+	if (filtered_var < 1e-6) {
 		imageStore(output_shadow, pixel_pos, vec4(center.rgb, 0.0));
 		return;
 	}

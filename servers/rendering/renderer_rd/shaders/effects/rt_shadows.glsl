@@ -46,22 +46,23 @@ vec3 reconstruct_view_pos(vec2 uv, float depth) {
 	return view_h.xyz / view_h.w;
 }
 
-// 32-bit integer fixed-point Martin Roberts R2 low-discrepancy sequence + Shirley-Chiu concentric disk mapping.
-// Gives decorrelated, uniform 2D disk coverage across consecutive frames at 1 SPP without periodic wrap pops.
-uint pcg_hash_u32(uint v) {
-	uint state = v * 747796405u + 2891336453u;
-	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-	return (word >> 22u) ^ word;
+// Blue-noise-like Interleaved Gradient Noise (spatial) + 32-bit integer fixed-point Martin Roberts R2 (temporal)
+// + Shirley-Chiu concentric disk mapping. Keeps 3x3/5x5 spatial neighborhoods uniformly stratified (preventing
+// low-frequency penumbra boiling and temporal clamp resets) while eliminating periodic 256-frame wrap pops.
+float ign(vec2 p) {
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 vec2 sample_unit_square_r2(ivec2 pixel_pos, uint sample_idx, uint total_samples, uint frame) {
 	uint n = frame * total_samples + sample_idx + 1u;
-	uint seed = pcg_hash_u32(uint(pixel_pos.x) ^ (pcg_hash_u32(uint(pixel_pos.y)) * 0x9E3779B9u));
-	uint h1 = seed;
-	uint h2 = pcg_hash_u32(seed ^ 0xA24BAED4u);
-	uint u1 = h1 + n * 3242174889u; // floor(2^32 * 0.7548776662466927)
-	uint u2 = h2 + n * 2447445413u; // floor(2^32 * 0.5698402909980532)
-	return vec2(float(u1 >> 8u), float(u2 >> 8u)) * (1.0 / 16777216.0);
+	vec2 p = vec2(pixel_pos);
+	// Orthogonal 90-degree rotated integer lattice keeps both dimensions blue-noise-like and decorrelated.
+	vec2 spatial = vec2(ign(p), ign(vec2(p.y, -p.x) + vec2(17.0, 31.0)));
+	vec2 temporal = vec2(
+			float((n * 3242174889u) >> 8u), // floor(2^32 * 0.7548776662466927)
+			float((n * 2447445413u) >> 8u)  // floor(2^32 * 0.5698402909980532)
+	) * (1.0 / 16777216.0);
+	return fract(spatial + temporal);
 }
 
 vec2 map_square_to_disk_concentric(vec2 u) {
@@ -181,9 +182,9 @@ void main() {
 	if (params.light_type == RT_LIGHT_DIRECTIONAL) {
 		vec3 light_dir = normalize(params.light_pos_or_dir.xyz);
 		float angular_radius = params.light_area_v.w;
-		// Bias along the light-facing side of the shading normal so thin foliage BACKLIGHT/SSS and CLEARCOAT
-		// are not falsely extinguished while solid backfaces remain self-shadowed by their front geometry.
-		vec3 dir_origin = world_pos + ((dot(world_normal, light_dir) >= 0.0) ? world_normal : -world_normal) * origin_bias;
+		// Push outward along the visible shading normal on lit and grazing normal-mapped surfaces (prevents
+		// pushing inside bumpy walls/floors); only step along light_dir on deep backfaces (e.g. thin foliage BACKLIGHT).
+		vec3 dir_origin = world_pos + ((dot(world_normal, light_dir) >= -0.25) ? world_normal : light_dir) * origin_bias;
 		if (angular_radius <= 1e-5) {
 			samples = 1u;
 		}
@@ -218,7 +219,7 @@ void main() {
 		}
 
 		float light_radius = params.light_area_v.w;
-		vec3 local_origin = world_pos + ((dot(world_normal, light_dir) >= 0.0) ? world_normal : -world_normal) * origin_bias;
+		vec3 local_origin = world_pos + ((dot(world_normal, light_dir) >= -0.25) ? world_normal : light_dir) * origin_bias;
 		if (light_radius <= 1e-5) {
 			samples = 1u;
 		}
@@ -256,7 +257,8 @@ void main() {
 			imageStore(output_shadow, pixel_pos, vec4(1.0));
 			return;
 		}
-		vec3 area_origin = world_pos + ((dot(world_normal, to_center) >= 0.0) ? world_normal : -world_normal) * origin_bias;
+		vec3 area_dir = (dist > 1e-4) ? (to_center / dist) : world_normal;
+		vec3 area_origin = world_pos + ((dot(world_normal, area_dir) >= -0.25) ? world_normal : area_dir) * origin_bias;
 
 		for (uint s = 0u; s < samples; s++) {
 			vec2 rnd = sample_unit_square_r2(pixel_pos, s, samples, params.frame_index) * 2.0 - 1.0;

@@ -127,20 +127,21 @@ vec3 evaluate_ambient_irradiance(vec3 world_normal) {
 	return amb;
 }
 
-uint pcg_hash_u32(uint v) {
-	uint state = v * 747796405u + 2891336453u;
-	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-	return (word >> 22u) ^ word;
+float ign(vec2 p) {
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 vec2 pixel_rand_2d(ivec2 px, uint frame) {
-	// 32-bit integer fixed-point R2 quasi-random sequence with Cranley-Patterson pixel shift (zero float drift or wrap pops).
-	uint seed = pcg_hash_u32(uint(px.x) ^ (pcg_hash_u32(uint(px.y)) * 0x9E3779B9u));
-	uint h1 = seed;
-	uint h2 = pcg_hash_u32(seed ^ 0xA24BAED4u);
-	uint u1 = h1 + (frame + 1u) * 3242174889u; // floor(2^32 * 0.7548776662466927)
-	uint u2 = h2 + (frame + 1u) * 2447445413u; // floor(2^32 * 0.5698402909980532)
-	return vec2(float(u1 >> 8u), float(u2 >> 8u)) * (1.0 / 16777216.0);
+	// Blue-noise-like IGN spatial stratification + 32-bit integer fixed-point R2 temporal progression.
+	// Prevents low-frequency boiling on rough glossy reflections without periodic wrap pops.
+	uint n = frame + 1u;
+	vec2 p = vec2(px);
+	vec2 spatial = vec2(ign(p), ign(vec2(p.y, -p.x) + vec2(17.0, 31.0)));
+	vec2 temporal = vec2(
+			float((n * 3242174889u) >> 8u), // floor(2^32 * 0.7548776662466927)
+			float((n * 2447445413u) >> 8u)  // floor(2^32 * 0.5698402909980532)
+	) * (1.0 / 16777216.0);
+	return fract(spatial + temporal);
 }
 
 void make_tangent_frame(vec3 n, out vec3 t, out vec3 b) {
