@@ -34,7 +34,7 @@
 #include "servers/rendering/renderer_rd/shaders/effects/dlss_rr_guides.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
-#define RB_SCOPE_DLSS_RR SNAME("dlss_rr")
+#define RB_SCOPE_HYBRID_DLSS_RR SNAME("hybrid_dlss_rr")
 #define RB_DLSS_RR_DIFFUSE_ALBEDO SNAME("diffuse_albedo")
 #define RB_DLSS_RR_SPECULAR_ALBEDO SNAME("specular_albedo")
 #define RB_DLSS_RR_NORMAL_ROUGHNESS SNAME("normal_roughness")

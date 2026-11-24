@@ -73,12 +73,12 @@ DLSSRRGuidesEffect::~DLSSRRGuidesEffect() {
 
 void DLSSRRGuidesEffect::_ensure_buffers(Ref<RenderSceneBuffersRD> p_render_buffers) {
 	const Size2i size = p_render_buffers->get_internal_size();
-	if (p_render_buffers->has_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
-		RD::TextureFormat existing = RD::get_singleton()->texture_get_format(p_render_buffers->get_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO));
+	if (p_render_buffers->has_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
+		RD::TextureFormat existing = RD::get_singleton()->texture_get_format(p_render_buffers->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO));
 		if ((int)existing.width == size.x && (int)existing.height == size.y) {
 			return;
 		}
-		p_render_buffers->clear_context(RB_SCOPE_DLSS_RR);
+		p_render_buffers->clear_context(RB_SCOPE_HYBRID_DLSS_RR);
 	}
 
 	RD::TextureFormat tf_rgba16;
@@ -88,21 +88,21 @@ void DLSSRRGuidesEffect::_ensure_buffers(Ref<RenderSceneBuffersRD> p_render_buff
 	tf_rgba16.texture_type = RD::TEXTURE_TYPE_2D;
 	tf_rgba16.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 
-	p_render_buffers->create_texture_from_format(RB_SCOPE_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO, tf_rgba16);
-	p_render_buffers->create_texture_from_format(RB_SCOPE_DLSS_RR, RB_DLSS_RR_SPECULAR_ALBEDO, tf_rgba16);
+	p_render_buffers->create_texture_from_format(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO, tf_rgba16);
+	p_render_buffers->create_texture_from_format(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_ALBEDO, tf_rgba16);
 
 	RD::TextureFormat tf_snorm8 = tf_rgba16;
 	tf_snorm8.format = RD::DATA_FORMAT_R8G8B8A8_SNORM;
-	p_render_buffers->create_texture_from_format(RB_SCOPE_DLSS_RR, RB_DLSS_RR_NORMAL_ROUGHNESS, tf_snorm8);
+	p_render_buffers->create_texture_from_format(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_NORMAL_ROUGHNESS, tf_snorm8);
 
 	RD::TextureFormat tf_r16 = tf_rgba16;
 	tf_r16.format = RD::DATA_FORMAT_R16_SFLOAT;
-	p_render_buffers->create_texture_from_format(RB_SCOPE_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST, tf_r16);
+	p_render_buffers->create_texture_from_format(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST, tf_r16);
 }
 
 void DLSSRRGuidesEffect::free_buffers(Ref<RenderSceneBuffersRD> p_render_buffers) {
-	if (p_render_buffers.is_valid() && p_render_buffers->has_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
-		p_render_buffers->clear_context(RB_SCOPE_DLSS_RR);
+	if (p_render_buffers.is_valid() && p_render_buffers->has_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
+		p_render_buffers->clear_context(RB_SCOPE_HYBRID_DLSS_RR);
 	}
 }
 
@@ -138,10 +138,10 @@ void DLSSRRGuidesEffect::generate(
 
 	_ensure_buffers(p_render_buffers);
 
-	RID diffuse_tex = p_render_buffers->get_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO);
-	RID specular_tex = p_render_buffers->get_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_SPECULAR_ALBEDO);
-	RID normal_rough_tex = p_render_buffers->get_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_NORMAL_ROUGHNESS);
-	RID hit_dist_tex = p_render_buffers->get_texture(RB_SCOPE_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST);
+	RID diffuse_tex = p_render_buffers->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO);
+	RID specular_tex = p_render_buffers->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_ALBEDO);
+	RID normal_rough_tex = p_render_buffers->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_NORMAL_ROUGHNESS);
+	RID hit_dist_tex = p_render_buffers->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST);
 
 	RD *rd = RD::get_singleton();
 	RID shader_rid = shader.version_get_shader(shader_version, 0);

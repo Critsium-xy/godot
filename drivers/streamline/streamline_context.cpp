@@ -62,6 +62,7 @@
 #endif
 
 #include "core/config/engine.h"
+#include "core/os/os.h"
 #include "core/config/project_settings.h"
 
 StreamlineContext &StreamlineContext::get() {
@@ -134,21 +135,28 @@ void StreamlineContext::load_functions_post_init() {
 	}
 }
 
-static bool _is_feature_supported(StreamlineContext *self, sl::Feature feature, const char *name, sl::AdapterInfo &adapterInfo) {
-	const sl::Result result = self->slIsFeatureSupported(feature, adapterInfo);
-	print_verbose(vformat("Streamline: %s %s.", name, result == sl::Result::eOk ? "supported" : StreamlineContext::result_to_string(result)));
-	return result == sl::Result::eOk;
-}
-
 static void _enumerate_support(StreamlineContext *self, sl::AdapterInfo &adapterInfo, StreamlineCapabilities &outSupport) {
-	if (self->slIsFeatureSupported) {
-		outSupport.dlss_available = _is_feature_supported(self, sl::kFeatureDLSS, "DLSS", adapterInfo);
-		outSupport.dlss_g_available = _is_feature_supported(self, sl::kFeatureDLSS_G, "DLSS-G", adapterInfo);
-		outSupport.dlss_rr_available = _is_feature_supported(self, sl::kFeatureDLSS_RR, "DLSS-RR", adapterInfo);
-		outSupport.reflex_available = _is_feature_supported(self, sl::kFeatureReflex, "Reflex", adapterInfo);
-		outSupport.pcl_available = _is_feature_supported(self, sl::kFeaturePCL, "PCL", adapterInfo);
-		outSupport.nis_available = _is_feature_supported(self, sl::kFeatureNIS, "NIS", adapterInfo);
+	if (!self->slIsFeatureSupported) {
+		return;
 	}
+
+	// Report why a feature is unavailable rather than only that it is; the result
+	// distinguishes an unsupported adapter from an out of date driver or a missing plugin.
+	const bool verbose = OS::get_singleton() && OS::get_singleton()->is_stdout_verbose();
+	auto supported = [&](sl::Feature p_feature, const char *p_name) {
+		sl::Result result = self->slIsFeatureSupported(p_feature, adapterInfo);
+		if (verbose) {
+			print_line(vformat("Streamline: %s -> %s", p_name, StreamlineContext::result_to_string(result)));
+		}
+		return result == sl::Result::eOk;
+	};
+
+	outSupport.dlss_available = supported(sl::kFeatureDLSS, "DLSS");
+	outSupport.dlss_g_available = supported(sl::kFeatureDLSS_G, "DLSS Frame Generation");
+	outSupport.dlss_rr_available = supported(sl::kFeatureDLSS_RR, "DLSS Ray Reconstruction");
+	outSupport.reflex_available = supported(sl::kFeatureReflex, "Reflex");
+	outSupport.pcl_available = supported(sl::kFeaturePCL, "PCL");
+	outSupport.nis_available = supported(sl::kFeatureNIS, "NIS");
 }
 
 #if STREAMLINE_ENABLED_VULKAN

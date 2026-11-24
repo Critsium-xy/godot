@@ -159,15 +159,15 @@ RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, 
 	// Leave OPAQUE_BIT unset at BLAS level and control opaque/non-opaque per TLAS instance via
 	// FORCE_OPAQUE / FORCE_NO_OPAQUE so material overrides share the same BLAS.
 	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
-	geom.vertex_buffer = p_rt_data.vertex_buffer;
-	geom.vertex_offset = 0;
-	geom.vertex_stride = p_rt_data.position_stride;
-	geom.vertex_count = p_rt_data.vertex_count;
-	geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.geometry.triangles.vertex_buffer = p_rt_data.vertex_buffer;
+	geom.geometry.triangles.vertex_offset = 0;
+	geom.geometry.triangles.vertex_stride = p_rt_data.position_stride;
+	geom.geometry.triangles.vertex_count = p_rt_data.vertex_count;
+	geom.geometry.triangles.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
 	if (p_rt_data.index_buffer.is_valid()) {
-		geom.index_buffer = p_rt_data.index_buffer;
-		geom.index_offset = 0;
-		geom.index_count = p_rt_data.index_count;
+		geom.geometry.triangles.index_buffer = p_rt_data.index_buffer;
+		geom.geometry.triangles.index_offset = 0;
+		geom.geometry.triangles.index_count = p_rt_data.index_count;
 	}
 
 	RD::AccelerationStructureGeometry geoms[1] = { geom };
@@ -261,15 +261,15 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 			if (!slot.blas[next_idx].is_valid() || !rd->acceleration_structure_is_valid(slot.blas[next_idx])) {
 				RD::AccelerationStructureGeometry geom;
 				geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
-				geom.vertex_buffer = p_rt_data.vertex_buffer;
-				geom.vertex_offset = 0;
-				geom.vertex_stride = p_rt_data.position_stride;
-				geom.vertex_count = p_rt_data.vertex_count;
-				geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+				geom.geometry.triangles.vertex_buffer = p_rt_data.vertex_buffer;
+				geom.geometry.triangles.vertex_offset = 0;
+				geom.geometry.triangles.vertex_stride = p_rt_data.position_stride;
+				geom.geometry.triangles.vertex_count = p_rt_data.vertex_count;
+				geom.geometry.triangles.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
 				if (p_rt_data.index_buffer.is_valid()) {
-					geom.index_buffer = p_rt_data.index_buffer;
-					geom.index_offset = 0;
-					geom.index_count = p_rt_data.index_count;
+					geom.geometry.triangles.index_buffer = p_rt_data.index_buffer;
+					geom.geometry.triangles.index_offset = 0;
+					geom.geometry.triangles.index_count = p_rt_data.index_count;
 				}
 				RD::AccelerationStructureGeometry geoms[1] = { geom };
 				slot.blas[next_idx] = rd->blas_create(Span<RD::AccelerationStructureGeometry>(geoms, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
@@ -296,15 +296,15 @@ RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t 
 
 	RD::AccelerationStructureGeometry geom;
 	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
-	geom.vertex_buffer = p_rt_data.vertex_buffer;
-	geom.vertex_offset = 0;
-	geom.vertex_stride = p_rt_data.position_stride;
-	geom.vertex_count = p_rt_data.vertex_count;
-	geom.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geom.geometry.triangles.vertex_buffer = p_rt_data.vertex_buffer;
+	geom.geometry.triangles.vertex_offset = 0;
+	geom.geometry.triangles.vertex_stride = p_rt_data.position_stride;
+	geom.geometry.triangles.vertex_count = p_rt_data.vertex_count;
+	geom.geometry.triangles.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
 	if (p_rt_data.index_buffer.is_valid()) {
-		geom.index_buffer = p_rt_data.index_buffer;
-		geom.index_offset = 0;
-		geom.index_count = p_rt_data.index_count;
+		geom.geometry.triangles.index_buffer = p_rt_data.index_buffer;
+		geom.geometry.triangles.index_offset = 0;
+		geom.geometry.triangles.index_count = p_rt_data.index_count;
 	}
 
 	RD::AccelerationStructureGeometry geoms[1] = { geom };
