@@ -54,6 +54,7 @@ public:
 		float z_far = 0.0f;
 		float fovy = 0.0f;
 		bool reverse_depth = true;
+		bool skip_mvec_decode = false;
 		Vector2 jitter;
 		float delta_time = 0.0f;
 		float sharpness = 0.0f;

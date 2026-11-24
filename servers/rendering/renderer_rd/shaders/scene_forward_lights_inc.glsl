@@ -502,7 +502,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// Omni light shadow.
 	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && omni_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && omni_lights.data[idx].rt_shadow_index < 0x80000000u) {
 #ifdef USE_MULTIVIEW
 			float rt_layer = float(omni_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
 #else
@@ -829,7 +829,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// Spot light shadow.
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && spot_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && spot_lights.data[idx].rt_shadow_index < 0x80000000u) {
 #ifdef USE_MULTIVIEW
 			float rt_layer = float(spot_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
 #else
@@ -1044,7 +1044,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// Area light shadow.
 	if (light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && area_lights.data[idx].rt_shadow_index != 0xFFFFFFFFu) {
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && area_lights.data[idx].rt_shadow_index < 0x80000000u) {
 #ifdef USE_MULTIVIEW
 			float rt_layer = float(area_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
 #else

@@ -2801,7 +2801,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			params.color = rb->get_internal_texture(v);
 			params.depth = rb->get_depth_texture(v);
 			params.velocity = rb->get_velocity_buffer(false, v);
-			params.reactive = rb->get_internal_texture_reactive(v);
+			params.skip_mvec_decode = p_dlss_rr.skip_mvec_decode;
 			params.exposure = exposure;
 			params.output = rb->get_upscaled_texture(v);
 			params.dlss_g = rb->get_frame_generation();
@@ -7254,11 +7254,6 @@ RenderForwardClustered::~RenderForwardClustered() {
 	}
 
 #endif
-
-	if (dlss_effect) {
-		memdelete(dlss_effect);
-		dlss_effect = nullptr;
-	}
 
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RSG::light_storage->directional_shadow_atlas_set_size(0);

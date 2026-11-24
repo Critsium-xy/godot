@@ -2471,7 +2471,7 @@ void fragment_shader(in SceneData scene_data) {
 
 				bool use_rt_shadow = false;
 #ifndef USE_VERTEX_LIGHTING
-				use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index != 0xFFFFFFFFu;
+				use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index < 0x80000000u;
 #endif
 
 				if (directional_lights.data[i].shadow_opacity > 0.001 && !use_rt_shadow) {
@@ -2814,7 +2814,7 @@ void fragment_shader(in SceneData scene_data) {
 
 			vec3 dir_light_color = directional_lights.data[i].color * directional_lights.data[i].energy;
 #ifndef SHADOWS_DISABLED
-			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index != 0xFFFFFFFFu && directional_lights.data[i].shadow_opacity > 0.001) {
+			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index < 0x80000000u && directional_lights.data[i].shadow_opacity > 0.001) {
 #ifdef USE_MULTIVIEW
 				float rt_layer = float(directional_lights.data[i].rt_shadow_index * 2u + uint(ViewIndex));
 #else

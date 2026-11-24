@@ -444,10 +444,14 @@ const char *StreamlineContext::result_to_string(sl::Result result) {
 }
 
 static void _streamline_log_callback(sl::LogType p_type, const char *p_msg) {
-	String msg = String("Streamline: ") + String::utf8(p_msg).strip_edges();
-	if (msg.is_empty()) {
+	if (p_msg == nullptr) {
 		return;
 	}
+	String trimmed = String::utf8(p_msg).strip_edges();
+	if (trimmed.is_empty()) {
+		return;
+	}
+	String msg = String("Streamline: ") + trimmed;
 	if (p_type == sl::LogType::eError) {
 		ERR_PRINT(msg);
 	} else if (p_type == sl::LogType::eWarn) {

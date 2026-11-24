@@ -248,20 +248,30 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 		}
 		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_PRESET: {
 			if (p_value.is_string()) {
-				String preset = p_value;
+				String preset = String(p_value).strip_edges().to_upper();
 				if (preset.length() == 1) {
-					MutexLock lock(StreamlineContext::get().state_mutex);
-					StreamlineContext::get().dlss_default_preset = (char)preset.get(0);
+					char c = (char)preset.get(0);
+					if (c == '?' || (c >= 'F' && c <= 'O')) {
+						MutexLock lock(StreamlineContext::get().state_mutex);
+						StreamlineContext::get().dlss_default_preset = c;
+					} else {
+						WARN_PRINT("Invalid DLSS preset '" + preset + "'; expected '?' or 'F'-'O'.");
+					}
 				}
 			}
 			break;
 		}
 		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_RR_PRESET: {
 			if (p_value.is_string()) {
-				String preset = p_value;
+				String preset = String(p_value).strip_edges().to_upper();
 				if (preset.length() == 1) {
-					MutexLock lock(StreamlineContext::get().state_mutex);
-					StreamlineContext::get().dlss_rr_default_preset = (char)preset.get(0);
+					char c = (char)preset.get(0);
+					if (c == '?' || (c >= 'D' && c <= 'O')) {
+						MutexLock lock(StreamlineContext::get().state_mutex);
+						StreamlineContext::get().dlss_rr_default_preset = c;
+					} else {
+						WARN_PRINT("Invalid DLSS-RR preset '" + preset + "'; expected '?' or 'D'-'O'.");
+					}
 				}
 			}
 			break;

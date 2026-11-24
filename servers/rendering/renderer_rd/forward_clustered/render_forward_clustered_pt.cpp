@@ -264,9 +264,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				draw_sky = !p_render_data->transparent_bg;
 			} break;
 			case RSE::ENV_BG_CANVAS: {
-				RID texture = RendererRD::TextureStorage::get_singleton()->render_target_get_rd_texture(rb->get_render_target());
-				bool convert_to_linear = !RendererRD::TextureStorage::get_singleton()->render_target_is_using_hdr(rb->get_render_target());
-				copy_effects->copy_to_fb_rect(texture, color_only_framebuffer, Rect2i(), false, false, false, false, RID(), false, false, convert_to_linear);
+				WARN_PRINT_ONCE("ENV_BG_CANVAS background mode is not yet supported in Path Tracing mode.");
 			} break;
 			case RSE::ENV_BG_KEEP: {
 			} break;
@@ -555,6 +553,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 
 	if (using_upscaling || using_taa) {
 		DLSSRRGuideBuffers dlss_rr_guides;
+		dlss_rr_guides.skip_mvec_decode = true;
 		if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
 			dlss_rr_guides.active = true;
 			dlss_rr_guides.diffuse_albedo = raytracing->dlss_rr_get_diffuse_albedo(rb.ptr());

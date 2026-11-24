@@ -163,14 +163,16 @@ void main() {
 	float metallic = 0.0;
 	float t_min = max(0.001, cam_dist * 0.98 - 0.02);
 	float t_max = cam_dist * 1.02 + 0.02;
-	trace_primary_material(ray_origin, ray_dir, t_min, t_max, base_albedo, metallic);
+	bool hit_opaque = trace_primary_material(ray_origin, ray_dir, t_min, t_max, base_albedo, metallic);
 
 	vec3 diffuse_albedo = dlssrr_encode_diffuse_albedo(base_albedo * (1.0 - metallic));
 	vec3 f0 = mix(vec3(0.04), base_albedo, metallic);
 	vec3 specular_albedo = clamp(dlssrr_env_brdf_approx(f0, roughness, n_dot_v), vec3(0.04), vec3(1.0));
 
+	// Only report opaque RT reflection hit distance when the depth pixel matched an opaque HWRT
+	// surface (prevents depth-writing transparents from inheriting unrelated background hit distances).
 	float spec_hit_dist = -1.0;
-	if (roughness < 0.25 && bool(params.flags & DLSS_RR_GUIDE_FLAG_HAS_RT_REFL_HIT_DIST)) {
+	if (hit_opaque && roughness < 0.25 && bool(params.flags & DLSS_RR_GUIDE_FLAG_HAS_RT_REFL_HIT_DIST)) {
 		float hd = textureLod(rt_refl_hit_dist_buffer, uv, 0.0).r;
 		spec_hit_dist = (hd > 0.0) ? hd : -1.0;
 	}

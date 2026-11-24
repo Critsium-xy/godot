@@ -285,8 +285,9 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	context->last_effect = this;
 
 	// DLSS requires every texel of the motion vector buffer to be valid, but the
-	// engine leaves static geometry marked as invalid. Derive those from depth.
-	{
+	// raster engine leaves static geometry marked as invalid. Derive those from depth
+	// unless the caller (e.g. Path Tracing) already populated every pixel.
+	if (!p_params.skip_mvec_decode) {
 		RD::get_singleton()->draw_command_begin_label("Decode Invalid Motion Vectors");
 
 		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();

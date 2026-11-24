@@ -31,7 +31,6 @@
 #pragma once
 
 #include "core/templates/local_vector.h"
-#include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_rd/shaders/raytracing/scene_raytracing_raygen.glsl.gen.h"
 
@@ -43,35 +42,7 @@ private:
 	static Mutex singleton_mutex;
 
 public:
-	enum ShaderGroup {
-		SHADER_GROUP_BASE, // Always compiled at the beginning.
-		SHADER_GROUP_ADVANCED,
-		SHADER_GROUP_MULTIVIEW,
-		SHADER_GROUP_ADVANCED_MULTIVIEW,
-	};
-
-	enum ShaderVersion {
-		SHADER_VERSION_OPAQUE, // Single simplified opaque pass
-		SHADER_VERSION_MAX
-	};
-
-	enum ShaderColorPassFlags {
-		SHADER_COLOR_PASS_FLAG_NONE = 0 // Simplified: no flags needed
-	};
-
-	enum PipelineVersion {
-		PIPELINE_VERSION_OPAQUE, // Single simplified opaque pass
-		PIPELINE_VERSION_MAX
-	};
-
-	enum PipelineColorPassFlags {
-		PIPELINE_COLOR_PASS_FLAG_NONE = 0 // Simplified: no flags needed
-	};
-
-	// Raytracing specialization constant flags (must match shader RT_FLAG_* defines).
-	// Bits 0-20:  Feature flags
-	// Bits 21-28: Sample count
-	// Bits 29-31: Max bounce count (offset by 1: 0=1 bounce, 7=8 bounces)
+	// Raytracing compile-time feature flags (must match shader RT_FLAG_* defines).
 	enum RaytracingFlags {
 		RT_FLAG_NONE = 0,
 		RT_FLAG_DEBUG_VIS_ENABLED = (1 << 0),
@@ -80,12 +51,6 @@ public:
 		RT_FLAG_SER_ENABLED = (1 << 3),
 		RT_FLAG_RAY_QUERY_SHADOWS_ENABLED = (1 << 4),
 	};
-
-	constexpr static uint32_t RT_SAMPLE_COUNT_SHIFT = 21;
-	constexpr static uint32_t RT_SAMPLE_COUNT_MASK = 0xFF;
-
-	constexpr static uint32_t RT_MAX_BOUNCES_SHIFT = 29;
-	constexpr static uint32_t RT_MAX_BOUNCES_MASK = 0x7;
 
 	// RT pipeline limits (must match GLSL payload/hit attribute struct sizes).
 	// 1: primary/bounce from raygen
@@ -106,245 +71,13 @@ public:
 	static constexpr int RT_PARAM_LIGHT_COUNT = 14;
 	static constexpr int RT_PARAM_FRAME_INDEX = 15;
 
-	static inline uint32_t rt_flags_pack(uint32_t p_flags, uint32_t p_sample_count, uint32_t p_max_bounces) {
-		uint32_t result = p_flags;
-		result |= (p_sample_count & RT_SAMPLE_COUNT_MASK) << RT_SAMPLE_COUNT_SHIFT;
-		// Max bounces is offset by 1 (0=1 bounce, 7=8 bounces)
-		result |= (MAX(1u, MIN(8u, p_max_bounces)) - 1u) << RT_MAX_BOUNCES_SHIFT;
-		return result;
-	}
-
 	// Build the compile-time feature flag mask from pathtracing environment settings.
 	// Sample count and max bounces are passed dynamically via the rt_params UBO so
 	// changing them never triggers shader recompilation or pipeline/SBT allocation.
 	// `p_environment` may be invalid (RT active with no pathtracing environment).
 	static uint32_t compute_rt_flags(RID p_environment, bool p_fog_enabled, bool p_dlss_rr_available = true);
 
-	struct ShaderSpecialization {
-		union {
-			struct {
-				uint32_t use_forward_gi : 1;
-				uint32_t use_light_projector : 1;
-				uint32_t use_light_soft_shadows : 1;
-				uint32_t use_directional_soft_shadows : 1;
-				uint32_t decal_use_mipmaps : 1;
-				uint32_t projector_use_mipmaps : 1;
-				uint32_t use_depth_fog : 1;
-				uint32_t use_lightmap_bicubic_filter : 1;
-				uint32_t soft_shadow_samples : 6;
-				uint32_t penumbra_shadow_samples : 6;
-				uint32_t directional_soft_shadow_samples : 6;
-				uint32_t directional_penumbra_shadow_samples : 6;
-			};
-
-			uint32_t packed_0;
-		};
-
-		union {
-			struct {
-				uint32_t multimesh : 1;
-				uint32_t multimesh_format_2d : 1;
-				uint32_t multimesh_has_color : 1;
-				uint32_t multimesh_has_custom_data : 1;
-			};
-
-			uint32_t packed_1;
-		};
-
-		uint32_t packed_2;
-	};
-
-	struct UbershaderConstants {
-		union {
-			struct {
-				uint32_t cull_mode : 2;
-			};
-
-			uint32_t packed_0;
-		};
-	};
-
-	struct ShaderData : public RendererRD::MaterialStorage::ShaderData {
-		enum DepthDraw {
-			DEPTH_DRAW_DISABLED,
-			DEPTH_DRAW_OPAQUE,
-			DEPTH_DRAW_ALWAYS
-		};
-
-		enum DepthTest {
-			DEPTH_TEST_DISABLED,
-			DEPTH_TEST_ENABLED
-		};
-
-		enum Cull {
-			CULL_DISABLED,
-			CULL_FRONT,
-			CULL_BACK
-		};
-
-		enum CullVariant {
-			CULL_VARIANT_NORMAL,
-			CULL_VARIANT_REVERSED,
-			CULL_VARIANT_DOUBLE_SIDED,
-			CULL_VARIANT_MAX
-
-		};
-
-		enum AlphaAntiAliasing {
-			ALPHA_ANTIALIASING_OFF,
-			ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE,
-			ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE
-		};
-
-		struct PipelineKey {
-			RD::VertexFormatID vertex_format_id = 0;
-			RD::FramebufferFormatID framebuffer_format_id = 0;
-			RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
-			RSE::PrimitiveType primitive_type = RSE::PRIMITIVE_MAX;
-			PipelineVersion version = PipelineVersion::PIPELINE_VERSION_MAX;
-			uint32_t color_pass_flags = 0;
-			ShaderSpecialization shader_specialization = {};
-			uint32_t wireframe = false;
-			uint32_t ubershader = false;
-
-			uint32_t hash() const {
-				uint32_t h = hash_murmur3_one_64(vertex_format_id);
-				h = hash_murmur3_one_32(framebuffer_format_id, h);
-				h = hash_murmur3_one_32(cull_mode, h);
-				h = hash_murmur3_one_32(primitive_type, h);
-				h = hash_murmur3_one_32(version, h);
-				h = hash_murmur3_one_32(color_pass_flags, h);
-				h = hash_murmur3_one_32(shader_specialization.packed_0, h);
-				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
-				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
-				h = hash_murmur3_one_32(wireframe, h);
-				h = hash_murmur3_one_32(ubershader, h);
-				return hash_fmix32(h);
-			}
-		};
-
-		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
-
-		RID version;
-		RID raygen_version;
-
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_MAX; // Simplified to just one shader version
-		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
-
-		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
-
-		Vector<uint32_t> ubo_offsets;
-		uint32_t ubo_size = 0;
-
-		String code;
-
-		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
-		DepthTest depth_test = DEPTH_TEST_ENABLED;
-
-		int blend_mode = BLEND_MODE_MIX;
-		int alpha_antialiasing_mode = ALPHA_ANTIALIASING_OFF;
-
-		bool uses_point_size = false;
-		bool uses_alpha = false;
-		bool uses_blend_alpha = false;
-		bool uses_alpha_clip = false;
-		bool uses_alpha_antialiasing = false;
-		bool uses_depth_prepass_alpha = false;
-		bool uses_discard = false;
-		bool uses_roughness = false;
-		bool uses_normal = false;
-		bool uses_tangent = false;
-		bool uses_particle_trails = false;
-		bool uses_normal_map = false;
-		bool wireframe = false;
-
-		bool unshaded = false;
-		bool uses_vertex = false;
-		bool uses_position = false;
-		bool uses_sss = false;
-		bool uses_transmittance = false;
-		bool uses_screen_texture = false;
-		bool uses_depth_texture = false;
-		bool uses_normal_texture = false;
-		bool uses_time = false;
-		bool uses_vertex_time = false;
-		bool uses_fragment_time = false;
-		bool writes_modelview_or_projection = false;
-		bool uses_world_coordinates = false;
-		bool uses_screen_texture_mipmaps = false;
-		Cull cull_mode = CULL_DISABLED;
-
-		uint64_t last_pass = 0;
-		uint32_t index = 0;
-
-		_FORCE_INLINE_ bool uses_alpha_pass() const {
-			bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
-			bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
-			bool has_blend_alpha = uses_blend_alpha;
-			bool has_alpha = has_base_alpha || has_blend_alpha;
-			bool no_depth_draw = depth_draw == DEPTH_DRAW_DISABLED;
-			bool no_depth_test = depth_test == DEPTH_TEST_DISABLED;
-			return has_alpha || has_read_screen_alpha || no_depth_draw || no_depth_test;
-		}
-
-		_FORCE_INLINE_ bool uses_depth_in_alpha_pass() const {
-			bool no_depth_draw = depth_draw == DEPTH_DRAW_DISABLED;
-			bool no_depth_test = depth_test == DEPTH_TEST_DISABLED;
-			return (uses_depth_prepass_alpha || uses_alpha_antialiasing) && !(no_depth_draw || no_depth_test);
-		}
-
-		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
-			bool backface_culling = cull_mode == CULL_BACK;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe;
-		}
-
-		virtual void set_code(const String &p_Code);
-
-		virtual bool is_animated() const;
-		virtual bool casts_shadows() const;
-		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
-		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
-		ShaderVersion _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
-		RID _get_shader_variant(ShaderVersion p_shader_version) const;
-		void _clear_vertex_input_mask_cache();
-		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
-		RID get_raygen_shader_variant() const;
-		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
-		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
-		bool is_valid() const;
-
-		SelfList<ShaderData> shader_list_element;
-		ShaderData();
-		virtual ~ShaderData();
-	};
-
-	SelfList<ShaderData>::List shader_list;
-
-	RendererRD::MaterialStorage::ShaderData *_create_shader_func();
-	static RendererRD::MaterialStorage::ShaderData *_create_shader_funcs() {
-		return static_cast<SceneShaderRaytracing *>(singleton)->_create_shader_func();
-	}
-
 	static SceneShaderRaytracing *get_singleton();
-
-	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
-		ShaderData *shader_data = nullptr;
-		RID uniform_set;
-		uint64_t last_pass = 0;
-		uint32_t index = 0;
-		RID next_pass;
-		uint8_t priority;
-		virtual void set_render_priority(int p_priority);
-		virtual void set_next_pass(RID p_pass);
-		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty);
-		virtual ~MaterialData();
-	};
-
-	RendererRD::MaterialStorage::MaterialData *_create_material_func(ShaderData *p_shader);
-	static RendererRD::MaterialStorage::MaterialData *_create_material_funcs(RendererRD::MaterialStorage::ShaderData *p_shader) {
-		return static_cast<SceneShaderRaytracing *>(singleton)->_create_material_func(static_cast<ShaderData *>(p_shader));
-	}
 
 	SceneRaytracingRaygenShaderRD raygen_shader;
 
@@ -495,43 +228,11 @@ public:
 	void invalidate_pipeline_bundles();
 
 	ShaderCompiler compiler;
-
-	RID default_shader;
-	RID default_material;
-	RID overdraw_material_shader;
-	RID overdraw_material;
-	RID debug_shadow_splits_material_shader;
-	RID debug_shadow_splits_material;
-	RID default_shader_rd;
 	RID raygen_shader_version;
-	RID default_shader_sdfgi_rd;
-
-	RID default_vec4_xform_buffer;
-	RID default_vec4_xform_uniform_set;
-
-	RID shadow_sampler;
-
-	RID default_material_uniform_set;
-	ShaderData *default_material_shader_ptr = nullptr;
-
-	RID overdraw_material_uniform_set;
-	ShaderData *overdraw_material_shader_ptr = nullptr;
-
-	RID debug_shadow_splits_material_uniform_set;
-	ShaderData *debug_shadow_splits_material_shader_ptr = nullptr;
-
-	ShaderSpecialization default_specialization = {};
-
-	uint32_t pipeline_compilations[RSE::PIPELINE_SOURCE_MAX] = {};
 
 	~SceneShaderRaytracing();
 
 	void init(const String p_defines);
-	void set_default_specialization(const ShaderSpecialization &p_specialization);
-	void enable_advanced_shader_group(bool p_needs_multiview = false);
-	bool is_multiview_shader_group_enabled() const;
-	bool is_advanced_shader_group_enabled(bool p_multiview) const;
-	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 
 protected:
 	SceneShaderRaytracing();

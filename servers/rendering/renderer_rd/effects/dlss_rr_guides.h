@@ -46,6 +46,7 @@ namespace RendererRD {
 // guide generator below and future Path Tracing (which populates the same buffers directly).
 struct DLSSRRGuideBuffers {
 	bool active = false;
+	bool skip_mvec_decode = false;
 	RID diffuse_albedo;
 	RID specular_albedo;
 	RID normal_roughness;
