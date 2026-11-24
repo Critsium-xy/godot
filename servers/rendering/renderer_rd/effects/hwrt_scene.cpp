@@ -439,6 +439,13 @@ uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::Ma
 	gpu_mat.albedo_tex_index = _register_frame_texture(r_rt_data.albedo_texture_rd);
 	gpu_mat.roughness_tex_index = _register_frame_texture(r_rt_data.roughness_texture_rd);
 	gpu_mat.emission_tex_index = _register_frame_texture(r_rt_data.emission_texture_rd);
+	gpu_mat.metallic_tex_index = _register_frame_texture(r_rt_data.metallic_texture_rd);
+	gpu_mat.texture_channels = (uint32_t(r_rt_data.roughness_texture_channel) & 7u) | ((uint32_t(r_rt_data.metallic_texture_channel) & 7u) << 3u);
+	// If a material drives metallic from an ORM/metallic texture (glTF sets scalar metallic=1.0)
+	// and the bindless texture table is saturated, safely fall back to dielectric (0.0) instead of solid metal.
+	if (r_rt_data.metallic_texture_rd.is_valid() && gpu_mat.metallic_tex_index < 0) {
+		gpu_mat.uv1_scale_metallic[3] = 0.0f;
+	}
 
 	uint32_t flags = 0;
 	if (r_rt_data.is_transparent) {
@@ -546,7 +553,9 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	const float max_dynamic_mesh_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/max_dynamic_mesh_distance"), 0.0f, 200.0f);
 	const uint32_t max_tlas_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/scene/max_instances"), 256, 131072);
 	const uint32_t max_multimesh_instances = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_multimesh_instances"), 64, 65536);
-	const float refl_max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+	const float refl_max_distance = MAX(
+			CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f),
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/gi/enabled") ? CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/gi/max_distance"), 5.0f, 200.0f) : 0.0f);
 	const Vector3 cam_pos = p_render_data->scene_data ? p_render_data->scene_data->cam_transform.origin : Vector3();
 
 	last_stats = SceneStats();

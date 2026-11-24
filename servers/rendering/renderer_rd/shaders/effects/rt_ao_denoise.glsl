@@ -97,7 +97,8 @@ void main() {
 				continue;
 			}
 			vec3 s_view_normal = normalize(texelFetch(normal_roughness_buffer, fp, 0).xyz * 2.0 - 1.0);
-			if (dot(cur_view_normal, s_view_normal) < 0.85) {
+			float n_dot = dot(cur_view_normal, s_view_normal);
+			if (n_dot < 0.55) {
 				continue;
 			}
 			vec3 s_view_pos = reconstruct_view_pos((vec2(fp) + 0.5) * inv_full, s_depth);
@@ -107,7 +108,7 @@ void main() {
 			}
 			vec4 s_val = texelFetch(current_ao, p, 0);
 			float s_vis = clamp(s_val.w, 0.0, 1.0);
-			float w = exp(-plane_dist / max(plane_scale * 0.5, 0.005));
+			float w = exp(-plane_dist / max(plane_scale * 0.5, 0.005)) * (n_dot * n_dot);
 			m1 += s_vis * w;
 			m2 += (s_vis * s_vis) * w;
 			bn_m1 += s_val.xyz * w;
@@ -121,7 +122,9 @@ void main() {
 	float spatial_sigma = sqrt(spatial_var);
 
 	bool valid_hist = false;
-	vec2 prev_uv = vec2(0.0);
+	vec4 hist = vec4(0.0);
+	vec3 prev_m = vec3(0.0);
+	float hw_sum = 0.0;
 
 	if (params.history_valid != 0u) {
 		vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
@@ -130,13 +133,35 @@ void main() {
 			vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
 			vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
 			if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
+				// Align half-res history texel center with full_pixel and fetch 2x2 bilaterally (zero silhouette smearing!).
+				vec2 hist_uv = clamp((params.half_res != 0u) ? (surf_uv + 0.5 * inv_full) : surf_uv, vec2(0.0), vec2(1.0));
 				float expected_prev_lin_z = linearize_prev_depth(prev_ndc.z);
-				vec4 prev_nd = textureLod(prev_guides_buffer, surf_uv, 0.0);
-				float prev_lin_z = prev_nd.w;
-				vec3 prev_world_normal = prev_nd.xyz;
-				float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
-				if (prev_lin_z > 0.0 && depth_diff <= 0.06 && dot(cur_world_normal, prev_world_normal) >= 0.88) {
-					prev_uv = surf_uv;
+
+				vec2 fc = hist_uv * vec2(params.trace_size) - 0.5;
+				ivec2 base_p = ivec2(floor(fc));
+				vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
+
+				for (int dy = 0; dy <= 1; dy++) {
+					for (int dx = 0; dx <= 1; dx++) {
+						ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+						vec4 prev_nd = texelFetch(prev_guides_buffer, tp, 0);
+						float prev_lin_z = prev_nd.w;
+						if (prev_lin_z <= 0.0) {
+							continue;
+						}
+						float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
+						if (depth_diff <= 0.06 && dot(cur_world_normal, prev_nd.xyz) >= 0.75) {
+							float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+							hist += texelFetch(history_ao, tp, 0) * bw;
+							prev_m += texelFetch(prev_moments_buffer, tp, 0).rgb * bw;
+							hw_sum += bw;
+						}
+					}
+				}
+				if (hw_sum > 1e-4) {
+					float inv_hw = 1.0 / hw_sum;
+					hist *= inv_hw;
+					prev_m *= inv_hw;
 					valid_hist = true;
 				}
 			}
@@ -144,24 +169,23 @@ void main() {
 	}
 
 	if (!valid_hist) {
-		imageStore(output_history, pixel_pos, vec4(cur_bent, cur_vis));
-		imageStore(output_moments, pixel_pos, vec4(cur_vis, cur_vis * cur_vis, 1.0, 0.0));
+		imageStore(output_history, pixel_pos, vec4(spatial_bent_mean, spatial_mean));
+		imageStore(output_moments, pixel_pos, vec4(spatial_mean, spatial_mean * spatial_mean + spatial_var, 1.0, 0.0));
 		imageStore(output_atrous_seed, pixel_pos, vec4(spatial_bent_mean, spatial_mean));
 		imageStore(output_atrous_var, pixel_pos, vec4(max(spatial_var, 0.04), 0.0, 0.0, 0.0));
 		return;
 	}
 
-	vec4 hist = textureLod(history_ao, prev_uv, 0.0);
-	vec3 prev_m = textureLod(prev_moments_buffer, prev_uv, 0.0).rgb;
-
 	float hist_len = max(prev_m.b, 1.0);
-	float clamp_gamma = mix(1.5, 2.5, clamp((hist_len - 1.0) / 8.0, 0.0, 1.0));
-	float clamp_pad = spatial_sigma * clamp_gamma + 0.03;
+	float clamp_gamma = mix(2.0, 3.0, clamp((hist_len - 1.0) / 8.0, 0.0, 1.0));
+	float clamp_pad = spatial_sigma * clamp_gamma + 0.04;
 	float clamped_hist_vis = clamp(hist.w, max(spatial_mean - clamp_pad, 0.0), min(spatial_mean + clamp_pad, 1.0));
 
-	if (abs(hist.w - clamped_hist_vis) > 0.12) {
-		hist_len = min(hist_len, 3.0);
+	if (abs(hist.w - clamped_hist_vis) > 0.16) {
+		hist_len = min(hist_len, 4.0);
 	}
+	// On partial silhouette disocclusion edges, gently trim history weight for instant crisp motion edges.
+	hist_len *= mix(0.5, 1.0, clamp(hw_sum, 0.0, 1.0));
 
 	float accum_count = min(hist_len + 1.0, params.max_history_weight);
 	float alpha_ao = 1.0 / accum_count;
@@ -282,7 +306,8 @@ void main() {
 		}
 	}
 
-	if (filtered_var < 1e-5) {
+	float effective_var = (params.step_size == 1) ? max(filtered_var, 0.0015) : filtered_var;
+	if (effective_var < 1e-5) {
 		imageStore(output_ao, pixel_pos, center);
 		imageStore(output_var, pixel_pos, vec4(0.0));
 		return;
@@ -292,8 +317,8 @@ void main() {
 	vec3 center_pos = reconstruct_view_pos((vec2(full_pixel) + 0.5) * inv_full, center_depth);
 	vec3 center_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
 
-	float plane_eps = max(abs(center_pos.z) * 0.02, 0.01);
-	float phi_v = params.phi_ao * sqrt(max(filtered_var, 0.0)) + 0.025;
+	float plane_eps = max(abs(center_pos.z) * 0.025, 0.012);
+	float phi_v = params.phi_ao * sqrt(max(effective_var, 0.0)) + 0.03;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
 
@@ -324,7 +349,7 @@ void main() {
 
 			float plane_dist = abs(dot(sample_pos - center_pos, center_n));
 			float w_z = exp(-plane_dist / plane_eps);
-			float w_n = pow(max(dot(center_n, sample_n), 0.0), 64.0);
+			float w_n = pow(max(dot(center_n, sample_n), 0.0), 16.0);
 			float w_v = exp(-abs(center.w - sample_ao.w) / phi_v);
 
 			float w = kernel[abs(dx)] * kernel[abs(dy)] * w_z * w_n * w_v;
@@ -418,7 +443,7 @@ void main() {
 
 				float plane_dist = abs(dot(s_pos - center_pos, center_n));
 				float w_z = exp(-plane_dist / plane_eps);
-				float w_n = pow(max(dot(center_n, s_n), 0.0), 32.0);
+				float w_n = pow(max(dot(center_n, s_n), 0.0), 16.0);
 				float w_bilin = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
 				float geo_score = w_z * w_n;
 				if (geo_score > best_score) {

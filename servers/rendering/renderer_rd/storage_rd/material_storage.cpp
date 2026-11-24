@@ -2827,6 +2827,9 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 	static const StringName s_roughness("roughness");
 	static const StringName s_texture_roughness("texture_roughness");
 	static const StringName s_metallic("metallic");
+	static const StringName s_texture_metallic("texture_metallic");
+	static const StringName s_metallic_texture_channel("metallic_texture_channel");
+	static const StringName s_texture_orm("texture_orm");
 	static const StringName s_emission("emission");
 	static const StringName s_emission_energy("emission_energy");
 	static const StringName s_texture_emission("texture_emission");
@@ -2924,7 +2927,51 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 
 	r_data.albedo_texture_rd = resolve_2d_texture_rd(s_texture_albedo, true);
 	r_data.roughness_texture_rd = resolve_2d_texture_rd(s_texture_roughness, false);
+	r_data.metallic_texture_rd = resolve_2d_texture_rd(s_texture_metallic, false);
 	r_data.emission_texture_rd = resolve_2d_texture_rd(s_texture_emission, true);
+
+	auto decode_channel_mask = [](const Vector4 &p_mask, uint8_t p_fallback) -> uint8_t {
+		if (p_mask.x > 0.5f && p_mask.y < 0.2f && p_mask.z < 0.2f && p_mask.w < 0.2f) {
+			return 0; // Red
+		}
+		if (p_mask.y > 0.5f && p_mask.x < 0.2f && p_mask.z < 0.2f && p_mask.w < 0.2f) {
+			return 1; // Green
+		}
+		if (p_mask.z > 0.5f && p_mask.x < 0.2f && p_mask.y < 0.2f && p_mask.w < 0.2f) {
+			return 2; // Blue
+		}
+		if (p_mask.w > 0.5f && p_mask.x < 0.2f && p_mask.y < 0.2f && p_mask.z < 0.2f) {
+			return 3; // Alpha
+		}
+		if (p_mask.x > 0.2f && p_mask.y > 0.2f && p_mask.z > 0.2f) {
+			return 4; // Grayscale
+		}
+		return p_fallback;
+	};
+
+	Variant v_metallic_ch = get_param(s_metallic_texture_channel);
+	if (v_metallic_ch.get_type() == Variant::VECTOR4) {
+		r_data.metallic_texture_channel = decode_channel_mask(v_metallic_ch, 0);
+	}
+
+	// ORMMaterial3D packs AO (R), Roughness (G), Metallic (B) into `texture_orm` with unit scalar factors.
+	RID orm_tex_rd = resolve_2d_texture_rd(s_texture_orm, false);
+	if (orm_tex_rd.is_valid()) {
+		if (!r_data.roughness_texture_rd.is_valid()) {
+			r_data.roughness_texture_rd = orm_tex_rd;
+			r_data.roughness_texture_channel = 1;
+			if (!v_roughness.is_num()) {
+				r_data.roughness = 1.0f;
+			}
+		}
+		if (!r_data.metallic_texture_rd.is_valid()) {
+			r_data.metallic_texture_rd = orm_tex_rd;
+			r_data.metallic_texture_channel = 2;
+			if (!v_metallic.is_num()) {
+				r_data.metallic = 1.0f;
+			}
+		}
+	}
 
 	if (material->shader && material->shader->type == SHADER_TYPE_3D && material->shader->data) {
 		r_data.casts_shadows = material->shader->data->casts_shadows();
@@ -2936,6 +2983,19 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 			r_data.is_double_sided = (sd_clustered->cull_mode == RSE::CULL_MODE_DISABLED);
 			r_data.albedo_from_vertex_color = sd_clustered->code.contains("albedo_tex *= COLOR");
 			r_data.vertex_color_is_srgb = sd_clustered->code.contains("Vertex Color is sRGB");
+			if (!orm_tex_rd.is_valid()) {
+				if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(1.0, 0.0, 0.0, 0.0);")) {
+					r_data.roughness_texture_channel = 0;
+				} else if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(0.0, 1.0, 0.0, 0.0);")) {
+					r_data.roughness_texture_channel = 1;
+				} else if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 1.0, 0.0);")) {
+					r_data.roughness_texture_channel = 2;
+				} else if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 0.0, 1.0);")) {
+					r_data.roughness_texture_channel = 3;
+				} else if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(0.333333, 0.333333, 0.333333, 0.0);")) {
+					r_data.roughness_texture_channel = 4;
+				}
+			}
 			// Custom transparent shaders (e.g. procedural water/VFX) without standard `albedo` uniform or texture
 			// would otherwise default to opaque white (1,1,1,1) in secondary ray hits.
 			if (r_data.is_transparent && v_albedo.get_type() == Variant::NIL && !r_data.albedo_texture_rd.is_valid()) {

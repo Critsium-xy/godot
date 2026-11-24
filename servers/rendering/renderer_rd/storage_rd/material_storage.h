@@ -542,7 +542,10 @@ public:
 		Vector3 uv1_offset = Vector3(0.0f, 0.0f, 0.0f);
 		RID albedo_texture_rd;
 		RID roughness_texture_rd;
+		RID metallic_texture_rd;
 		RID emission_texture_rd;
+		uint8_t roughness_texture_channel = 1; // 0=R, 1=G, 2=B, 3=A, 4=Gray
+		uint8_t metallic_texture_channel = 0;  // 0=R, 1=G, 2=B, 3=A, 4=Gray
 		bool is_transparent = false;
 		bool is_alpha_scissor = false;
 		bool is_double_sided = false;

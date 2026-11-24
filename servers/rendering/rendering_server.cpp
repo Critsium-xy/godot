@@ -3750,6 +3750,20 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/raytracing/ao/alpha_test", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/ao/denoise_iterations", PROPERTY_HINT_RANGE, "0,5,1"), 3);
 
+	GLOBAL_DEF("rendering/raytracing/gi/enabled", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/activation_mode", PROPERTY_HINT_ENUM, "Always,Replace DynamicGI (HDDAGI)"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/samples_per_pixel", PROPERTY_HINT_RANGE, "1,4,1"), 1);
+	GLOBAL_DEF("rendering/raytracing/gi/half_resolution", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/max_distance", PROPERTY_HINT_RANGE, "5.0,200.0,1.0"), 40.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/energy", PROPERTY_HINT_RANGE, "0.0,4.0,0.05"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/normal_bias", PROPERTY_HINT_RANGE, "0.001,0.05,0.001"), 0.004);
+	GLOBAL_DEF("rendering/raytracing/gi/raytraced_hit_shadows", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/multi_bounce", PROPERTY_HINT_ENUM, "Off (Single Bounce),Screen-Space Feedback,SHaRC World Cache"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/bounce_energy", PROPERTY_HINT_RANGE, "0.0,1.5,0.05"), 0.85);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/sharc_cell_size", PROPERTY_HINT_RANGE, "0.1,2.0,0.05"), 0.35);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/denoise_iterations", PROPERTY_HINT_RANGE, "0,5,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/firefly_clamp", PROPERTY_HINT_RANGE, "1.0,50.0,0.5"), 10.0);
+
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);

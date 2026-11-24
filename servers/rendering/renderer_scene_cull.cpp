@@ -3382,7 +3382,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_render->set_scene_pass(render_pass);
 
-	if (p_reflection_probe.is_null()) {
+	const bool rt_enabled_global = GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled");
+	const bool rt_gi_setting = rt_enabled_global && GLOBAL_GET_CACHED(bool, "rendering/raytracing/gi/enabled");
+	const int rt_gi_activation = rt_gi_setting ? GLOBAL_GET_CACHED(int, "rendering/raytracing/gi/activation_mode") : 0;
+	const bool collect_rt_gi = p_reflection_probe.is_null() && rt_gi_setting &&
+			(rt_gi_activation == 0 || (p_environment.is_valid() && scene_render->environment_get_hddagi_enabled(p_environment)));
+
+	if (p_reflection_probe.is_null() && !collect_rt_gi) {
 		// No rendering happens here; this only updates HDDAGI coverage and requests dirty regions.
 		scene_render->hddagi_update(p_render_buffers, p_environment, p_camera_data->main_transform);
 	}
@@ -3464,7 +3470,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	{ //hddagi
 		cull.hddagi.region_count = 0;
 
-		if (p_reflection_probe.is_null()) {
+		if (p_reflection_probe.is_null() && !collect_rt_gi) {
 			cull.hddagi.cascade_light_count = 0;
 
 			uint32_t prev_cascade = 0xFFFFFFFF;
@@ -3547,7 +3553,6 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	max_shadows_used = 0;
 	rt_extra_shadow_casters.clear();
 	rt_extra_reflection_instances.clear();
-	const bool rt_enabled_global = GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled");
 	const bool collect_rt_stationary_casters = p_using_shadows && p_reflection_probe.is_null() &&
 			rt_enabled_global &&
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled");
@@ -3754,10 +3759,17 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
-	if (collect_rt_reflections || collect_rt_ao) {
-		const float refl_dist = collect_rt_reflections
-				? CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f)
-				: MAX(scene_render->environment_get_ssao_radius(p_environment) * 4.0f, 16.0f);
+	if (collect_rt_reflections || collect_rt_gi || collect_rt_ao) {
+		float refl_dist = 0.0f;
+		if (collect_rt_reflections) {
+			refl_dist = MAX(refl_dist, CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f));
+		}
+		if (collect_rt_gi) {
+			refl_dist = MAX(refl_dist, CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/gi/max_distance"), 5.0f, 200.0f));
+		}
+		if (collect_rt_ao) {
+			refl_dist = MAX(refl_dist, MAX(scene_render->environment_get_ssao_radius(p_environment) * 4.0f, 16.0f));
+		}
 		const float min_proxy_size = collect_rt_ao ? 0.0f : CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/min_proxy_size"), 0.0f, 5.0f);
 		const float min_proxy_size_sq = min_proxy_size * min_proxy_size;
 		const float max_dyn_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/scene/max_dynamic_mesh_distance"), 0.0f, 200.0f);

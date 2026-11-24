@@ -7,7 +7,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 #ifndef HWRT_MAX_BINDLESS_TEXTURES
-#define HWRT_MAX_BINDLESS_TEXTURES 256
+#define HWRT_MAX_BINDLESS_TEXTURES 512
 #endif
 
 #ifndef HWRT_SCENE_SET
@@ -68,8 +68,8 @@ struct HWRTMaterialData {
 	uint flags;
 	float alpha_scissor_threshold;
 	float emission_energy;
-	float pad1;
-	float pad2;
+	int metallic_tex_index;
+	uint texture_channels;
 };
 
 // Shared HWRT GPU Scene descriptor set (defaults to Set 0, overridable via HWRT_SCENE_SET)
@@ -220,6 +220,19 @@ vec3 hwrt_fetch_triangle_world_normal(HWRTInstanceData inst, uvec3 tri, mat4x3 w
 	return world_n;
 }
 
+float hwrt_extract_channel(vec4 tex, uint ch) {
+	if (ch == 0u) {
+		return tex.r;
+	} else if (ch == 1u) {
+		return tex.g;
+	} else if (ch == 2u) {
+		return tex.b;
+	} else if (ch == 3u) {
+		return tex.a;
+	}
+	return dot(tex.rgb, vec3(0.3333333));
+}
+
 void hwrt_evaluate_surface_material(
 		HWRTInstanceData inst,
 		HWRTMaterialData mat,
@@ -234,7 +247,7 @@ void hwrt_evaluate_surface_material(
 	out_roughness = clamp(mat.emission_roughness.a, 0.0, 1.0);
 	out_metallic = clamp(mat.uv1_scale_metallic.a, 0.0, 1.0);
 
-	bool need_uv = (mat.albedo_tex_index >= 0) || (mat.roughness_tex_index >= 0) || (mat.emission_tex_index >= 0);
+	bool need_uv = (mat.albedo_tex_index >= 0) || (mat.roughness_tex_index >= 0) || (mat.metallic_tex_index >= 0) || (mat.emission_tex_index >= 0);
 	vec2 uv = vec2(0.0);
 	if (need_uv) {
 		uv = hwrt_fetch_triangle_uv(inst, tri, bary);
@@ -251,9 +264,25 @@ void hwrt_evaluate_surface_material(
 		out_albedo *= vc;
 	}
 
-	if (mat.roughness_tex_index >= 0 && mat.roughness_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
-		float r_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.roughness_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0).g;
-		out_roughness = clamp(out_roughness * r_tex, 0.0, 1.0);
+	bool has_rough_tex = (mat.roughness_tex_index >= 0 && mat.roughness_tex_index < HWRT_MAX_BINDLESS_TEXTURES);
+	bool has_metal_tex = (mat.metallic_tex_index >= 0 && mat.metallic_tex_index < HWRT_MAX_BINDLESS_TEXTURES);
+	uint r_ch = mat.texture_channels & 7u;
+	uint m_ch = (mat.texture_channels >> 3u) & 7u;
+
+	if (has_rough_tex && has_metal_tex && mat.roughness_tex_index == mat.metallic_tex_index) {
+		// Single texture tap for glTF / ORM packed roughness+metallic textures.
+		vec4 orm_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.roughness_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
+		out_roughness = clamp(out_roughness * hwrt_extract_channel(orm_tex, r_ch), 0.0, 1.0);
+		out_metallic = clamp(out_metallic * hwrt_extract_channel(orm_tex, m_ch), 0.0, 1.0);
+	} else {
+		if (has_rough_tex) {
+			vec4 r_sample = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.roughness_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
+			out_roughness = clamp(out_roughness * hwrt_extract_channel(r_sample, r_ch), 0.0, 1.0);
+		}
+		if (has_metal_tex) {
+			vec4 m_sample = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.metallic_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
+			out_metallic = clamp(out_metallic * hwrt_extract_channel(m_sample, m_ch), 0.0, 1.0);
+		}
 	}
 
 	if (mat.emission_tex_index >= 0 && mat.emission_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {

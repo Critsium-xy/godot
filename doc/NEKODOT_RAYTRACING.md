@@ -204,7 +204,50 @@ RTAO 基于共享 `HWRTScene` 加速结构与 `VK_KHR_ray_query` 内联光追实
 
 ---
 
-## 7. 已知架构边界与注意事项
+## 7. 硬件光追全局光照（ReSTIR GI + SHaRC 多弹射缓存 + ReBLUR 双时域降噪）
+
+RTGI（Phase 4）是一套完全独立于体素化的硬件实时全局光照管线，直接基于共享 `HWRTScene`（含代理 LOD 简化、蒙皮/BlendShape 动态网格、MultiMesh 与完整 PBR / glTF ORM 无绑定材质，支持最多 `512` 张纹理）运行，支持**真实漫反射溢色（Color Bleeding）、小面积自发光网格与窄天窗高效率重要性采样、方向性 SH L1 法线贴图细节保留**以及 **SHaRC 世界空间级联哈希多弹射缓存**。
+
+### 7.1 架构与管线特性
+
+- **激活与互斥规则**：
+  - 由 `rendering/raytracing/gi/enabled` 与 `rendering/raytracing/gi/activation_mode` 控制：
+    - `0: Always`：开启即对所有 3D 场景生效；
+    - `1: Replace DynamicGI (HDDAGI)`：仅当场景 `Environment.hddagi_enabled = true` 时自动替换，无光追硬件自动回退软件 HDDAGI。
+  - **RTGI 激活时自动屏蔽跳过其他动态 GI 方案**（HDDAGI CPU 剔除与体素化 / HDDAGI Screen Probes / VoxelGI / SSIL），避免重复开销与过曝；已烘焙 `LightmapGI` 表面保持原有烘焙结果。
+  - **与 RTAO 完全独立**：RTAO 的开关、半径与强度完全由用户自行控制，RTGI 不干预 RTAO。
+- **无漂移采样 + ReSTIR GI 时空蓄水池重采样**：
+  - 主候选追踪采用 **Burley (2020) Hash-based Owen-Scrambled 2D Sobol** 采样器，每像素独立随机化消除全屏相位平移“流动感”，并将候选样本写入每像素 48 字节的 `GIReservoir`；
+  - **ReSTIR Temporal** 通过 2×2 几何最佳匹配整数重投影复用上一帧蓄水池（上限 `M = 20`），不插值蓄水池几何信息；
+  - **ReSTIR Spatial** 向 4 个旋转邻域像素借用高权重样本（对表面命中点做立体角雅可比校正，对远方天空方向直接 `J = 1` 复用），并在最终选中邻域样本时发射单条快速不透明可见性校验射线，杜绝穿墙/穿柱漏光，让单条光线在窄天窗与小光源场景下等效数十条重要性采样光线。
+- **SHaRC 世界空间级联哈希多弹射缓存（`multi_bounce = SHaRC World Cache`）**：
+  - 每帧以 `1/4 × 1/4`（1/16 像素）抖动稀疏网格执行 2 跳路径追踪，将世界空间间接辐照度写入 65536 槽位的级联哈希表（按距相机距离自动分级缩放体素尺寸，按 6 轴法线方向隔离避免薄墙漏光，预热后平稳 EMA 收敛，120 帧未命中自动回收，严格能量守恒防发散）；
+  - 主 GI 追踪命中点以 `O(1)` 查表直接获得屏幕外及相机背后的无限多弹射能量。
+- **ReBLUR 风格双时域 SH L1 降噪 + 全分辨率联合双边上采样**：
+  - `Pre-Temporal`（半分辨率精确像素中心对齐 + 萤火虫抑制 + 宽松防拖影护栏）→ **命中距离自适应 Fine-to-Coarse À-Trous**（近景接触缝隙收紧核半径、远景弹射平滑去噪）→ **`Post-Stabilize`（Post-À-Trous 二级时域稳定化，彻底消除低频云团流动）** → 全分辨率 2×2 联合双边上采样与正则化非负 SH L1 方向调制。
+- **调试视图**：直接兼容编辑器视口的 **GI Buffer**（`VIEWPORT_DEBUG_DRAW_GI_BUFFER`），可单独预览纯 RTGI 漫反射间接光画面。
+
+### 7.2 `ProjectSettings` 配置项（`rendering/raytracing/gi/*`）
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `rendering/raytracing/gi/enabled` | `false` | 启用硬件 RTGI |
+| `rendering/raytracing/gi/activation_mode` | `0 (Always)` | `Always` 独立生效 / `Replace DynamicGI (HDDAGI)` 替换 DynamicGI 并自动回退 |
+| `rendering/raytracing/gi/samples_per_pixel` | `1` | 每像素每帧余弦半球间接光射线数（1~4） |
+| `rendering/raytracing/gi/half_resolution` | `true` | 半分辨率追踪与降噪 + 全分辨率联合双边上采样 |
+| `rendering/raytracing/gi/max_distance` | `40.0` | 最大间接光追踪距离（米），未命中回退 Sky / Ambient 环境光 |
+| `rendering/raytracing/gi/energy` | `1.0` | 间接漫反射 GI 能量倍率 |
+| `rendering/raytracing/gi/normal_bias` | `0.004` | 射线起点偏移系数（含接触钳制与视线回退防自相交） |
+| `rendering/raytracing/gi/raytraced_hit_shadows` | `true` | 命中点对光源补追阴影射线，确保封闭室内零室外太阳漏光 |
+| `rendering/raytracing/gi/multi_bounce` | `2 (SHaRC World Cache)` | `0: Off (Single Bounce)` / `1: Screen-Space Feedback` / `2: SHaRC World Cache` |
+| `rendering/raytracing/gi/bounce_energy` | `0.85` | 多弹射能量保留系数（防纯白封闭空间能量发散） |
+| `rendering/raytracing/gi/sharc_cell_size` | `0.35` | SHaRC 世界空间哈希网格基础尺寸（米） |
+| `rendering/raytracing/gi/denoise_iterations` | `4` | SH L1 SVGF À-Trous 滤波迭代次数（0~5） |
+| `rendering/raytracing/gi/firefly_clamp` | `10.0` | 萤火虫高亮噪点抑制阈值 |
+
+---
+
+## 8. 已知架构边界与注意事项
 
 1. **几何体支持范围**：
    - 支持静态 `MeshInstance3D`、蒙皮/BlendShape 动态 `MeshInstance3D`（自动每帧更新动态 BLAS）以及 3D `MultiMeshInstance3D`（共享 BLAS + 逐实例变换与颜色）。

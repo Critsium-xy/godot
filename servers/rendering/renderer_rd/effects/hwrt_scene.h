@@ -50,7 +50,7 @@ namespace RendererRD {
 
 class HWRTScene {
 public:
-	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 256;
+	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 512;
 
 	enum MaskBits : uint8_t {
 		MASK_OPAQUE_SHADOW = (1 << 0),
@@ -109,7 +109,8 @@ public:
 		uint32_t flags = 0;
 		float alpha_scissor_threshold = 0.5f;
 		float emission_energy = 1.0f;
-		float pad[2] = {};
+		int32_t metallic_tex_index = -1;
+		uint32_t texture_channels = 1u; // bits [0..2]=roughness channel, bits [3..5]=metallic channel
 	};
 	static_assert(sizeof(HWRTMaterialDataGPU) == 96);
 
