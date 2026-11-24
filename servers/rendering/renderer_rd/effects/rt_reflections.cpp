@@ -182,7 +182,9 @@ void RTReflectionsEffect::render(
 		const Transform3D &p_cam_transform,
 		const LocalVector<LightDesc> &p_lights,
 		const EnvironmentDesc &p_env,
-		const Settings &p_settings) {
+		const Settings &p_settings,
+		const Vector2 &p_taa_jitter,
+		bool p_flip_y) {
 	if (!initialized || !p_hwrt_scene.is_valid() || p_render_buffers.is_null() || p_depth_slices == nullptr || p_normal_roughness_slices == nullptr) {
 		return;
 	}
@@ -235,7 +237,8 @@ void RTReflectionsEffect::render(
 
 	for (uint32_t v = 0; v < view_count; v++) {
 		Projection correction;
-		correction.set_depth_correction(true);
+		correction.set_depth_correction(p_flip_y);
+		correction.add_jitter_offset(p_taa_jitter);
 		cur_corrected_projs[v] = correction * p_projections[v];
 		cur_inv_projs[v] = cur_corrected_projs[v].inverse();
 		if (r_rt_buffers.history_valid) {

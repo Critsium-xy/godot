@@ -2327,13 +2327,13 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		if (hwrt_scene->is_valid()) {
 			if (run_rt_ao) {
 				RENDER_TIMESTAMP("Ray Traced Ambient Occlusion");
-				rt_ao_effect->render(rb, rb_data->ss_effects_data.rt_ao, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, ao_settings);
+				rt_ao_effect->render(rb, rb_data->ss_effects_data.rt_ao, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, ao_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 				rb_data->ss_effects_data.rt_ao_active = rb->has_texture(RB_SCOPE_RT_AO, RB_RT_AO);
 			}
 
 			if (run_rt_shadows) {
 				RENDER_TIMESTAMP("Ray Traced Shadows");
-				rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings);
+				rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 				rb_data->ss_effects_data.rt_shadows_active = rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS);
 			}
 
@@ -2512,7 +2512,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 				if (run_rt_gi) {
 					RENDER_TIMESTAMP("Ray Traced Global Illumination");
-					rt_gi_effect->render(rb, rb_data->ss_effects_data.rt_gi, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, gi_settings);
+					rt_gi_effect->render(rb, rb_data->ss_effects_data.rt_gi, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, gi_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 					rb_data->ss_effects_data.rt_gi_active = rb->has_texture(RB_SCOPE_RT_GI, RB_RT_GI);
 				}
 
@@ -2542,9 +2542,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 								sel_depth_views[v] = rb_data->get_rt_refl_opaque_depth(v);
 								sel_nr_views[v] = rb_data->get_rt_refl_opaque_normal_roughness(v);
 							}
-							rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, sel_depth_views, sel_nr_views, main_depth_views, has_opaque_ssr ? opaque_ssr_views : nullptr, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings);
+							rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, sel_depth_views, sel_nr_views, main_depth_views, has_opaque_ssr ? opaque_ssr_views : nullptr, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 						} else {
-							rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, main_depth_views, p_normal_roughness_slices, nullptr, has_opaque_ssr ? opaque_ssr_views : nullptr, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings);
+							rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS, rb_data->ss_effects_data.rt_reflections, *hwrt_scene, main_depth_views, p_normal_roughness_slices, nullptr, has_opaque_ssr ? opaque_ssr_views : nullptr, false, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 						}
 						rb_data->ss_effects_data.rt_reflections_active = rb->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS);
 					}
@@ -2557,7 +2557,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 							trans_nr_views[v] = rb_data->get_rt_refl_transparent_normal_roughness(v);
 						}
 						// Transparent reflectors (e.g. water, glass) trace against opaque reflection geometry to prevent self-intersection.
-						rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, rb_data->ss_effects_data.rt_reflections_transparent, *hwrt_scene, trans_depth_views, trans_nr_views, main_depth_views, has_transparent_ssr ? transparent_ssr_views : nullptr, true, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings_transparent);
+						rt_reflections_effect->render(rb, RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, rb_data->ss_effects_data.rt_reflections_transparent, *hwrt_scene, trans_depth_views, trans_nr_views, main_depth_views, has_transparent_ssr ? transparent_ssr_views : nullptr, true, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, refl_lights, env_desc, refl_settings_transparent, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 						rb_data->ss_effects_data.rt_reflections_transparent_active = rb->has_texture(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, RB_RT_REFLECTIONS);
 					}
 				}

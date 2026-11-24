@@ -384,7 +384,9 @@ public:
 			const Transform3D &p_cam_transform,
 			const LocalVector<RTReflectionsEffect::LightDesc> &p_lights,
 			const RTReflectionsEffect::EnvironmentDesc &p_env,
-			const Settings &p_settings);
+			const Settings &p_settings,
+			const Vector2 &p_taa_jitter = Vector2(),
+			bool p_flip_y = true);
 
 	RTGIEffect();
 	~RTGIEffect();

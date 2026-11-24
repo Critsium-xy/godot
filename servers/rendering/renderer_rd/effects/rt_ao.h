@@ -185,7 +185,9 @@ public:
 			const RID *p_normal_roughness_slices,
 			const Projection *p_projections,
 			const Transform3D &p_cam_transform,
-			const Settings &p_settings);
+			const Settings &p_settings,
+			const Vector2 &p_taa_jitter = Vector2(),
+			bool p_flip_y = true);
 
 	RTAOEffect();
 	~RTAOEffect();

@@ -167,11 +167,10 @@ void main() {
 			vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
 			vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
 			if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
-				vec2 hist_uv = clamp((params.half_res != 0u) ? (surf_uv + 0.5 * inv_full) : surf_uv, vec2(0.0), vec2(1.0));
 				float expected_prev_lin_z = linearize_prev_depth(prev_ndc.z);
 
 				// Explicit 2x2 bilateral bilinear fetch: never mixes foreground & background texels across silhouettes!
-				vec2 fc = hist_uv * vec2(params.trace_size) - 0.5;
+				vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
 				ivec2 base_p = ivec2(floor(fc));
 				vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
 
@@ -522,11 +521,10 @@ void main() {
 		return;
 	}
 
-	vec2 hist_uv = clamp((params.half_res != 0u) ? (surf_uv + 0.5 * inv_full) : surf_uv, vec2(0.0), vec2(1.0));
 	float expected_z = linearize_prev_depth(prev_ndc.z);
 
 	// Explicit 2x2 bilateral bilinear history fetch eliminates moving-camera silhouette halos!
-	vec2 fc = hist_uv * vec2(params.trace_size) - 0.5;
+	vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
 	ivec2 base_p = ivec2(floor(fc));
 	vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
 
