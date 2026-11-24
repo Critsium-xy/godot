@@ -1176,9 +1176,10 @@ float3 DLSSRR_computeSpecularAlbedo(float3 baseColor, float metalness, float die
 	return DLSSRR_envBRDFApprox(F0, roughness, NdotV);
 }
 
-// Fudges diffuse albedo so that is	never zero. Needed for stable demodulation.
+// Fudges diffuse albedo so that it is never zero, and clamps to [0.04, 1.0]
+// matching DLSS-RR's expected reflectance range (RGBA16F does not clamp like UNORM8).
 float3 DLSSRR_encodeDiffuseAlbedo(float3 diffuseAlbedo) {
-	return max(diffuseAlbedo, float3(0.04f));
+	return clamp(diffuseAlbedo, float3(0.04f), float3(1.0f));
 }
 
 #endif // BRDF_HLSLI

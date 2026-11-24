@@ -241,7 +241,12 @@ void main() {
 		uint total_bounces = get_total_bounces(ps.packed_bounces_flags);
 		if (total_bounces == 0u && is_sample_zero(ps.packed_bounces_flags)) {
 			ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
-			imageStore(dlss_rr_diffuse_albedo, pixel, vec4(DLSSRR_encodeDiffuseAlbedo(sky_color), 1.0));
+			// Tonemap HDR sky radiance into [0, 1) before writing to the RGBA16F diffuse albedo
+			// guide; unclamped HDR sky/sun values (>1.0) break DLSS-RR demodulation and cause
+			// severe ringing/bleeding around silhouettes against the sun.
+			vec3 safe_sky = max(sky_color, vec3(0.0));
+			vec3 sky_albedo = safe_sky / (vec3(1.0) + safe_sky);
+			imageStore(dlss_rr_diffuse_albedo, pixel, vec4(DLSSRR_encodeDiffuseAlbedo(sky_albedo), 1.0));
 			imageStore(dlss_rr_specular_albedo, pixel, vec4(0.0));
 			imageStore(dlss_rr_normal_roughness, pixel, vec4(-gl_WorldRayDirectionEXT, 0.0));
 			imageStore(dlss_rr_specular_hit_dist, pixel, vec4(-1.0));

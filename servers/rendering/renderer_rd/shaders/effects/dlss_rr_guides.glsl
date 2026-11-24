@@ -56,7 +56,7 @@ vec3 dlssrr_env_brdf_approx(vec3 f0, float roughness, float n_dot_v) {
 }
 
 vec3 dlssrr_encode_diffuse_albedo(vec3 diffuse_albedo) {
-	return max(diffuse_albedo, vec3(0.04));
+	return clamp(diffuse_albedo, vec3(0.04), vec3(1.0));
 }
 
 bool trace_primary_material(vec3 ray_origin, vec3 ray_dir, float t_min, float t_max, out vec3 out_albedo, out float out_metallic) {
@@ -115,8 +115,10 @@ void main() {
 	float depth = texelFetch(depth_buffer, pixel_pos, 0).x;
 
 	if (depth <= 0.0) {
-		// Sky pixel: match NVIDIA DLSS-RR reference sky guide encoding.
+		// Sky pixel: tonemap HDR sky radiance into [0, 1) before writing to the RGBA16F diffuse
+		// albedo guide; unclamped HDR sky/sun values (>1.0) break DLSS-RR demodulation.
 		vec3 sky_color = max(texelFetch(color_buffer, pixel_pos, 0).rgb, vec3(0.0));
+		vec3 sky_albedo = sky_color / (vec3(1.0) + sky_color);
 		vec3 view_far = reconstruct_view_pos(uv, 1e-4);
 		vec3 ray_dir;
 		if (bool(params.flags & DLSS_RR_GUIDE_FLAG_ORTHOGONAL)) {
@@ -124,7 +126,7 @@ void main() {
 		} else {
 			ray_dir = safe_normalize(mat3(params.cam_transform) * view_far, vec3(0.0, 0.0, -1.0));
 		}
-		imageStore(out_diffuse_albedo, pixel_pos, vec4(dlssrr_encode_diffuse_albedo(sky_color), 1.0));
+		imageStore(out_diffuse_albedo, pixel_pos, vec4(dlssrr_encode_diffuse_albedo(sky_albedo), 1.0));
 		imageStore(out_specular_albedo, pixel_pos, vec4(0.0, 0.0, 0.0, 1.0));
 		imageStore(out_normal_roughness, pixel_pos, vec4(-ray_dir, 0.0));
 		imageStore(out_specular_hit_dist, pixel_pos, vec4(-1.0));
