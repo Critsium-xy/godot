@@ -394,15 +394,18 @@ void main() {
 	vec3 center_dir;
 	float center_cos;
 	float center_p = eval_target_pdf(world_pos, world_n, center_r, center_dir, center_cos);
-	float w_sum = (center_p > 0.0 && center_r.hit_norm_w.w > 0.0) ? (center_p * center_r.hit_norm_w.w * center_r.rad_m.w) : 0.0;
-	float m_sum = center_r.rad_m.w;
-	GIReservoir chosen = center_r;
-	float chosen_p = center_p;
-	vec3 chosen_dir = center_dir;
-	float chosen_cos = center_cos;
+	float center_m = max(center_r.rad_m.w, 1.0);
+	float w_sum = 0.0;
+	float canonical_mis_sum = 0.0;
+	int valid_neighbors = 0;
+	GIReservoir chosen = empty_reservoir();
+	float chosen_p = 0.0;
+	vec3 chosen_dir = world_n;
+	float chosen_cos = 0.0;
 	bool borrowed = false;
 
-	// Rotate 4 spatial reuse taps per pixel per frame so no structured grid pattern ever appears.
+	// Pairwise MIS spatial reuse (4 rotated taps per pixel): eliminates corner/pillar darkening bias
+	// caused by asymmetric neighbor domains under constant 1/M weighting.
 	float base_angle = rand01(rng) * (2.0 * RT_PI);
 	float plane_eps = max(abs(view_pos.z) * 0.04, 0.025);
 	const float radii[4] = float[4](3.0, 6.0, 10.0, 14.0);
@@ -436,10 +439,48 @@ void main() {
 			continue;
 		}
 
-		// Compute solid-angle Jacobian J_{q -> x} (1.0 for distant sky, exact area-to-solid-angle ratio for surfaces).
+		vec3 n_world_pos = (params.cam_transform * vec4(n_view_pos, 1.0)).xyz;
+		vec3 n_world_n = normalize(mat3(params.cam_transform) * n_view_n);
+		float n_m = min(nr.rad_m.w, 20.0);
+		valid_neighbors++;
+
+		// 1. Canonical sample evaluated at neighbor q_i -> updates canonical's Pairwise MIS weight.
+		if (center_p > 0.0) {
+			float j_x_to_q = 1.0;
+			bool rev_valid = true;
+			if (center_r.hit_pos_dist.w >= 0.0) {
+				vec3 yc = center_r.hit_pos_dist.xyz;
+				vec3 nyc = center_r.hit_norm_w.xyz;
+				vec3 vc_x = yc - world_pos;
+				vec3 vc_q = yc - n_world_pos;
+				float dc_x2 = dot(vc_x, vc_x);
+				float dc_q2 = dot(vc_q, vc_q);
+				if (dc_x2 < 0.0025 || dc_q2 < 0.0025) {
+					rev_valid = false;
+				} else {
+					float cos_cx = max(dot(nyc, -vc_x * inversesqrt(dc_x2)), 0.0);
+					float cos_cq = max(dot(nyc, -vc_q * inversesqrt(dc_q2)), 0.0);
+					if (cos_cx < 0.08 || cos_cq < 0.08) {
+						rev_valid = false;
+					} else {
+						j_x_to_q = clamp((cos_cq / cos_cx) * (dc_x2 / dc_q2), 0.1, 2.5);
+					}
+				}
+			}
+			float p_c_at_q = 0.0;
+			if (rev_valid) {
+				vec3 tmp_dir;
+				float tmp_cos;
+				p_c_at_q = eval_target_pdf(n_world_pos, n_world_n, center_r, tmp_dir, tmp_cos) * j_x_to_q;
+			}
+			float denom_c = center_m * center_p + n_m * p_c_at_q;
+			canonical_mis_sum += (denom_c > 1e-8) ? ((center_m * center_p) / denom_c) : 1.0;
+		}
+
+		// 2. Neighbor sample evaluated at canonical x -> forward Jacobian J_{q_i -> x} and Pairwise MIS weight.
 		float jacobian = 1.0;
+		bool fwd_valid = true;
 		if (nr.hit_pos_dist.w >= 0.0) {
-			vec3 n_world_pos = (params.cam_transform * vec4(n_view_pos, 1.0)).xyz;
 			vec3 y = nr.hit_pos_dist.xyz;
 			vec3 ny = nr.hit_norm_w.xyz;
 			vec3 v_q = y - n_world_pos;
@@ -447,43 +488,68 @@ void main() {
 			float d_q2 = dot(v_q, v_q);
 			float d_x2 = dot(v_x, v_x);
 			if (d_q2 < 0.0025 || d_x2 < 0.0025) {
-				continue;
+				fwd_valid = false;
+			} else {
+				float cos_phi_q = max(dot(ny, -v_q * inversesqrt(d_q2)), 0.0);
+				float cos_phi_x = max(dot(ny, -v_x * inversesqrt(d_x2)), 0.0);
+				if (cos_phi_q < 0.08 || cos_phi_x < 0.08) {
+					fwd_valid = false;
+				} else {
+					jacobian = (cos_phi_x / cos_phi_q) * (d_q2 / d_x2);
+					if (jacobian > 3.0 || jacobian < 0.1) {
+						fwd_valid = false;
+					} else {
+						jacobian = clamp(jacobian, 0.1, 2.5);
+					}
+				}
 			}
-			float cos_phi_q = max(dot(ny, -v_q * inversesqrt(d_q2)), 0.0);
-			float cos_phi_x = max(dot(ny, -v_x * inversesqrt(d_x2)), 0.0);
-			if (cos_phi_q < 0.08 || cos_phi_x < 0.08) {
-				continue;
-			}
-			jacobian = (cos_phi_x / cos_phi_q) * (d_q2 / d_x2);
-			if (jacobian > 3.0 || jacobian < 0.1) {
-				continue;
-			}
-			jacobian = clamp(jacobian, 0.1, 2.5);
 		}
 
-		vec3 cand_dir;
-		float cand_cos;
-		float cand_p = eval_target_pdf(world_pos, world_n, nr, cand_dir, cand_cos);
-		float n_m = min(nr.rad_m.w, 20.0);
-		if (cand_p > 0.0) {
-			float w_cand = cand_p * jacobian * nr.hit_norm_w.w * n_m;
-			w_sum += w_cand;
-			m_sum += n_m;
-			if (rand01(rng) * w_sum <= w_cand) {
-				chosen = nr;
-				chosen_p = cand_p;
-				chosen_dir = cand_dir;
-				chosen_cos = cand_cos;
-				borrowed = true;
+		if (fwd_valid) {
+			vec3 cand_dir;
+			float cand_cos;
+			float cand_p = eval_target_pdf(world_pos, world_n, nr, cand_dir, cand_cos);
+			if (cand_p > 0.0) {
+				vec3 own_dir;
+				float own_cos;
+				float p_n_at_q = eval_target_pdf(n_world_pos, n_world_n, nr, own_dir, own_cos);
+				float p_i_at_x = cand_p * jacobian;
+				float denom_i = n_m * p_n_at_q + center_m * p_i_at_x;
+				float m_i = (denom_i > 1e-8) ? ((n_m * p_n_at_q) / denom_i) : 0.0;
+				float w_cand = m_i * p_i_at_x * nr.hit_norm_w.w;
+				if (w_cand > 0.0) {
+					w_sum += w_cand;
+					if (rand01(rng) * w_sum <= w_cand) {
+						chosen = nr;
+						chosen_p = cand_p;
+						chosen_dir = cand_dir;
+						chosen_cos = cand_cos;
+						borrowed = true;
+					}
+				}
 			}
-		} else {
-			m_sum += n_m;
+		}
+	}
+
+	// Normalize neighbor Pairwise MIS weights by 1/(k+1) and merge the canonical reservoir.
+	float inv_k = 1.0 / float(valid_neighbors + 1);
+	w_sum *= inv_k;
+	float m_c = (1.0 + canonical_mis_sum) * inv_k;
+	float w_c = (center_p > 0.0 && center_r.hit_norm_w.w > 0.0) ? (m_c * center_p * center_r.hit_norm_w.w) : 0.0;
+	if (w_c > 0.0) {
+		w_sum += w_c;
+		if (rand01(rng) * w_sum <= w_c) {
+			chosen = center_r;
+			chosen_p = center_p;
+			chosen_dir = center_dir;
+			chosen_cos = center_cos;
+			borrowed = false;
 		}
 	}
 
 	float final_w = 0.0;
-	if (chosen_p > 1e-6 && m_sum > 0.0) {
-		final_w = clamp(w_sum / (m_sum * chosen_p), 0.0, 20.0);
+	if (chosen_p > 1e-6 && w_sum > 0.0) {
+		final_w = clamp(w_sum / chosen_p, 0.0, 20.0);
 		if (borrowed) {
 			vec3 ray_origin = compute_ray_origin(world_pos, world_n, length(view_pos));
 			if (!check_sample_visibility(ray_origin, chosen)) {
@@ -793,10 +859,11 @@ void sharc_compute_hash(vec3 world_pos, vec3 world_normal, out uint out_slot, ou
 bool sharc_query(vec3 world_pos, vec3 world_normal, out vec3 out_irrad) {
 	uint base_slot, checksum;
 	sharc_compute_hash(world_pos, world_normal, base_slot, checksum);
+	// Scan all SHARC_MAX_PROBES slots without breaking on 0u: stale slot eviction resets keys to 0u
+	// and breaking early would hide still-valid keys hashed into later probe slots.
 	for (uint p = 0u; p < SHARC_MAX_PROBES; p++) {
 		uint slot = (base_slot + p) & SHARC_MASK;
-		uint stored = sharc_keys.keys[slot];
-		if (stored == checksum) {
+		if (sharc_keys.keys[slot] == checksum) {
 			vec4 val = sharc_resolved.resolved[slot];
 			if (val.a > 0.5) {
 				out_irrad = val.rgb;
@@ -804,9 +871,6 @@ bool sharc_query(vec3 world_pos, vec3 world_normal, out vec3 out_irrad) {
 			}
 			out_irrad = vec3(0.0);
 			return false;
-		}
-		if (stored == 0u) {
-			break;
 		}
 	}
 	out_irrad = vec3(0.0);
@@ -821,11 +885,24 @@ void sharc_deposit(vec3 world_pos, vec3 world_normal, vec3 irradiance) {
 	vec3 clamped = clamp(irradiance, vec3(0.0), vec3(min(params.firefly_clamp, 32.0)));
 	uint base_slot, checksum;
 	sharc_compute_hash(world_pos, world_normal, base_slot, checksum);
+	uvec3 q = uvec3(clamped * 256.0 + 0.5);
+
+	// First check if this key already exists in any probe slot so eviction never creates duplicate keys.
+	for (uint p = 0u; p < SHARC_MAX_PROBES; p++) {
+		uint slot = (base_slot + p) & SHARC_MASK;
+		if (sharc_keys.keys[slot] == checksum) {
+			atomicAdd(sharc_accum.accum[slot].x, q.x);
+			atomicAdd(sharc_accum.accum[slot].y, q.y);
+			atomicAdd(sharc_accum.accum[slot].z, q.z);
+			atomicAdd(sharc_accum.accum[slot].w, 1u);
+			return;
+		}
+	}
+
 	for (uint p = 0u; p < SHARC_MAX_PROBES; p++) {
 		uint slot = (base_slot + p) & SHARC_MASK;
 		uint prev = atomicCompSwap(sharc_keys.keys[slot], 0u, checksum);
 		if (prev == 0u || prev == checksum) {
-			uvec3 q = uvec3(clamped * 256.0 + 0.5);
 			atomicAdd(sharc_accum.accum[slot].x, q.x);
 			atomicAdd(sharc_accum.accum[slot].y, q.y);
 			atomicAdd(sharc_accum.accum[slot].z, q.z);
@@ -1173,21 +1250,29 @@ void main() {
 		}
 
 		rad = clamp_firefly(rad);
-		// Exact RIS weight for cosine-weighted candidate: p_hat_raw / q_raw = max(luma(rad), 1e-4).
-		float wi = max(rt_luma(rad), 1e-4);
+		// Evaluate target cosine from the same unbiased `world_pos` reference used by ReSTIR passes,
+		// preventing near-corner cosine mismatch when `ray_origin` offset shifts short hits.
+		float eval_cos = cos_x;
+		if (h.hit) {
+			vec3 v_surf = h.world_pos - world_pos;
+			float len2 = dot(v_surf, v_surf);
+			eval_cos = (len2 > 1e-6) ? max(dot(world_normal, v_surf * inversesqrt(len2)), 0.0) : 0.0;
+		}
+		float cos_ratio = clamp(eval_cos / cos_x, 0.0, 2.0);
+		float wi = (eval_cos > 1e-4) ? (max(rt_luma(rad), 1e-4) * cos_ratio) : 0.0;
 		w_sum += wi;
 		rng = pcg_hash(rng);
 		float r = float(rng >> 8u) * (1.0 / 16777216.0);
-		if (s == 0u || r * w_sum <= wi) {
+		if ((s == 0u && wi > 0.0) || (w_sum > 0.0 && r * w_sum <= wi)) {
 			chosen_pos_dist = pos_dist;
 			chosen_norm = hit_n;
 			chosen_rad = rad;
-			chosen_cos = cos_x;
+			chosen_cos = eval_cos;
 		}
 	}
 
-	float chosen_p = max(rt_luma(chosen_rad), 1e-4) * chosen_cos;
-	float final_w = (chosen_p > 1e-6) ? clamp(w_sum / (float(samples) * chosen_p), 0.0, 20.0) : 0.0;
+	float chosen_p = (chosen_cos > 1e-4) ? (max(rt_luma(chosen_rad), 1e-4) * chosen_cos) : 0.0;
+	float final_w = (chosen_p > 1e-6 && w_sum > 0.0) ? clamp(w_sum / (float(samples) * chosen_p), 0.0, 20.0) : 0.0;
 
 	GIReservoir out_r;
 	out_r.hit_pos_dist = chosen_pos_dist;

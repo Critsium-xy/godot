@@ -500,6 +500,9 @@ uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::Ma
 	if (r_rt_data.vertex_color_is_srgb) {
 		flags |= MAT_FLAG_VCOLOR_SRGB;
 	}
+	if (r_rt_data.emission_multiply) {
+		flags |= MAT_FLAG_EMISSION_MULTIPLY;
+	}
 	gpu_mat.flags = flags;
 	gpu_mat.alpha_scissor_threshold = r_rt_data.alpha_scissor_threshold;
 	gpu_mat.emission_energy = r_rt_data.emission_color.a;

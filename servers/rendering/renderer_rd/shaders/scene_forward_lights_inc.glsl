@@ -509,7 +509,10 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			float rt_layer = float(omni_lights.data[idx].rt_shadow_index);
 #endif
 			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			rt_shadow_trans = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
 		} else
 #endif
 		{
@@ -833,7 +836,10 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			float rt_layer = float(spot_lights.data[idx].rt_shadow_index);
 #endif
 			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			rt_shadow_trans = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
 		} else
 #endif
 		{
@@ -1045,7 +1051,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			float rt_layer = float(area_lights.data[idx].rt_shadow_index);
 #endif
 			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			rt_shadow_trans = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
 		} else
 #endif
 		{

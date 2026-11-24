@@ -19,14 +19,19 @@ float rt_luma(vec3 c) {
 	return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
 }
 
+float rt_max3(vec3 c) {
+	return max(c.r, max(c.g, c.b));
+}
+
+// Max3 Reinhard preserves hue and maps [0, inf)^3 strictly into [0, 1)^3 so saturated blue/red never clip.
 vec3 rt_compress(vec3 c) {
 	vec3 safe_c = max(c, vec3(0.0));
-	return safe_c / (1.0 + rt_luma(safe_c));
+	return safe_c / (1.0 + rt_max3(safe_c));
 }
 
 vec3 rt_decompress(vec3 c) {
 	vec3 safe_c = max(c, vec3(0.0));
-	return safe_c / max(1.0 - rt_luma(safe_c), 1e-3);
+	return safe_c / max(1.0 - rt_max3(safe_c), 1e-3);
 }
 
 #ifdef MODE_TEMPORAL

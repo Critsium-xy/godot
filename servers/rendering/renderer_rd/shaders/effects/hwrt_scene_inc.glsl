@@ -36,6 +36,7 @@
 #define HWRT_MAT_FLAG_DOUBLE_SIDED (1u << 2)
 #define HWRT_MAT_FLAG_ALBEDO_FROM_VCOLOR (1u << 3)
 #define HWRT_MAT_FLAG_VCOLOR_SRGB (1u << 4)
+#define HWRT_MAT_FLAG_EMISSION_MULTIPLY (1u << 5)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer HWRTUintBuffer {
 	uint data[];
@@ -287,6 +288,10 @@ void hwrt_evaluate_surface_material(
 
 	if (mat.emission_tex_index >= 0 && mat.emission_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
 		vec3 e_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.emission_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0).rgb;
-		out_emission += e_tex * mat.emission_energy;
+		if (bool(mat.flags & HWRT_MAT_FLAG_EMISSION_MULTIPLY)) {
+			out_emission *= e_tex;
+		} else {
+			out_emission += e_tex * mat.emission_energy;
+		}
 	}
 }

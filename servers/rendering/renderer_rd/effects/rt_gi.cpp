@@ -90,11 +90,10 @@ RTGIEffect::RTGIEffect() {
 	stabilize_ubo = rd->uniform_buffer_create(sizeof(StabilizeUBO));
 	resolve_ubo = rd->uniform_buffer_create(sizeof(ResolveUBO));
 
-	sharc_keys_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t));
-	sharc_accum_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t) * 4);
-	sharc_resolved_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(float) * 4);
-	sharc_meta_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t) * 2);
-	clear_sharc_cache();
+	sharc_dummy_buffer = rd->storage_buffer_create(16);
+	if (sharc_dummy_buffer.is_valid()) {
+		rd->buffer_clear(sharc_dummy_buffer, 0, 16);
+	}
 
 	initialized = trace_pipelines[TRACE_MODE_PRIMARY_2D].is_valid() &&
 			trace_pipelines[TRACE_MODE_PRIMARY_ARRAY].is_valid() &&
@@ -108,10 +107,7 @@ RTGIEffect::RTGIEffect() {
 			denoise_pipelines[DENOISE_MODE_ATROUS].is_valid() &&
 			denoise_pipelines[DENOISE_MODE_STABILIZE].is_valid() &&
 			denoise_pipelines[DENOISE_MODE_RESOLVE].is_valid() &&
-			sharc_keys_buffer.is_valid() &&
-			sharc_accum_buffer.is_valid() &&
-			sharc_resolved_buffer.is_valid() &&
-			sharc_meta_buffer.is_valid();
+			sharc_dummy_buffer.is_valid();
 }
 
 RTGIEffect::~RTGIEffect() {
@@ -160,36 +156,8 @@ RTGIEffect::~RTGIEffect() {
 		rd->free_rid(resolve_ubo);
 	}
 
-	if (sharc_keys_buffer.is_valid()) {
-		rd->free_rid(sharc_keys_buffer);
-	}
-	if (sharc_accum_buffer.is_valid()) {
-		rd->free_rid(sharc_accum_buffer);
-	}
-	if (sharc_resolved_buffer.is_valid()) {
-		rd->free_rid(sharc_resolved_buffer);
-	}
-	if (sharc_meta_buffer.is_valid()) {
-		rd->free_rid(sharc_meta_buffer);
-	}
-}
-
-void RTGIEffect::clear_sharc_cache() {
-	RD *rd = RD::get_singleton();
-	if (!rd) {
-		return;
-	}
-	if (sharc_keys_buffer.is_valid()) {
-		rd->buffer_clear(sharc_keys_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t));
-	}
-	if (sharc_accum_buffer.is_valid()) {
-		rd->buffer_clear(sharc_accum_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t) * 4);
-	}
-	if (sharc_resolved_buffer.is_valid()) {
-		rd->buffer_clear(sharc_resolved_buffer, 0, SHARC_CAPACITY * sizeof(float) * 4);
-	}
-	if (sharc_meta_buffer.is_valid()) {
-		rd->buffer_clear(sharc_meta_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t) * 2);
+	if (sharc_dummy_buffer.is_valid()) {
+		rd->free_rid(sharc_dummy_buffer);
 	}
 }
 
@@ -303,12 +271,23 @@ void RTGIEffect::render(
 	const uint32_t view_count = p_render_buffers->get_view_count();
 	_allocate_buffers(p_render_buffers, r_rt_buffers, full_size, trace_size);
 
-	const bool use_sharc = (p_settings.multi_bounce == MULTI_BOUNCE_SHARC_WORLD_CACHE);
-	if (use_sharc && (!sharc_was_active || Math::abs(cached_sharc_cell_size - p_settings.sharc_cell_size) > 1e-4f)) {
-		clear_sharc_cache();
-		cached_sharc_cell_size = p_settings.sharc_cell_size;
+	bool use_sharc = (p_settings.multi_bounce == MULTI_BOUNCE_SHARC_WORLD_CACHE);
+	if (use_sharc) {
+		if (!r_rt_buffers.ensure_sharc_buffers()) {
+			use_sharc = false;
+		} else if (!r_rt_buffers.sharc_was_active || r_rt_buffers.sharc_dirty || Math::abs(r_rt_buffers.cached_sharc_cell_size - p_settings.sharc_cell_size) > 1e-4f) {
+			r_rt_buffers.clear_sharc_cache();
+			r_rt_buffers.cached_sharc_cell_size = p_settings.sharc_cell_size;
+		}
+	} else if (r_rt_buffers.sharc_was_active) {
+		r_rt_buffers.free_sharc_buffers();
 	}
-	sharc_was_active = use_sharc;
+	r_rt_buffers.sharc_was_active = use_sharc;
+
+	RID sharc_keys_buf = use_sharc ? r_rt_buffers.sharc_keys_buffer : sharc_dummy_buffer;
+	RID sharc_accum_buf = use_sharc ? r_rt_buffers.sharc_accum_buffer : sharc_dummy_buffer;
+	RID sharc_resolved_buf = use_sharc ? r_rt_buffers.sharc_resolved_buffer : sharc_dummy_buffer;
+	RID sharc_meta_buf = use_sharc ? r_rt_buffers.sharc_meta_buffer : sharc_dummy_buffer;
 
 	RID nearest_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -453,7 +432,7 @@ void RTGIEffect::render(
 			}
 			if (p_settings.multi_bounce == MULTI_BOUNCE_SCREEN_FEEDBACK) {
 				flags |= (1u << 4);
-			} else if (p_settings.multi_bounce == MULTI_BOUNCE_SHARC_WORLD_CACHE) {
+			} else if (use_sharc) {
 				flags |= (1u << 5);
 			}
 			if (r_rt_buffers.history_valid) {
@@ -496,9 +475,9 @@ void RTGIEffect::render(
 			RD::Uniform u_radiance(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_mip_clamp, radiance_tex }));
 			RD::Uniform u_prev_gi(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, stab_irrad_read }));
 			RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, prev_guides_slice }));
-			RD::Uniform u_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, sharc_keys_buffer);
-			RD::Uniform u_accum(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, sharc_accum_buffer);
-			RD::Uniform u_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, sharc_resolved_buffer);
+			RD::Uniform u_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, sharc_keys_buf);
+			RD::Uniform u_accum(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, sharc_accum_buf);
+			RD::Uniform u_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, sharc_resolved_buf);
 			RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, trace_ubo);
 
 			RID update_uset = uniform_set_cache->get_cache(sharc_update_shader_rid, 1, u_depth, u_normal, u_radiance, u_prev_gi, u_prev_g, u_keys, u_accum, u_resolved, u_params);
@@ -511,10 +490,10 @@ void RTGIEffect::render(
 			rd->compute_list_end();
 
 			// Resolve accumulated fixed-point samples into persistent EMA cache & evict stale cells.
-			RD::Uniform ur_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, sharc_keys_buffer);
-			RD::Uniform ur_accum(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, sharc_accum_buffer);
-			RD::Uniform ur_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, sharc_resolved_buffer);
-			RD::Uniform ur_meta(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, sharc_meta_buffer);
+			RD::Uniform ur_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, sharc_keys_buf);
+			RD::Uniform ur_accum(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, sharc_accum_buf);
+			RD::Uniform ur_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, sharc_resolved_buf);
+			RD::Uniform ur_meta(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, sharc_meta_buf);
 
 			RID resolve_uset = uniform_set_cache->get_cache(sharc_resolve_shader_rid, 0, ur_keys, ur_accum, ur_resolved, ur_meta);
 
@@ -532,8 +511,8 @@ void RTGIEffect::render(
 			RD::Uniform u_radiance(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_mip_clamp, radiance_tex }));
 			RD::Uniform u_prev_gi(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, stab_irrad_read }));
 			RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, prev_guides_slice }));
-			RD::Uniform u_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, sharc_keys_buffer);
-			RD::Uniform u_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, sharc_resolved_buffer);
+			RD::Uniform u_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, sharc_keys_buf);
+			RD::Uniform u_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, sharc_resolved_buf);
 			RD::Uniform u_out_res(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, res_initial);
 			RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 10, trace_ubo);
 

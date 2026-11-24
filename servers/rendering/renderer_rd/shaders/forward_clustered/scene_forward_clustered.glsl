@@ -2065,11 +2065,40 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_GI)) {
+		vec4 rt_gi;
+		if (implementation_data.gi_upscale_for_msaa) {
+			vec2 base_coord = screen_uv;
+			vec2 closest_coord = base_coord;
 #ifdef USE_MULTIVIEW
-		vec4 rt_gi = textureLod(sampler2DArray(ambient_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+			float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), vec3(base_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
 #else // USE_MULTIVIEW
-		vec4 rt_gi = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			float closest_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), base_coord, 0.0).xyz * 2.0 - 1.0));
 #endif // USE_MULTIVIEW
+			for (int i = 0; i < 4; i++) {
+				const vec2 neighbors[4] = vec2[](vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
+				vec2 neighbour_coord = base_coord + neighbors[i] * scene_data.screen_pixel_size;
+#ifdef USE_MULTIVIEW
+				float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), vec3(neighbour_coord, ViewIndex), 0.0).xyz * 2.0 - 1.0));
+#else // USE_MULTIVIEW
+				float neighbour_ang = dot(indirect_normal, normalize(textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), neighbour_coord, 0.0).xyz * 2.0 - 1.0));
+#endif // USE_MULTIVIEW
+				if (neighbour_ang > closest_ang) {
+					closest_ang = neighbour_ang;
+					closest_coord = neighbour_coord;
+				}
+			}
+#ifdef USE_MULTIVIEW
+			rt_gi = textureLod(sampler2DArray(ambient_buffer, SAMPLER_NEAREST_CLAMP), vec3(closest_coord, ViewIndex), 0.0);
+#else // USE_MULTIVIEW
+			rt_gi = textureLod(sampler2D(ambient_buffer, SAMPLER_NEAREST_CLAMP), closest_coord, 0.0);
+#endif // USE_MULTIVIEW
+		} else {
+#ifdef USE_MULTIVIEW
+			rt_gi = textureLod(sampler2DArray(ambient_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+#else // USE_MULTIVIEW
+			rt_gi = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+#endif // USE_MULTIVIEW
+		}
 		ambient_light = mix(ambient_light, rt_gi.rgb, rt_gi.a);
 	}
 #endif // !USE_LIGHTMAP
@@ -2317,7 +2346,8 @@ void fragment_shader(in SceneData scene_data) {
 #else
 			vec4 rt_refl = textureLod(sampler2D(rt_reflection_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
 #endif // USE_MULTIVIEW
-			indirect_specular_light = mix(indirect_specular_light, rt_refl.rgb, rt_refl.a);
+			// rt_refl stores premultiplied RGB so linear upscaling across coverage edges preserves energy without dark halos.
+			indirect_specular_light = indirect_specular_light * (1.0 - rt_refl.a) + rt_refl.rgb;
 		}
 
 		if (apply_ssr) {
@@ -2822,7 +2852,12 @@ void fragment_shader(in SceneData scene_data) {
 				float rt_layer = float(directional_lights.data[i].rt_shadow_index);
 #endif // USE_MULTIVIEW
 				vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-				dir_light_color *= mix(vec3(1.0), rt_trans, directional_lights.data[i].shadow_opacity);
+				vec3 rt_effective = mix(vec3(1.0), rt_trans, directional_lights.data[i].shadow_opacity);
+				float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+				shadow *= rt_scalar;
+				if (rt_scalar > 1e-4) {
+					dir_light_color *= rt_effective / rt_scalar;
+				}
 			}
 #endif // !SHADOWS_DISABLED
 

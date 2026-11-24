@@ -2315,6 +2315,7 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 
 	for (Material *E : shader->owners) {
 		Material *material = E;
+		material->rt_version++;
 		material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 		_material_queue_update(material, true, true);
 	}
@@ -2371,6 +2372,7 @@ void MaterialStorage::shader_set_default_texture_parameter(RID p_shader, const S
 
 		for (Material *E : shader->owners) {
 			Material *material = E;
+			material->rt_version++;
 			_material_queue_update(material, false, true);
 		}
 	}
@@ -2955,21 +2957,19 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 	}
 
 	// ORMMaterial3D packs AO (R), Roughness (G), Metallic (B) into `texture_orm` with unit scalar factors.
+	// BaseMaterial3D always writes default scalar "metallic" = 0.0 / "roughness" = 1.0 into material->params,
+	// so ignore those scalar defaults whenever ORM drives the channel directly.
 	RID orm_tex_rd = resolve_2d_texture_rd(s_texture_orm, false);
 	if (orm_tex_rd.is_valid()) {
 		if (!r_data.roughness_texture_rd.is_valid()) {
 			r_data.roughness_texture_rd = orm_tex_rd;
 			r_data.roughness_texture_channel = 1;
-			if (!v_roughness.is_num()) {
-				r_data.roughness = 1.0f;
-			}
+			r_data.roughness = 1.0f;
 		}
 		if (!r_data.metallic_texture_rd.is_valid()) {
 			r_data.metallic_texture_rd = orm_tex_rd;
 			r_data.metallic_texture_channel = 2;
-			if (!v_metallic.is_num()) {
-				r_data.metallic = 1.0f;
-			}
+			r_data.metallic = 1.0f;
 		}
 	}
 
@@ -2983,6 +2983,13 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 			r_data.is_double_sided = (sd_clustered->cull_mode == RSE::CULL_MODE_DISABLED);
 			r_data.albedo_from_vertex_color = sd_clustered->code.contains("albedo_tex *= COLOR");
 			r_data.vertex_color_is_srgb = sd_clustered->code.contains("Vertex Color is sRGB");
+			if (!sd_clustered->code.contains("EMISSION")) {
+				// StandardMaterial3D retains `emission` params in material->params even when emission_enabled is false.
+				r_data.emission_color = Color(0.0f, 0.0f, 0.0f, 0.0f);
+				r_data.emission_texture_rd = RID();
+			} else if (sd_clustered->code.contains("emission.rgb * emission_tex")) {
+				r_data.emission_multiply = true;
+			}
 			if (!orm_tex_rd.is_valid()) {
 				if (sd_clustered->code.contains("vec4 roughness_texture_channel = vec4(1.0, 0.0, 0.0, 0.0);")) {
 					r_data.roughness_texture_channel = 0;

@@ -109,6 +109,81 @@ public:
 		uint32_t reservoir_pixel_capacity = 0;
 		uint32_t reservoir_views = 0;
 
+		// Per-viewport SHaRC World-Space Spatial Hash Radiance Cache SSBOs (~2.75 MB total when active).
+		RID sharc_keys_buffer;
+		RID sharc_accum_buffer;
+		RID sharc_resolved_buffer;
+		RID sharc_meta_buffer;
+		float cached_sharc_cell_size = -1.0f;
+		bool sharc_was_active = false;
+		bool sharc_dirty = true;
+
+		void clear_sharc_cache() {
+			RD *rd = RD::get_singleton();
+			if (!rd) {
+				return;
+			}
+			if (sharc_keys_buffer.is_valid()) {
+				rd->buffer_clear(sharc_keys_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t));
+			}
+			if (sharc_accum_buffer.is_valid()) {
+				rd->buffer_clear(sharc_accum_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t) * 4);
+			}
+			if (sharc_resolved_buffer.is_valid()) {
+				rd->buffer_clear(sharc_resolved_buffer, 0, SHARC_CAPACITY * sizeof(float) * 4);
+			}
+			if (sharc_meta_buffer.is_valid()) {
+				rd->buffer_clear(sharc_meta_buffer, 0, SHARC_CAPACITY * sizeof(uint32_t) * 2);
+			}
+			sharc_dirty = false;
+		}
+
+		bool ensure_sharc_buffers() {
+			if (sharc_keys_buffer.is_valid() && sharc_accum_buffer.is_valid() && sharc_resolved_buffer.is_valid() && sharc_meta_buffer.is_valid()) {
+				return true;
+			}
+			free_sharc_buffers();
+			RD *rd = RD::get_singleton();
+			if (!rd) {
+				return false;
+			}
+			sharc_keys_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t));
+			sharc_accum_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t) * 4);
+			sharc_resolved_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(float) * 4);
+			sharc_meta_buffer = rd->storage_buffer_create(SHARC_CAPACITY * sizeof(uint32_t) * 2);
+			if (!sharc_keys_buffer.is_valid() || !sharc_accum_buffer.is_valid() || !sharc_resolved_buffer.is_valid() || !sharc_meta_buffer.is_valid()) {
+				free_sharc_buffers();
+				return false;
+			}
+			clear_sharc_cache();
+			return true;
+		}
+
+		void free_sharc_buffers() {
+			RD *rd = RD::get_singleton();
+			if (rd) {
+				if (sharc_keys_buffer.is_valid()) {
+					rd->free_rid(sharc_keys_buffer);
+				}
+				if (sharc_accum_buffer.is_valid()) {
+					rd->free_rid(sharc_accum_buffer);
+				}
+				if (sharc_resolved_buffer.is_valid()) {
+					rd->free_rid(sharc_resolved_buffer);
+				}
+				if (sharc_meta_buffer.is_valid()) {
+					rd->free_rid(sharc_meta_buffer);
+				}
+			}
+			sharc_keys_buffer = RID();
+			sharc_accum_buffer = RID();
+			sharc_resolved_buffer = RID();
+			sharc_meta_buffer = RID();
+			cached_sharc_cell_size = -1.0f;
+			sharc_was_active = false;
+			sharc_dirty = true;
+		}
+
 		void free_reservoirs() {
 			RD *rd = RD::get_singleton();
 			for (uint32_t v = 0; v < RendererSceneRender::MAX_RENDER_VIEWS; v++) {
@@ -133,6 +208,7 @@ public:
 
 		~RenderBuffers() {
 			free_reservoirs();
+			free_sharc_buffers();
 		}
 	};
 
@@ -288,13 +364,8 @@ private:
 	RID stabilize_ubo;
 	RID resolve_ubo;
 
-	// Persistent SHaRC World-Space Spatial Hash Radiance Cache SSBOs (~2.75 MB total).
-	RID sharc_keys_buffer;
-	RID sharc_accum_buffer;
-	RID sharc_resolved_buffer;
-	RID sharc_meta_buffer;
-	float cached_sharc_cell_size = -1.0f;
-	bool sharc_was_active = false;
+	// Dummy zeroed fallback SSBO bound when SHaRC is disabled for a viewport.
+	RID sharc_dummy_buffer;
 
 	bool initialized = false;
 
@@ -302,8 +373,6 @@ private:
 
 public:
 	bool is_initialized() const { return initialized; }
-
-	void clear_sharc_cache();
 
 	void render(
 			Ref<RenderSceneBuffersRD> p_render_buffers,

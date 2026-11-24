@@ -552,6 +552,7 @@ public:
 		bool casts_shadows = true;
 		bool albedo_from_vertex_color = false;
 		bool vertex_color_is_srgb = false;
+		bool emission_multiply = false;
 		uint64_t rt_version = 0;
 	};
 

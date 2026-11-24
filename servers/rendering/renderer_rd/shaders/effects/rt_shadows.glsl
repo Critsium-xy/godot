@@ -46,19 +46,22 @@ vec3 reconstruct_view_pos(vec2 uv, float depth) {
 	return view_h.xyz / view_h.w;
 }
 
-// Interleaved Gradient Noise + Martin Roberts R2 2D low-discrepancy sequence + Shirley-Chiu concentric disk mapping.
-// Gives decorrelated, uniform 2D disk coverage across consecutive frames at 1 SPP without low-frequency boiling.
-float ign(vec2 p) {
-	const vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-	return fract(magic.z * fract(dot(p, magic.xy)));
+// 32-bit integer fixed-point Martin Roberts R2 low-discrepancy sequence + Shirley-Chiu concentric disk mapping.
+// Gives decorrelated, uniform 2D disk coverage across consecutive frames at 1 SPP without periodic wrap pops.
+uint pcg_hash_u32(uint v) {
+	uint state = v * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
 }
 
 vec2 sample_unit_square_r2(ivec2 pixel_pos, uint sample_idx, uint total_samples, uint frame) {
-	uint n = (frame & 255u) * total_samples + sample_idx;
-	vec2 p = vec2(pixel_pos);
-	vec2 spatial = vec2(ign(p), ign(vec2(p.y * 1.13 + 17.0, p.x * 0.91 + 31.0)));
-	const vec2 r2_alpha = vec2(0.7548776662466927, 0.5698402909980532);
-	return fract(spatial + r2_alpha * float(n + 1u));
+	uint n = frame * total_samples + sample_idx + 1u;
+	uint seed = pcg_hash_u32(uint(pixel_pos.x) ^ (pcg_hash_u32(uint(pixel_pos.y)) * 0x9E3779B9u));
+	uint h1 = seed;
+	uint h2 = pcg_hash_u32(seed ^ 0xA24BAED4u);
+	uint u1 = h1 + n * 3242174889u; // floor(2^32 * 0.7548776662466927)
+	uint u2 = h2 + n * 2447445413u; // floor(2^32 * 0.5698402909980532)
+	return vec2(float(u1 >> 8u), float(u2 >> 8u)) * (1.0 / 16777216.0);
 }
 
 vec2 map_square_to_disk_concentric(vec2 u) {
@@ -167,7 +170,6 @@ void main() {
 
 	float view_dist = length(view_pos);
 	float origin_bias = max(0.002, view_dist * params.normal_bias);
-	vec3 ray_origin = world_pos + world_normal * origin_bias;
 
 	bool allow_colored = bool(params.flags & RT_SHADOW_FLAG_COLORED_TRANSLUCENT);
 	uint cull_mask = allow_colored ? HWRT_MASK_ALL_SHADOW : HWRT_MASK_OPAQUE_SHADOW;
@@ -178,11 +180,9 @@ void main() {
 	if (params.light_type == RT_LIGHT_DIRECTIONAL) {
 		vec3 light_dir = normalize(params.light_pos_or_dir.xyz);
 		float angular_radius = params.light_area_v.w;
-		// Conservative backface early-out (skips ~35-45% of shadow rays on surfaces facing away from the light).
-		if (dot(world_normal, light_dir) < -angular_radius - 0.25) {
-			imageStore(output_shadow, pixel_pos, vec4(0.0));
-			return;
-		}
+		// Bias along the light-facing side of the shading normal so thin foliage BACKLIGHT/SSS and CLEARCOAT
+		// are not falsely extinguished while solid backfaces remain self-shadowed by their front geometry.
+		vec3 dir_origin = world_pos + ((dot(world_normal, light_dir) >= 0.0) ? world_normal : -world_normal) * origin_bias;
 		if (angular_radius <= 1e-5) {
 			samples = 1u;
 		}
@@ -195,7 +195,7 @@ void main() {
 				vec2 disk = sample_disk_r2(pixel_pos, s, samples, params.frame_index) * angular_radius;
 				dir = normalize(light_dir + t * disk.x + b * disk.y);
 			}
-			accum += trace_shadow_ray(ray_origin, dir, 0.001, 1e6, cull_mask, allow_colored);
+			accum += trace_shadow_ray(dir_origin, dir, 0.001, 1e6, cull_mask, allow_colored);
 		}
 		accum /= float(samples);
 	} else if (params.light_type == RT_LIGHT_OMNI || params.light_type == RT_LIGHT_SPOT) {
@@ -217,11 +217,7 @@ void main() {
 		}
 
 		float light_radius = params.light_area_v.w;
-		// Conservative backface early-out accounting for finite light sphere radius.
-		if (dot(world_normal, light_dir) < -(light_radius / max(dist, 0.1)) - 0.25) {
-			imageStore(output_shadow, pixel_pos, vec4(0.0));
-			return;
-		}
+		vec3 local_origin = world_pos + ((dot(world_normal, light_dir) >= 0.0) ? world_normal : -world_normal) * origin_bias;
 		if (light_radius <= 1e-5) {
 			samples = 1u;
 		}
@@ -234,12 +230,12 @@ void main() {
 				vec2 disk = sample_disk_r2(pixel_pos, s, samples, params.frame_index) * light_radius;
 				target += t * disk.x + b * disk.y;
 			}
-			vec3 ray_vec = target - ray_origin;
+			vec3 ray_vec = target - local_origin;
 			float ray_len = length(ray_vec);
 			if (ray_len <= 0.002) {
 				accum += vec3(1.0);
 			} else {
-				accum += trace_shadow_ray(ray_origin, ray_vec / ray_len, 0.001, max(ray_len - 0.001, 0.001), cull_mask, allow_colored);
+				accum += trace_shadow_ray(local_origin, ray_vec / ray_len, 0.001, max(ray_len - 0.001, 0.001), cull_mask, allow_colored);
 			}
 		}
 		accum /= float(samples);
@@ -259,22 +255,17 @@ void main() {
 			imageStore(output_shadow, pixel_pos, vec4(1.0));
 			return;
 		}
-		// Conservative backface early-out when all 4 area corners lie behind the shading plane.
-		float max_corner_ndotl = dot(world_normal, to_center) + abs(dot(world_normal, area_u)) + abs(dot(world_normal, area_v));
-		if (max_corner_ndotl < -0.25 * max(dist, 0.5)) {
-			imageStore(output_shadow, pixel_pos, vec4(0.0));
-			return;
-		}
+		vec3 area_origin = world_pos + ((dot(world_normal, to_center) >= 0.0) ? world_normal : -world_normal) * origin_bias;
 
 		for (uint s = 0u; s < samples; s++) {
 			vec2 rnd = sample_unit_square_r2(pixel_pos, s, samples, params.frame_index) * 2.0 - 1.0;
 			vec3 target = params.light_pos_or_dir.xyz + area_u * rnd.x + area_v * rnd.y;
-			vec3 ray_vec = target - ray_origin;
+			vec3 ray_vec = target - area_origin;
 			float ray_len = length(ray_vec);
 			if (ray_len <= 0.002) {
 				accum += vec3(1.0);
 			} else {
-				accum += trace_shadow_ray(ray_origin, ray_vec / ray_len, 0.001, max(ray_len - 0.001, 0.001), cull_mask, allow_colored);
+				accum += trace_shadow_ray(area_origin, ray_vec / ray_len, 0.001, max(ray_len - 0.001, 0.001), cull_mask, allow_colored);
 			}
 		}
 		accum /= float(samples);

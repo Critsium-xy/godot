@@ -986,6 +986,7 @@ void TextureStorage::texture_free(RID p_texture) {
 	}
 
 	texture_owner.free(p_texture);
+	rt_texture_replace_epoch++;
 }
 
 void TextureStorage::texture_2d_initialize(RID p_texture, const Ref<Image> &p_image) {
@@ -1737,6 +1738,7 @@ void TextureStorage::texture_proxy_update(RID p_texture, RID p_proxy_to) {
 		tex->rd_view.format_override = tex->rd_format_srgb;
 		tex->rd_texture_srgb = RD::get_singleton()->texture_create_shared(tex->rd_view, proxy_to->rd_texture);
 	}
+	rt_texture_replace_epoch++;
 }
 
 // Output textures in p_textures must ALL BE THE SAME SIZE
@@ -4582,6 +4584,7 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		for (int i = 0; i < proxies.size(); i++) {
 			texture_proxy_update(proxies[i], rt->texture);
 		}
+		rt_texture_replace_epoch++;
 	}
 }
 

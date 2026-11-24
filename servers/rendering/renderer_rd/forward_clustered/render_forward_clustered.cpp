@@ -189,6 +189,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_gi.history_valid = false;
 	ss_effects_data.rt_gi.warmup_frames = 0;
 	ss_effects_data.rt_gi.free_reservoirs();
+	ss_effects_data.rt_gi.free_sharc_buffers();
 	ss_effects_data.rt_gi_active = false;
 	// JIC, should already have been cleared
 	if (render_buffers) {
@@ -966,7 +967,8 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 				}
 				if (rb_data->ss_effects_data.rt_reflections_active && rd->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS)) {
 					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS;
-					if (GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/hybrid_ssr") && rd->has_texture(RB_SCOPE_SSR, RB_SSR)) {
+					const StringName &ssr_check_name = rb_data->ss_effects_data.ssr.half_size ? RB_FINAL : RB_SSR;
+					if (GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/hybrid_ssr") && rd->has_texture(RB_SCOPE_SSR, ssr_check_name)) {
 						scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_HYBRID_SSR_RT;
 					}
 				}
@@ -985,7 +987,8 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			} else {
 				if (rb_data->ss_effects_data.rt_reflections_transparent_active && rd->has_texture(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT, RB_RT_REFLECTIONS)) {
 					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_TRANSPARENT_RT_REFLECTIONS;
-					if (GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/hybrid_ssr") && rd->has_texture(RB_SCOPE_SSR_TRANSPARENT, RB_SSR)) {
+					const StringName &ssr_check_name = rb_data->ss_effects_data.ssr.half_size ? RB_FINAL : RB_SSR;
+					if (GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/hybrid_ssr") && rd->has_texture(RB_SCOPE_SSR_TRANSPARENT, ssr_check_name)) {
 						scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_HYBRID_SSR_RT;
 					}
 				}
@@ -2203,6 +2206,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			if (rb_data->ss_effects_data.rt_gi.prev_settings_hash != gi_hash) {
 				rb_data->ss_effects_data.rt_gi.prev_settings_hash = gi_hash;
 				rb_data->ss_effects_data.rt_gi.history_valid = false;
+				rb_data->ss_effects_data.rt_gi.sharc_dirty = true;
 				rt_gi_settings_changed = true;
 			}
 		}
@@ -2407,15 +2411,16 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 					RID main_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 					RID opaque_ssr_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 					RID transparent_ssr_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
-					const bool has_opaque_ssr = refl_settings.hybrid_ssr && rb->has_texture(RB_SCOPE_SSR, RB_SSR);
-					const bool has_transparent_ssr = refl_settings.hybrid_ssr && p_use_transparent_ssr && rb->has_texture(RB_SCOPE_SSR_TRANSPARENT, RB_SSR);
+					const StringName &ssr_tex_name = rb_data->ss_effects_data.ssr.half_size ? RB_FINAL : RB_SSR;
+					const bool has_opaque_ssr = refl_settings.hybrid_ssr && rb->has_texture(RB_SCOPE_SSR, ssr_tex_name);
+					const bool has_transparent_ssr = refl_settings.hybrid_ssr && p_use_transparent_ssr && rb->has_texture(RB_SCOPE_SSR_TRANSPARENT, ssr_tex_name);
 					for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 						main_depth_views[v] = rb->get_depth_texture(v);
 						if (has_opaque_ssr) {
-							opaque_ssr_views[v] = rb->get_texture_slice(RB_SCOPE_SSR, RB_SSR, v, 0);
+							opaque_ssr_views[v] = rb->get_texture_slice(RB_SCOPE_SSR, ssr_tex_name, v, 0);
 						}
 						if (has_transparent_ssr) {
-							transparent_ssr_views[v] = rb->get_texture_slice(RB_SCOPE_SSR_TRANSPARENT, RB_SSR, v, 0);
+							transparent_ssr_views[v] = rb->get_texture_slice(RB_SCOPE_SSR_TRANSPARENT, ssr_tex_name, v, 0);
 						}
 					}
 
@@ -2604,6 +2609,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		gi.voxel_gi_instance_set_render_index(voxel_gi_instance, i);
 	}
 
+	// Determine early whether RTGI will take over dynamic GI so HDDAGI cascade updates, screen probe
+	// motion vectors, and VoxelGI setup are completely skipped when RTGI is active.
+	bool using_rt_gi = false;
+	if (!is_reflection_probe && rb_data.is_valid() && hwrt_scene != nullptr && rt_gi_effect != nullptr && rt_gi_effect->is_initialized() &&
+			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
+			GLOBAL_GET_CACHED(bool, "rendering/raytracing/gi/enabled")) {
+		const int gi_activation = GLOBAL_GET_CACHED(int, "rendering/raytracing/gi/activation_mode");
+		const bool env_hddagi_on = p_render_data->environment.is_valid() && environment_get_hddagi_enabled(p_render_data->environment);
+		if (gi_activation == 0 || env_hddagi_on) {
+			using_rt_gi = true;
+		}
+	}
+
 	// obtain cluster builder
 	if (light_storage->owns_reflection_probe_instance(p_render_data->reflection_probe)) {
 		current_cluster_builder = light_storage->reflection_probe_instance_get_cluster_builder(p_render_data->reflection_probe, &cluster_builder_shared);
@@ -2616,7 +2635,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		p_render_data->voxel_gi_count = 0;
 
-		if (rb->has_custom_data(RB_SCOPE_HDDAGI)) {
+		if (!using_rt_gi && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
 			Ref<RendererRD::GI::HDDAGI> hddagi = rb->get_custom_data(RB_SCOPE_HDDAGI);
 			if (hddagi.is_valid()) {
 				const bool irradiance_cache_multibounce_requested = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_radiance_cache_multibounce");
@@ -2640,7 +2659,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
-		gi.setup_voxel_gi_instances(p_render_data, p_render_data->render_buffers, p_render_data->scene_data->cam_transform, *p_render_data->voxel_gi_instances, p_render_data->voxel_gi_count);
+		if (!using_rt_gi) {
+			gi.setup_voxel_gi_instances(p_render_data, p_render_data->render_buffers, p_render_data->scene_data->cam_transform, *p_render_data->voxel_gi_instances, p_render_data->voxel_gi_count);
+		}
 	} else {
 		ERR_PRINT("No render buffer nor reflection atlas, bug"); // Should never happen!
 		current_cluster_builder = nullptr;
@@ -2688,6 +2709,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_upscaling = scale_type != SCALE_NONE;
 	const bool hddagi_screen_probes_active =
 			!is_reflection_probe &&
+			!using_rt_gi &&
 			rb->has_custom_data(RB_SCOPE_HDDAGI) &&
 			p_render_data->environment.is_valid() &&
 			environment_get_hddagi_enabled(p_render_data->environment) &&
@@ -2736,7 +2758,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_rt_shadows = false;
 	bool using_rt_reflections = false;
 	bool using_rtao = false;
-	bool using_rt_gi = false;
 	bool using_hddagi = false;
 	bool using_hddagi_screen_probes = false;
 	bool using_hddagi_screen_radiance = false;
@@ -2838,17 +2859,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/ao/enabled")) {
 			using_rtao = true;
-		}
-
-		if (rb_data.is_valid() && hwrt_scene != nullptr && rt_gi_effect != nullptr && rt_gi_effect->is_initialized() &&
-				get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
-				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
-				GLOBAL_GET_CACHED(bool, "rendering/raytracing/gi/enabled")) {
-			const int gi_activation = GLOBAL_GET_CACHED(int, "rendering/raytracing/gi/activation_mode");
-			const bool env_hddagi_on = p_render_data->environment.is_valid() && environment_get_hddagi_enabled(p_render_data->environment);
-			if (gi_activation == 0 || env_hddagi_on) {
-				using_rt_gi = true;
-			}
 		}
 
 		// When RTGI is active, automatically bypass other dynamic GI passes (HDDAGI, VoxelGI, SSIL).

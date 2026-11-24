@@ -117,22 +117,44 @@ void main() {
 	float spatial_var = max(spatial_var_rgb.r, max(spatial_var_rgb.g, spatial_var_rgb.b));
 
 	bool valid_hist = false;
-	vec2 prev_uv = vec2(0.0);
+	vec4 hist = vec4(0.0);
+	vec2 prev_m = vec2(0.0);
 
 	if (params.history_valid != 0u) {
 		vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 		vec4 prev_clip = params.reprojection * cur_clip;
 		if (prev_clip.w > 1e-5) {
 			vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-			prev_uv = prev_ndc.xy * 0.5 + 0.5;
+			vec2 prev_uv = prev_ndc.xy * 0.5 + 0.5;
 			if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
 				float expected_prev_lin_z = linearize_prev_depth(prev_ndc.z);
-				vec4 prev_nd = textureLod(prev_normal_depth_buffer, prev_uv, 0.0);
-				float prev_lin_z = prev_nd.w;
-				vec3 prev_world_normal = prev_nd.xyz;
-				float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
-				float normal_dot = dot(cur_world_normal, prev_world_normal);
-				if (prev_lin_z > 0.0 && depth_diff <= 0.06 && normal_dot >= 0.88) {
+
+				// Explicit 2x2 bilateral bilinear fetch: never mixes foreground & background across silhouettes.
+				vec2 fc = prev_uv * vec2(params.screen_size) - 0.5;
+				ivec2 base_p = ivec2(floor(fc));
+				vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
+
+				float hw_sum = 0.0;
+				for (int dy = 0; dy <= 1; dy++) {
+					for (int dx = 0; dx <= 1; dx++) {
+						ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.screen_size - ivec2(1));
+						vec4 prev_nd = texelFetch(prev_normal_depth_buffer, tp, 0);
+						if (prev_nd.w <= 0.0) {
+							continue;
+						}
+						float depth_diff = abs(expected_prev_lin_z - prev_nd.w) / max(expected_prev_lin_z, 0.05);
+						if (depth_diff <= 0.06 && dot(cur_world_normal, prev_nd.xyz) >= 0.80) {
+							float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+							hist += texelFetch(history_shadow, tp, 0) * bw;
+							prev_m += texelFetch(prev_moments_buffer, tp, 0).rg * bw;
+							hw_sum += bw;
+						}
+					}
+				}
+				if (hw_sum > 1e-4) {
+					float inv_hw = 1.0 / hw_sum;
+					hist *= inv_hw;
+					prev_m *= inv_hw;
 					valid_hist = true;
 				}
 			}
@@ -146,9 +168,6 @@ void main() {
 		imageStore(output_atrous_seed, pixel_pos, vec4(spatial_mean, max(spatial_var, 0.04)));
 		return;
 	}
-
-	vec4 hist = textureLod(history_shadow, prev_uv, 0.0);
-	vec2 prev_m = textureLod(prev_moments_buffer, prev_uv, 0.0).rg;
 
 	float hist_len = max(hist.a, 1.0);
 	// Relax clamping as history matures (1.75 -> 3.0 sigma) so stationary 1 SPP penumbras lock rock-solid,
@@ -315,7 +334,7 @@ void main() {
 			// Point-to-plane distance weight: stays 1.0 across grazing flat floors/walls, drops sharply at object silhouettes.
 			float plane_dist = abs(dot(sample_pos - center_pos, center_n));
 			float w_z = exp(-plane_dist / plane_eps);
-			float w_n = pow(max(dot(center_n, sample_n), 0.0), 64.0);
+			float w_n = pow(max(dot(center_n, sample_n), 0.0), 12.0);
 			float c_diff = length(center.rgb - sample_c.rgb);
 			float w_c = exp(-c_diff / phi_c);
 

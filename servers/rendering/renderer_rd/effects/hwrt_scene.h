@@ -79,6 +79,7 @@ public:
 		MAT_FLAG_DOUBLE_SIDED = (1u << 2),
 		MAT_FLAG_ALBEDO_FROM_VCOLOR = (1u << 3),
 		MAT_FLAG_VCOLOR_SRGB = (1u << 4),
+		MAT_FLAG_EMISSION_MULTIPLY = (1u << 5),
 	};
 
 	struct HWRTInstanceDataGPU {

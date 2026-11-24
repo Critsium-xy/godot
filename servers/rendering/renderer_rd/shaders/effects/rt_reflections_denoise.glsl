@@ -27,14 +27,19 @@ float rt_luma(vec3 c) {
 	return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
 }
 
+float rt_max3(vec3 c) {
+	return max(c.r, max(c.g, c.b));
+}
+
+// Max3 Reinhard preserves hue and maps [0, inf)^3 strictly into [0, 1)^3 so saturated blue/red never clip.
 vec3 rt_compress(vec3 c) {
 	vec3 safe_c = max(c, vec3(0.0));
-	return safe_c / (1.0 + rt_luma(safe_c));
+	return safe_c / (1.0 + rt_max3(safe_c));
 }
 
 vec3 rt_decompress(vec3 c) {
 	vec3 safe_c = max(c, vec3(0.0));
-	return safe_c / max(1.0 - rt_luma(safe_c), 1e-3);
+	return safe_c / max(1.0 - rt_max3(safe_c), 1e-3);
 }
 
 #ifdef MODE_TEMPORAL
@@ -94,7 +99,8 @@ void main() {
 	if (depth <= 0.0 || cur.a <= 0.001) {
 		imageStore(output_history, pixel_pos, vec4(0.0));
 		imageStore(output_moments, pixel_pos, vec4(0.0));
-		imageStore(output_atrous_seed, pixel_pos, vec4(0.0));
+		// Negative variance sentinel marks untraced/occluded pixels so À-Trous never bleeds black halos into visible water/surfaces.
+		imageStore(output_atrous_seed, pixel_pos, vec4(0.0, 0.0, 0.0, -1.0));
 		return;
 	}
 
@@ -173,12 +179,13 @@ void main() {
 	float spatial_var = max(spatial_var_rgb.r, max(spatial_var_rgb.g, spatial_var_rgb.b));
 
 	bool valid_hist = false;
-	vec2 prev_uv = vec2(0.0);
+	vec4 hist = vec4(0.0);
+	vec2 prev_m = vec2(0.0);
 
 	if (params.history_valid != 0u) {
 		float hit_dist = texelFetch(current_hit_dist, pixel_pos, 0).x;
 
-		// 1. Try virtual reflection hit-point reprojection for smooth/glossy surfaces so moving cameras track parallax cleanly.
+		// 1. Try virtual reflection hit-point reprojection with explicit 2x2 bilateral fetch (zero silhouette bleed, zero half-res drift).
 		if (cur_roughness < 0.35 && hit_dist > 0.05) {
 			vec3 cam_pos = params.cam_transform[3].xyz;
 			vec3 view_dir = safe_normalize(cur_world_pos - cam_pos, vec3(0.0, 0.0, -1.0));
@@ -188,21 +195,45 @@ void main() {
 				vec3 virt_ndc = virt_clip.xyz / virt_clip.w;
 				vec2 virt_uv = virt_ndc.xy * 0.5 + 0.5;
 				if (all(greaterThanEqual(virt_uv, vec2(0.0))) && all(lessThanEqual(virt_uv, vec2(1.0)))) {
-					vec4 prev_nd = textureLod(prev_guides_buffer, virt_uv, 0.0);
-					float prev_lin_z = prev_nd.w;
-					vec3 prev_world_normal = prev_nd.xyz;
 					vec4 surf_clip = params.reprojection * vec4(uv * 2.0 - 1.0, depth, 1.0);
 					float expected_surf_z = (surf_clip.w > 1e-5) ? linearize_prev_depth(surf_clip.z / surf_clip.w) : abs(cur_view_pos.z);
-					float depth_diff = abs(expected_surf_z - prev_lin_z) / max(expected_surf_z, 0.05);
-					if (prev_lin_z > 0.0 && depth_diff <= 0.10 && dot(cur_world_normal, prev_world_normal) >= 0.90) {
-						prev_uv = virt_uv;
+					vec2 hist_uv = clamp((params.half_res != 0u) ? (virt_uv + 0.5 * inv_full) : virt_uv, vec2(0.0), vec2(1.0));
+					vec2 fc = hist_uv * vec2(params.trace_size) - 0.5;
+					ivec2 base_p = ivec2(floor(fc));
+					vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
+
+					float hw_sum = 0.0;
+					for (int dy = 0; dy <= 1; dy++) {
+						for (int dx = 0; dx <= 1; dx++) {
+							ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+							vec4 prev_nd = texelFetch(prev_guides_buffer, tp, 0);
+							if (prev_nd.w <= 0.0) {
+								continue;
+							}
+							vec4 h_sample = texelFetch(history_refl, tp, 0);
+							if (h_sample.a <= 0.0) {
+								continue;
+							}
+							float depth_diff = abs(expected_surf_z - prev_nd.w) / max(expected_surf_z, 0.05);
+							if (depth_diff <= 0.10 && dot(cur_world_normal, prev_nd.xyz) >= 0.90) {
+								float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+								hist += h_sample * bw;
+								prev_m += texelFetch(prev_moments_buffer, tp, 0).rg * bw;
+								hw_sum += bw;
+							}
+						}
+					}
+					if (hw_sum > 1e-4) {
+						float inv_hw = 1.0 / hw_sum;
+						hist *= inv_hw;
+						prev_m *= inv_hw;
 						valid_hist = true;
 					}
 				}
 			}
 		}
 
-		// 2. Fall back to standard surface reprojection.
+		// 2. Fall back to standard surface reprojection with explicit 2x2 bilateral fetch.
 		if (!valid_hist) {
 			vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 			vec4 prev_clip = params.reprojection * cur_clip;
@@ -211,12 +242,36 @@ void main() {
 				vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
 				if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
 					float expected_prev_lin_z = linearize_prev_depth(prev_ndc.z);
-					vec4 prev_nd = textureLod(prev_guides_buffer, surf_uv, 0.0);
-					float prev_lin_z = prev_nd.w;
-					vec3 prev_world_normal = prev_nd.xyz;
-					float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
-					if (prev_lin_z > 0.0 && depth_diff <= 0.06 && dot(cur_world_normal, prev_world_normal) >= 0.88) {
-						prev_uv = surf_uv;
+					vec2 hist_uv = clamp((params.half_res != 0u) ? (surf_uv + 0.5 * inv_full) : surf_uv, vec2(0.0), vec2(1.0));
+					vec2 fc = hist_uv * vec2(params.trace_size) - 0.5;
+					ivec2 base_p = ivec2(floor(fc));
+					vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
+
+					float hw_sum = 0.0;
+					for (int dy = 0; dy <= 1; dy++) {
+						for (int dx = 0; dx <= 1; dx++) {
+							ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+							vec4 prev_nd = texelFetch(prev_guides_buffer, tp, 0);
+							if (prev_nd.w <= 0.0) {
+								continue;
+							}
+							vec4 h_sample = texelFetch(history_refl, tp, 0);
+							if (h_sample.a <= 0.0) {
+								continue;
+							}
+							float depth_diff = abs(expected_prev_lin_z - prev_nd.w) / max(expected_prev_lin_z, 0.05);
+							if (depth_diff <= 0.06 && dot(cur_world_normal, prev_nd.xyz) >= 0.85) {
+								float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+								hist += h_sample * bw;
+								prev_m += texelFetch(prev_moments_buffer, tp, 0).rg * bw;
+								hw_sum += bw;
+							}
+						}
+					}
+					if (hw_sum > 1e-4) {
+						float inv_hw = 1.0 / hw_sum;
+						hist *= inv_hw;
+						prev_m *= inv_hw;
 						valid_hist = true;
 					}
 				}
@@ -231,9 +286,6 @@ void main() {
 		imageStore(output_atrous_seed, pixel_pos, vec4(seed_rgb, max(spatial_var, 0.02)));
 		return;
 	}
-
-	vec4 hist = textureLod(history_refl, prev_uv, 0.0);
-	vec2 prev_m = textureLod(prev_moments_buffer, prev_uv, 0.0).rg;
 
 	float hist_len = max(hist.a, 1.0);
 	float clamp_gamma = mix(1.5, 2.75, clamp((hist_len - 1.0) / 8.0, 0.0, 1.0));
@@ -357,7 +409,7 @@ void main() {
 	ivec2 full_pixel = to_full_pixel(pixel_pos);
 	float center_depth = texelFetch(depth_buffer, full_pixel, 0).x;
 	if (center_depth <= 0.0) {
-		imageStore(output_refl, pixel_pos, vec4(0.0));
+		imageStore(output_refl, pixel_pos, vec4(0.0, 0.0, 0.0, is_final ? 0.0 : -1.0));
 		return;
 	}
 
@@ -367,31 +419,42 @@ void main() {
 	float coverage = 1.0 - smoothstep(fade_start, params.max_roughness, center_rough);
 
 	if (coverage <= 0.001) {
-		imageStore(output_refl, pixel_pos, vec4(0.0));
+		imageStore(output_refl, pixel_pos, vec4(0.0, 0.0, 0.0, is_final ? 0.0 : -1.0));
 		return;
 	}
 
 	vec4 center = texelFetch(input_refl, pixel_pos, 0);
-
-	// Bypass spatial filter for sharp mirrors (zero blur).
-	if (center_rough < 0.04) {
-		imageStore(output_refl, pixel_pos, vec4(center.rgb, is_final ? coverage : 0.0));
+	if (center.a < 0.0) {
+		// Untraced or occluded selective-reflection pixel: preserve sentinel and keep zero alpha on final pass.
+		imageStore(output_refl, pixel_pos, vec4(0.0, 0.0, 0.0, is_final ? 0.0 : -1.0));
 		return;
 	}
 
-	// 3x3 Gaussian pre-filter on variance (SVGF variance stabilization).
+	// Bypass spatial filter for sharp mirrors (zero blur). Output premultiplied RGB on final pass.
+	if (center_rough < 0.04) {
+		imageStore(output_refl, pixel_pos, vec4(is_final ? (center.rgb * coverage) : center.rgb, is_final ? coverage : 0.0));
+		return;
+	}
+
+	// 3x3 Gaussian pre-filter on variance (SVGF variance stabilization), skipping invalid sentinel pixels.
 	const float g_weights[3] = float[3](0.25, 0.125, 0.0625);
 	float filtered_var = 0.0;
+	float g_sum = 0.0;
 	for (int dy = -1; dy <= 1; dy++) {
 		for (int dx = -1; dx <= 1; dx++) {
 			ivec2 p = clamp(pixel_pos + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
 			float v = texelFetch(input_refl, p, 0).a;
-			filtered_var += v * g_weights[abs(dx) + abs(dy)];
+			if (v >= 0.0) {
+				float gw = g_weights[abs(dx) + abs(dy)];
+				filtered_var += v * gw;
+				g_sum += gw;
+			}
 		}
 	}
+	filtered_var = (g_sum > 1e-5) ? (filtered_var / g_sum) : 0.0;
 
 	if (filtered_var < 1e-5) {
-		imageStore(output_refl, pixel_pos, vec4(center.rgb, is_final ? coverage : 0.0));
+		imageStore(output_refl, pixel_pos, vec4(is_final ? (center.rgb * coverage) : center.rgb, is_final ? coverage : 0.0));
 		return;
 	}
 
@@ -401,8 +464,9 @@ void main() {
 	vec3 center_comp = rt_compress(center.rgb);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.012);
-	// Scale color stopping with roughness: tighter on smooth glossy surfaces, wider on rough lobes.
+	// Scale color stopping and normal tightness with roughness so normal-mapped rough/glossy walls denoise cleanly.
 	float rough_phi_scale = mix(0.6, 1.5, smoothstep(0.04, 0.5, center_rough));
+	float normal_pow = mix(48.0, 8.0, smoothstep(0.04, 0.5, center_rough));
 	float phi_c = params.phi_color * rough_phi_scale * sqrt(max(filtered_var, 0.0)) + 0.02;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
@@ -421,6 +485,11 @@ void main() {
 				continue;
 			}
 
+			vec4 sample_c = texelFetch(input_refl, p, 0);
+			if (sample_c.a < 0.0) {
+				continue;
+			}
+
 			ivec2 fp = to_full_pixel(p);
 			float sample_depth = texelFetch(depth_buffer, fp, 0).x;
 			if (sample_depth <= 0.0) {
@@ -435,11 +504,10 @@ void main() {
 
 			vec3 sample_pos = reconstruct_view_pos((vec2(fp) + 0.5) * inv_full, sample_depth);
 			vec3 sample_n = decode_view_normal(sample_nr.xyz);
-			vec4 sample_c = texelFetch(input_refl, p, 0);
 
 			float plane_dist = abs(dot(sample_pos - center_pos, center_n));
 			float w_z = exp(-plane_dist / plane_eps);
-			float w_n = pow(max(dot(center_n, sample_n), 0.0), 64.0);
+			float w_n = pow(max(dot(center_n, sample_n), 0.0), normal_pow);
 			float w_r = exp(-abs(center_rough - sample_rough) * 16.0);
 			float c_diff = length(center_comp - rt_compress(sample_c.rgb));
 			float w_c = exp(-c_diff / phi_c);
@@ -454,7 +522,7 @@ void main() {
 	float inv_w = 1.0 / max(weight_sum, 1e-5);
 	vec3 filtered_color = sum_color * inv_w;
 	float out_var = sum_var * (inv_w * inv_w);
-	imageStore(output_refl, pixel_pos, vec4(filtered_color, is_final ? coverage : out_var));
+	imageStore(output_refl, pixel_pos, vec4(is_final ? (filtered_color * coverage) : filtered_color, is_final ? coverage : out_var));
 }
 
 #endif // MODE_ATROUS
