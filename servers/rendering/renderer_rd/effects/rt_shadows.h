@@ -82,6 +82,7 @@ public:
 		uint32_t max_translucent_bounces = 8;
 		uint32_t soft_shadow_samples = 1;
 		float normal_bias = 0.004f;
+		bool skip_denoise = false;
 	};
 
 	struct RenderBuffers {

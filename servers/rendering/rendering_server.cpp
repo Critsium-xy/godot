@@ -3714,6 +3714,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/contact_shadow/surface_thickness", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
 
 	GLOBAL_DEF("rendering/raytracing/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/denoiser", PROPERTY_HINT_ENUM, "Built-in (SVGF),DLSS Ray Reconstruction"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/scene/lod_simplification", PROPERTY_HINT_ENUM, "Off (LOD 0),Reflections & GI Only,Reflections GI & Distant Shadows,All RT Passes"), 2);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/proxy_lod_bias", PROPERTY_HINT_RANGE, "0.0,1.0,0.05"), 0.5);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/scene/shadow_lod0_distance", PROPERTY_HINT_RANGE, "0.0,200.0,1.0"), 25.0);

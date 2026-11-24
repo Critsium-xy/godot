@@ -584,128 +584,136 @@ void RTGIEffect::render(
 			rd->compute_list_end();
 		}
 
-		// 5. Pre-À-Trous SVGF Temporal Accumulation (L0 RGB + L1 Direction + Moments)
-		{
-			TemporalUBO tubo = {};
-			MaterialStorage::store_camera(cur_inv_projs[v], tubo.inv_projection);
-			MaterialStorage::store_camera(reprojections[v], tubo.reprojection);
-			MaterialStorage::store_camera(prev_inv_projs[v], tubo.prev_inv_projection);
-			MaterialStorage::store_transform(p_cam_transform, tubo.cam_transform);
-			tubo.trace_size[0] = trace_size.x;
-			tubo.trace_size[1] = trace_size.y;
-			tubo.full_size[0] = full_size.x;
-			tubo.full_size[1] = full_size.y;
-			tubo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
-			tubo.max_history_weight = 24.0f;
-			tubo.half_res = p_settings.half_resolution ? 1u : 0u;
+		RID resolve_irrad_src = raw_irrad_slice;
+		RID resolve_sh_src = raw_sh_slice;
 
-			rd->buffer_update(temporal_ubo, 0, sizeof(TemporalUBO), &tubo);
+		if (!p_settings.skip_denoise) {
+			// 5. Pre-À-Trous SVGF Temporal Accumulation (L0 RGB + L1 Direction + Moments)
+			{
+				TemporalUBO tubo = {};
+				MaterialStorage::store_camera(cur_inv_projs[v], tubo.inv_projection);
+				MaterialStorage::store_camera(reprojections[v], tubo.reprojection);
+				MaterialStorage::store_camera(prev_inv_projs[v], tubo.prev_inv_projection);
+				MaterialStorage::store_transform(p_cam_transform, tubo.cam_transform);
+				tubo.trace_size[0] = trace_size.x;
+				tubo.trace_size[1] = trace_size.y;
+				tubo.full_size[0] = full_size.x;
+				tubo.full_size[1] = full_size.y;
+				tubo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
+				tubo.max_history_weight = 24.0f;
+				tubo.half_res = p_settings.half_resolution ? 1u : 0u;
 
-			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_TEMPORAL);
-			RD::Uniform u_cur_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, raw_irrad_slice }));
-			RD::Uniform u_cur_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, raw_sh_slice }));
-			RD::Uniform u_hist_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, hist_irrad_read }));
-			RD::Uniform u_hist_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, hist_sh_read }));
-			RD::Uniform u_prev_m(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, moments_read }));
-			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, depth_tex }));
-			RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, normal_tex }));
-			RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, prev_guides_slice }));
-			RD::Uniform u_out_hi(RD::UNIFORM_TYPE_IMAGE, 8, hist_irrad_write);
-			RD::Uniform u_out_hs(RD::UNIFORM_TYPE_IMAGE, 9, hist_sh_write);
-			RD::Uniform u_out_m(RD::UNIFORM_TYPE_IMAGE, 10, moments_write);
-			RD::Uniform u_out_ai(RD::UNIFORM_TYPE_IMAGE, 11, tmp_irrad_a);
-			RD::Uniform u_out_as(RD::UNIFORM_TYPE_IMAGE, 12, tmp_sh_a);
-			RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, temporal_ubo);
+				rd->buffer_update(temporal_ubo, 0, sizeof(TemporalUBO), &tubo);
 
-			RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_hist_i, u_hist_s, u_prev_m, u_depth, u_norm, u_prev_g, u_out_hi, u_out_hs, u_out_m, u_out_ai, u_out_as, u_ubo);
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_TEMPORAL]);
-			rd->compute_list_bind_uniform_set(cl, uset, 0);
-			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
-			rd->compute_list_end();
-		}
+				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_TEMPORAL);
+				RD::Uniform u_cur_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, raw_irrad_slice }));
+				RD::Uniform u_cur_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, raw_sh_slice }));
+				RD::Uniform u_hist_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, hist_irrad_read }));
+				RD::Uniform u_hist_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, hist_sh_read }));
+				RD::Uniform u_prev_m(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, moments_read }));
+				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, depth_tex }));
+				RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, normal_tex }));
+				RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, prev_guides_slice }));
+				RD::Uniform u_out_hi(RD::UNIFORM_TYPE_IMAGE, 8, hist_irrad_write);
+				RD::Uniform u_out_hs(RD::UNIFORM_TYPE_IMAGE, 9, hist_sh_write);
+				RD::Uniform u_out_m(RD::UNIFORM_TYPE_IMAGE, 10, moments_write);
+				RD::Uniform u_out_ai(RD::UNIFORM_TYPE_IMAGE, 11, tmp_irrad_a);
+				RD::Uniform u_out_as(RD::UNIFORM_TYPE_IMAGE, 12, tmp_sh_a);
+				RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, temporal_ubo);
 
-		// 6. Hit-Distance-Aware Variance-Guided À-Trous Edge-Preserving Filter (Coarse-to-Fine, ending at step=1 polish)
-		RID filtered_irrad = tmp_irrad_a;
-		RID filtered_sh = tmp_sh_a;
-		if (denoise_iters > 0) {
-			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
-			for (uint32_t pass = 0; pass < denoise_iters; pass++) {
-				RID src_i = (pass % 2 == 0) ? tmp_irrad_a : tmp_irrad_b;
-				RID dst_i = (pass % 2 == 0) ? tmp_irrad_b : tmp_irrad_a;
-				RID src_s = (pass % 2 == 0) ? tmp_sh_a : tmp_sh_b;
-				RID dst_s = (pass % 2 == 0) ? tmp_sh_b : tmp_sh_a;
-				const int32_t step = 1 << (denoise_iters - 1u - pass);
-				const float phi_color = Math::lerp(7.5f, 3.5f, float(pass) / float(MAX(1u, denoise_iters - 1u)));
-
-				AtrousUBO aubo = {};
-				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
-				aubo.trace_size[0] = trace_size.x;
-				aubo.trace_size[1] = trace_size.y;
-				aubo.full_size[0] = full_size.x;
-				aubo.full_size[1] = full_size.y;
-				aubo.step_size = step;
-				aubo.phi_color = phi_color;
-				aubo.half_res = p_settings.half_resolution ? 1u : 0u;
-
-				rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
-
-				RD::Uniform u_in_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_i }));
-				RD::Uniform u_in_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, src_s }));
-				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_clamp, depth_tex }));
-				RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_clamp, normal_tex }));
-				RD::Uniform u_raw_h(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_clamp, raw_irrad_slice }));
-				RD::Uniform u_out_i(RD::UNIFORM_TYPE_IMAGE, 5, dst_i);
-				RD::Uniform u_out_s(RD::UNIFORM_TYPE_IMAGE, 6, dst_s);
-				RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, atrous_ubo);
-
-				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_in_i, u_in_s, u_depth, u_norm, u_raw_h, u_out_i, u_out_s, u_ubo);
+				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_hist_i, u_hist_s, u_prev_m, u_depth, u_norm, u_prev_g, u_out_hi, u_out_hs, u_out_m, u_out_ai, u_out_as, u_ubo);
 				RD::ComputeListID cl = rd->compute_list_begin();
-				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
+				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_TEMPORAL]);
 				rd->compute_list_bind_uniform_set(cl, uset, 0);
 				rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 				rd->compute_list_end();
-
-				filtered_irrad = dst_i;
-				filtered_sh = dst_s;
 			}
-		}
 
-		// 7. ReBLUR-Style Post-À-Trous Temporal Stabilization (eliminates any residual low-frequency shimmer)
-		{
-			StabilizeUBO subo = {};
-			MaterialStorage::store_camera(cur_inv_projs[v], subo.inv_projection);
-			MaterialStorage::store_camera(reprojections[v], subo.reprojection);
-			MaterialStorage::store_camera(prev_inv_projs[v], subo.prev_inv_projection);
-			MaterialStorage::store_transform(p_cam_transform, subo.cam_transform);
-			subo.trace_size[0] = trace_size.x;
-			subo.trace_size[1] = trace_size.y;
-			subo.full_size[0] = full_size.x;
-			subo.full_size[1] = full_size.y;
-			subo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
-			subo.half_res = p_settings.half_resolution ? 1u : 0u;
-			subo.blend_factor = 0.14f;
+			// 6. Hit-Distance-Aware Variance-Guided À-Trous Edge-Preserving Filter (Coarse-to-Fine, ending at step=1 polish)
+			RID filtered_irrad = tmp_irrad_a;
+			RID filtered_sh = tmp_sh_a;
+			if (denoise_iters > 0) {
+				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
+				for (uint32_t pass = 0; pass < denoise_iters; pass++) {
+					RID src_i = (pass % 2 == 0) ? tmp_irrad_a : tmp_irrad_b;
+					RID dst_i = (pass % 2 == 0) ? tmp_irrad_b : tmp_irrad_a;
+					RID src_s = (pass % 2 == 0) ? tmp_sh_a : tmp_sh_b;
+					RID dst_s = (pass % 2 == 0) ? tmp_sh_b : tmp_sh_a;
+					const int32_t step = 1 << (denoise_iters - 1u - pass);
+					const float phi_color = Math::lerp(7.5f, 3.5f, float(pass) / float(MAX(1u, denoise_iters - 1u)));
 
-			rd->buffer_update(stabilize_ubo, 0, sizeof(StabilizeUBO), &subo);
+					AtrousUBO aubo = {};
+					MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
+					aubo.trace_size[0] = trace_size.x;
+					aubo.trace_size[1] = trace_size.y;
+					aubo.full_size[0] = full_size.x;
+					aubo.full_size[1] = full_size.y;
+					aubo.step_size = step;
+					aubo.phi_color = phi_color;
+					aubo.half_res = p_settings.half_resolution ? 1u : 0u;
 
-			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_STABILIZE);
-			RD::Uniform u_cur_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, filtered_irrad }));
-			RD::Uniform u_cur_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, filtered_sh }));
-			RD::Uniform u_prev_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, stab_irrad_read }));
-			RD::Uniform u_prev_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, stab_sh_read }));
-			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_clamp, depth_tex }));
-			RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, normal_tex }));
-			RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp, prev_guides_slice }));
-			RD::Uniform u_out_i(RD::UNIFORM_TYPE_IMAGE, 7, stab_irrad_write);
-			RD::Uniform u_out_s(RD::UNIFORM_TYPE_IMAGE, 8, stab_sh_write);
-			RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, stabilize_ubo);
+					rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
 
-			RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_prev_i, u_prev_s, u_depth, u_norm, u_prev_g, u_out_i, u_out_s, u_ubo);
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_STABILIZE]);
-			rd->compute_list_bind_uniform_set(cl, uset, 0);
-			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
-			rd->compute_list_end();
+					RD::Uniform u_in_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_i }));
+					RD::Uniform u_in_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, src_s }));
+					RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_clamp, depth_tex }));
+					RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_clamp, normal_tex }));
+					RD::Uniform u_raw_h(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_clamp, raw_irrad_slice }));
+					RD::Uniform u_out_i(RD::UNIFORM_TYPE_IMAGE, 5, dst_i);
+					RD::Uniform u_out_s(RD::UNIFORM_TYPE_IMAGE, 6, dst_s);
+					RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, atrous_ubo);
+
+					RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_in_i, u_in_s, u_depth, u_norm, u_raw_h, u_out_i, u_out_s, u_ubo);
+					RD::ComputeListID cl = rd->compute_list_begin();
+					rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
+					rd->compute_list_bind_uniform_set(cl, uset, 0);
+					rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
+					rd->compute_list_end();
+
+					filtered_irrad = dst_i;
+					filtered_sh = dst_s;
+				}
+			}
+
+			// 7. ReBLUR-Style Post-À-Trous Temporal Stabilization (eliminates any residual low-frequency shimmer)
+			{
+				StabilizeUBO subo = {};
+				MaterialStorage::store_camera(cur_inv_projs[v], subo.inv_projection);
+				MaterialStorage::store_camera(reprojections[v], subo.reprojection);
+				MaterialStorage::store_camera(prev_inv_projs[v], subo.prev_inv_projection);
+				MaterialStorage::store_transform(p_cam_transform, subo.cam_transform);
+				subo.trace_size[0] = trace_size.x;
+				subo.trace_size[1] = trace_size.y;
+				subo.full_size[0] = full_size.x;
+				subo.full_size[1] = full_size.y;
+				subo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
+				subo.half_res = p_settings.half_resolution ? 1u : 0u;
+				subo.blend_factor = 0.14f;
+
+				rd->buffer_update(stabilize_ubo, 0, sizeof(StabilizeUBO), &subo);
+
+				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_STABILIZE);
+				RD::Uniform u_cur_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, filtered_irrad }));
+				RD::Uniform u_cur_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, filtered_sh }));
+				RD::Uniform u_prev_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, stab_irrad_read }));
+				RD::Uniform u_prev_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, stab_sh_read }));
+				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_clamp, depth_tex }));
+				RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, normal_tex }));
+				RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp, prev_guides_slice }));
+				RD::Uniform u_out_i(RD::UNIFORM_TYPE_IMAGE, 7, stab_irrad_write);
+				RD::Uniform u_out_s(RD::UNIFORM_TYPE_IMAGE, 8, stab_sh_write);
+				RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, stabilize_ubo);
+
+				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_prev_i, u_prev_s, u_depth, u_norm, u_prev_g, u_out_i, u_out_s, u_ubo);
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_STABILIZE]);
+				rd->compute_list_bind_uniform_set(cl, uset, 0);
+				rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
+				rd->compute_list_end();
+			}
+
+			resolve_irrad_src = stab_irrad_write;
+			resolve_sh_src = stab_sh_write;
 		}
 
 		// 8. Full-Resolution Bilateral Upsample + SH L1 Directional Evaluation -> RGBA16F ambient_buffer
@@ -723,8 +731,8 @@ void RTGIEffect::render(
 			rd->buffer_update(resolve_ubo, 0, sizeof(ResolveUBO), &rubo);
 
 			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_RESOLVE);
-			RD::Uniform u_in_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, stab_irrad_write }));
-			RD::Uniform u_in_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, stab_sh_write }));
+			RD::Uniform u_in_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, resolve_irrad_src }));
+			RD::Uniform u_in_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, resolve_sh_src }));
 			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_clamp, depth_tex }));
 			RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_clamp, normal_tex }));
 			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, final_slice);

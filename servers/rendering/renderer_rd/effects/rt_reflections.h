@@ -105,6 +105,7 @@ public:
 		bool raytraced_hit_shadows = true;
 		bool hybrid_ssr = false;
 		bool resolve_ssr = false;
+		bool skip_denoise = false;
 	};
 
 	struct RenderBuffers {

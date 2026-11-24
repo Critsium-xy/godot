@@ -372,7 +372,7 @@ void RTReflectionsEffect::render(
 			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, depth_tex }));
 			RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, normal_tex }));
 			RD::Uniform u_radiance(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_mip_clamp, radiance_tex }));
-			RD::Uniform u_out_refl(RD::UNIFORM_TYPE_IMAGE, 3, raw_slice);
+			RD::Uniform u_out_refl(RD::UNIFORM_TYPE_IMAGE, 3, p_settings.skip_denoise ? final_slice : raw_slice);
 			RD::Uniform u_out_dist(RD::UNIFORM_TYPE_IMAGE, 4, hit_dist_slice);
 			RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, trace_ubo);
 			RD::Uniform u_occ_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, occluder_depth_tex.is_valid() ? occluder_depth_tex : default_black_2d }));
@@ -386,6 +386,10 @@ void RTReflectionsEffect::render(
 			rd->compute_list_bind_uniform_set(cl, pass_uniform_set, 1);
 			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 			rd->compute_list_end();
+		}
+
+		if (p_settings.skip_denoise) {
+			continue;
 		}
 
 		// 2. Reflection-Aware Temporal Accumulation (Virtual Hit Reprojection + Reinhard 5x5 Variance Clamping)
@@ -495,11 +499,15 @@ void RTReflectionsEffect::render(
 
 	rd->draw_command_end_label();
 
-	for (uint32_t v = 0; v < view_count; v++) {
-		r_rt_buffers.prev_projections[v] = cur_corrected_projs[v];
+	if (!p_settings.skip_denoise) {
+		for (uint32_t v = 0; v < view_count; v++) {
+			r_rt_buffers.prev_projections[v] = cur_corrected_projs[v];
+		}
+		r_rt_buffers.prev_cam_transform = p_cam_transform;
+		r_rt_buffers.history_valid = true;
+		r_rt_buffers.history_index ^= 1u;
+	} else {
+		r_rt_buffers.history_valid = false;
 	}
-	r_rt_buffers.prev_cam_transform = p_cam_transform;
-	r_rt_buffers.history_valid = true;
-	r_rt_buffers.history_index ^= 1u;
 	r_rt_buffers.frame_index++;
 }

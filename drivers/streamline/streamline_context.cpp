@@ -419,6 +419,20 @@ const char *StreamlineContext::result_to_string(sl::Result result) {
 	}
 }
 
+static void _streamline_log_callback(sl::LogType p_type, const char *p_msg) {
+	String msg = String("Streamline: ") + String::utf8(p_msg).strip_edges();
+	if (msg.is_empty()) {
+		return;
+	}
+	if (p_type == sl::LogType::eError) {
+		ERR_PRINT(msg);
+	} else if (p_type == sl::LogType::eWarn) {
+		WARN_PRINT(msg);
+	} else {
+		print_line(msg);
+	}
+}
+
 void StreamlineContext::initialize(bool d3d12) {
 	StreamlineContext::get().is_game = true;
 	if (Engine::get_singleton()->is_editor_hint() || Engine::get_singleton()->is_project_manager_hint()) {
@@ -460,7 +474,8 @@ void StreamlineContext::initialize(bool d3d12) {
 
 	if (bool(GLOBAL_GET("rendering/streamline/streamline_log"))) {
 		pref.logLevel = sl::LogLevel::eVerbose;
-		pref.showConsole = true;
+		pref.showConsole = false;
+		pref.logMessageCallback = &_streamline_log_callback;
 	} else {
 		pref.logLevel = sl::LogLevel::eOff;
 		pref.showConsole = false;

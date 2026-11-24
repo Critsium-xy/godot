@@ -69,6 +69,15 @@ public:
 		Projection clip_to_prev_clip;
 		Transform3D cam_transform;
 		bool dlss_g = false;
+
+		// DLSS Ray Reconstruction guide buffers (shared by Hybrid RT and Path Tracing).
+		// With dlss_rr false, the effect runs plain DLSS Super Resolution.
+		bool dlss_rr = false;
+		bool dlss_rr_alpha_upscaling = false;
+		RID dlss_rr_diffuse_albedo;
+		RID dlss_rr_specular_albedo;
+		RID dlss_rr_normal_roughness; // World-space normal (XYZ) + linear roughness (W).
+		RID dlss_rr_specular_hit_dist; // R16F, -1 for sky or rough surfaces.
 	} last_parameters;
 
 	DLSSEffect *last_effect = nullptr;
@@ -100,6 +109,9 @@ public:
 	// False while the context is still warming up or DLSS is unavailable; the
 	// upscaled texture must not be consumed until this returns true.
 	bool is_ready(DLSSContext *p_context);
+
+	// True when the Streamline runtime and active GPU support DLSS Ray Reconstruction.
+	bool is_dlss_rr_supported() const;
 
 private:
 	void _upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params);

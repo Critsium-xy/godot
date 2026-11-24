@@ -88,6 +88,7 @@ public:
 		float sharc_cell_size = 0.35f;
 		uint32_t denoise_iterations = 4;
 		float firefly_clamp = 10.0f;
+		bool skip_denoise = false;
 	};
 
 	struct RenderBuffers {

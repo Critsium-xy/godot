@@ -228,7 +228,8 @@ void RTShadowsEffect::render(
 
 	for (uint32_t li = 0; li < p_lights.size(); li++) {
 		const LightDesc &light = p_lights[li];
-		if (light.soft_shadow) {
+		const bool run_denoise = light.soft_shadow && !p_settings.skip_denoise;
+		if (run_denoise) {
 			any_soft_shadow = true;
 		}
 
@@ -241,7 +242,7 @@ void RTShadowsEffect::render(
 			}
 
 			RID final_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS, slice, 0);
-			RID trace_target = light.soft_shadow
+			RID trace_target = run_denoise
 					? p_render_buffers->get_texture_slice(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS_RAW, slice, 0)
 					: final_slice;
 
@@ -303,8 +304,8 @@ void RTShadowsEffect::render(
 				rd->compute_list_end();
 			}
 
-			// 2. Variance-Guided Spatiotemporal Denoising (SVGF/SIGMA-style, only when soft shadows are enabled)
-			if (light.soft_shadow) {
+			// 2. Variance-Guided Spatiotemporal Denoising (SVGF/SIGMA-style, bypassed when an external denoiser such as DLSS-RR is active)
+			if (run_denoise) {
 				RID hist_read_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_SHADOWS, hist_read_name, slice, 0);
 				RID hist_write_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_SHADOWS, hist_write_name, slice, 0);
 				RID moments_read_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_SHADOWS, moments_read_name, slice, 0);

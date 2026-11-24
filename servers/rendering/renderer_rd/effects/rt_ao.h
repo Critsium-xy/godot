@@ -67,6 +67,7 @@ public:
 		uint32_t denoise_iterations = 3;
 		bool half_resolution = true;
 		bool alpha_test = true;
+		bool skip_denoise = false;
 	};
 
 	struct RenderBuffers {

@@ -470,9 +470,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	bool can_use_storage = _render_buffers_can_be_storage();
 
 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
-	// get_upscaler_ready() is false while a temporal upscaler is still warming up, in
-	// which case its output texture exists but does not hold a usable image yet.
-	bool use_upscaled_texture = rb->has_upscaled_texture() && rb->get_upscaler_ready() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
+	// get_upscaler_ready() is false while a temporal upscaler is still warming up or inactive,
+	// in which case its output texture either does not exist or does not hold a usable image yet.
+	// Also covers native 1.0x DLAA Ray Reconstruction promoted by the raytracing denoiser.
+	bool use_upscaled_texture = rb->has_upscaled_texture() && rb->get_upscaler_ready();
 	SpatialUpscaler *spatial_upscaler = nullptr;
 	if (can_use_effects) {
 		if (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) {
