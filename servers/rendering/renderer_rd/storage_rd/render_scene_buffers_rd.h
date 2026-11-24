@@ -63,6 +63,7 @@
 #define RB_TEX_BACK_COLOR SNAME("back_color")
 #define RB_TEX_BACK_DEPTH SNAME("back_depth")
 #define RB_TEX_RECONSTRUCTED_DEPTH SNAME("reconstructed_depth")
+#define RB_TEX_RECONSTRUCTED_DEPTH_HISTORY SNAME("reconstructed_depth_history")
 
 class RenderSceneBuffersRD : public RenderSceneBuffers {
 	GDCLASS(RenderSceneBuffersRD, RenderSceneBuffers);

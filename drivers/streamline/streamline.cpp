@@ -140,32 +140,56 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 	}
 
 	sl::PCLMarker sl_marker = sl::PCLMarker::eMaximum;
+	bool use_render_token = false;
 	switch (marker) {
 		case StreamlineMarkerType::STREAMLINE_MARKER_MODIFY_SWAPCHAIN:
 			sl_context.dlssg_disable();
 			return;
-		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP:
-			if (sl_context.dlssg_delay > 0) {
-				--sl_context.dlssg_delay;
+		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP: {
+			sl::PCLOptions pcl_opts{};
+			bool submit_pcl = false;
+			sl::ReflexOptions reflex_opts{};
+			bool submit_reflex = false;
+			bool should_sleep = false;
+			{
+				MutexLock lock(sl_context.state_mutex);
+				if (sl_context.dlssg_delay > 0) {
+					--sl_context.dlssg_delay;
+				}
+				if (sl_context.pcl_options_dirty) {
+					pcl_opts = sl_context.pcl_options;
+					sl_context.pcl_options_dirty = false;
+					submit_pcl = true;
+				}
+				if (sl_context.reflex_options_dirty) {
+					reflex_opts = sl_context.reflex_options;
+					submit_reflex = true;
+				}
+				should_sleep = (sl_context.reflex_options.mode != sl::ReflexMode::eOff) ||
+						(sl_context.reflex_options.frameLimitUs > 0) ||
+						((uint32_t)sl_context.dlssg_viewport != UINT_MAX);
 			}
-			if (sl_context.pcl_options_dirty) {
-				sl_context.pcl_set_options(sl_context.pcl_options);
+			if (submit_pcl) {
+				sl_context.pcl_set_options(pcl_opts);
 			}
-			if (sl_context.reflex_options_dirty) {
-				sl_context.reflex_set_options(sl_context.reflex_options);
+			if (submit_reflex) {
+				sl_context.reflex_set_options(reflex_opts);
 			}
 
 			sl_context.get_new_frame_token();
 			// DLSS-G requires slReflexSleep to be called every frame while it is active.
-			if (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active()) {
+			if (should_sleep) {
 				sl_context.reflex_sleep(sl_context.last_token);
 			}
 			break;
+		}
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_RENDER:
 			sl_marker = sl::PCLMarker::eRenderSubmitStart;
+			use_render_token = true;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_RENDER:
 			sl_marker = sl::PCLMarker::eRenderSubmitEnd;
+			use_render_token = true;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_SIMULATION:
 			sl_marker = sl::PCLMarker::eSimulationStart;
@@ -175,9 +199,11 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_PRESENT:
 			sl_marker = sl::PCLMarker::ePresentStart;
+			use_render_token = true;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT:
 			sl_marker = sl::PCLMarker::ePresentEnd;
+			use_render_token = true;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_PC_PING:
 			sl_marker = sl::PCLMarker::ePCLatencyPing;
@@ -186,8 +212,9 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			return;
 	}
 
-	if (sl_context.last_token && sl_marker != sl::PCLMarker::eMaximum) {
-		sl_context.pcl_marker(sl_context.last_token, sl_marker);
+	sl::FrameToken *token = use_render_token ? sl_context.render_token : sl_context.last_token;
+	if (token && sl_marker != sl::PCLMarker::eMaximum) {
+		sl_context.pcl_marker(token, sl_marker);
 	}
 #endif
 }
@@ -211,6 +238,7 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 		}
 		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US: {
 			double val = p_value;
+			MutexLock lock(StreamlineContext::get().state_mutex);
 			bool updated = StreamlineContext::get().reflex_options.frameLimitUs != (unsigned int)val;
 			StreamlineContext::get().reflex_options.frameLimitUs = (unsigned int)val;
 			if (updated) {
@@ -222,6 +250,7 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 			if (p_value.is_string()) {
 				String preset = p_value;
 				if (preset.length() == 1) {
+					MutexLock lock(StreamlineContext::get().state_mutex);
 					StreamlineContext::get().dlss_default_preset = (char)preset.get(0);
 				}
 			}
@@ -231,6 +260,7 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 			if (p_value.is_string()) {
 				String preset = p_value;
 				if (preset.length() == 1) {
+					MutexLock lock(StreamlineContext::get().state_mutex);
 					StreamlineContext::get().dlss_rr_default_preset = (char)preset.get(0);
 				}
 			}

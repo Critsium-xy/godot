@@ -54,14 +54,17 @@ void BindlessBlock::begin_frame() {
 	}
 
 	// Uniform set was externally invalidated (a texture was destroyed/recreated).
-	// Scrub dead RIDs: replace with default and add slots to the freelist.
+	// Rebuild both texture_to_index and free_indices from scratch so previously
+	// scrubbed default_texture slots are never mapped back as texture_to_index[default_texture]
+	// and never duplicated in the freelist.
 	uniform_set = RID();
 
 	texture_to_index.clear();
 	texture_to_index[default_texture] = 0;
+	free_indices_count = 0;
 
 	for (uint32_t i = 1; i < textures.size(); i++) {
-		if (!rd->texture_is_valid(textures[i])) {
+		if (textures[i] == default_texture || !rd->texture_is_valid(textures[i])) {
 			textures[i] = default_texture;
 			if (free_indices_count < free_indices.size()) {
 				free_indices[free_indices_count] = i;

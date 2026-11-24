@@ -35,6 +35,7 @@
 #include "core/os/os.h"
 #include "core/templates/hash_set.h"
 #include "drivers/streamline/streamline_context.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -45,7 +46,8 @@ using namespace RendererRD;
 // TEXTURE_SAMPLE -> SHADER_READ_ONLY_OPTIMAL, STORAGE_IMAGE_READ_WRITE -> GENERAL.
 static constexpr uint64_t DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY = 5;
 static constexpr uint64_t DLSS_VK_IMAGE_LAYOUT_GENERAL = 1;
-static constexpr uint64_t DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR = 0x40;
+// D3D12_BARRIER_LAYOUT_SHADER_RESOURCE maps to D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE (0x40 | 0x80 = 0xC0).
+static constexpr uint64_t DLSS_D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE = 0xC0;
 static constexpr uint64_t DLSS_D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 0x8;
 static constexpr float DLSS_OPTIMAL_MODE_MAX_DISTANCE = 1000000.0f;
 
@@ -58,6 +60,10 @@ public:
 	sl::DLSSOptions current_dlss_options;
 	sl::DLSSOptimalSettings current_optimal_settings;
 	sl::DLSSDOptions current_dlss_d_options; // DLSS Ray Reconstruction.
+	bool first_frame = true;
+	bool used_dlss_sr = false;
+	bool used_dlss_rr = false;
+	bool last_use_dlss_rr = false;
 
 	DLSSContextInner();
 	virtual ~DLSSContextInner();
@@ -130,10 +136,38 @@ public:
 
 } // namespace RendererRD
 
+struct DLSSRetiredViewport {
+	sl::ViewportHandle viewport;
+	bool used_sr = false;
+	bool used_rr = false;
+	int frames_remaining = 4;
+};
+
 static Vector<unsigned int> g_dlss_free_viewport_indices;
+static Vector<DLSSRetiredViewport> g_retired_dlss_viewports;
 static unsigned int g_dlss_viewport_index = 1;
 static HashSet<DLSSContextInner *> g_live_dlss_contexts;
 static HashSet<DLSSEffect *> g_live_dlss_effects;
+
+static void _dlss_process_retired_viewports(bool p_force_free_all = false) {
+	StreamlineContext &sl_ctx = StreamlineContext::get();
+	for (int i = g_retired_dlss_viewports.size() - 1; i >= 0; i--) {
+		DLSSRetiredViewport &rv = g_retired_dlss_viewports.write[i];
+		if (!p_force_free_all && --rv.frames_remaining > 0) {
+			continue;
+		}
+		if (sl_ctx.slFreeResources != nullptr) {
+			if (rv.used_rr) {
+				sl_ctx.slFreeResources(sl::kFeatureDLSS_RR, rv.viewport);
+			}
+			if (rv.used_sr) {
+				sl_ctx.slFreeResources(sl::kFeatureDLSS, rv.viewport);
+			}
+		}
+		g_dlss_free_viewport_indices.push_back((unsigned int)rv.viewport);
+		g_retired_dlss_viewports.remove_at(i);
+	}
+}
 
 struct DLSSPendingUpscale {
 	DLSSEffect *effect = nullptr;
@@ -152,10 +186,21 @@ DLSSContextInner::DLSSContextInner() {
 
 DLSSContextInner::~DLSSContextInner() {
 	g_live_dlss_contexts.erase(this);
-	if (StreamlineContext::get().dlssg_viewport == viewport) {
+	bool disable_dlssg = false;
+	{
+		MutexLock lock(StreamlineContext::get().state_mutex);
+		disable_dlssg = (StreamlineContext::get().dlssg_viewport == viewport);
+	}
+	if (disable_dlssg) {
 		StreamlineContext::get().dlssg_disable();
 	}
-	g_dlss_free_viewport_indices.push_back((unsigned int)viewport);
+	// Defer slFreeResources + viewport handle recycling until in-flight GPU command buffers finish.
+	DLSSRetiredViewport rv;
+	rv.viewport = viewport;
+	rv.used_sr = used_dlss_sr;
+	rv.used_rr = used_dlss_rr;
+	rv.frames_remaining = 4;
+	g_retired_dlss_viewports.push_back(rv);
 }
 
 DLSSEffect::DLSSEffect() {
@@ -168,6 +213,7 @@ DLSSEffect::DLSSEffect() {
 }
 
 DLSSEffect::~DLSSEffect() {
+	_dlss_process_retired_viewports(true);
 	g_live_dlss_effects.erase(this);
 	shaders.mvec_decode_shader.version_free(shaders.mvec_decode_version);
 }
@@ -217,6 +263,8 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	DLSSContextInner *context = (DLSSContextInner *)p_params.context;
 	ERR_FAIL_NULL(context);
 
+	_dlss_process_retired_viewports(false);
+
 	// Warm-up frames. The temporal history is not usable yet.
 	if (context->delay > 0) {
 		--context->delay;
@@ -263,7 +311,7 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		push_constants[1] = texture_format.height;
 		push_constants[2] = 0.0f;
 		push_constants[3] = 0.0f;
-		memcpy(push_constants + 4, &p_params.reprojection.columns[0].x, sizeof(float) * 16);
+		RendererRD::MaterialStorage::store_camera(p_params.reprojection, push_constants + 4);
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, push_constants, sizeof(push_constants));
 
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
@@ -322,7 +370,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		uint64_t texture_state;
 		if (context->is_d3d12) {
-			texture_state = p_writable ? DLSS_D3D12_RESOURCE_STATE_UNORDERED_ACCESS : DLSS_D3D12_RESOURCE_STATE_NON_PIXEL_SR;
+			texture_state = p_writable ? DLSS_D3D12_RESOURCE_STATE_UNORDERED_ACCESS : DLSS_D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
 		} else {
 			texture_state = p_writable ? DLSS_VK_IMAGE_LAYOUT_GENERAL : DLSS_VK_IMAGE_LAYOUT_SHADER_READ_ONLY;
 		}
@@ -351,7 +399,22 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			StreamlineContext::get().slDLSSDSetOptions != nullptr &&
 			StreamlineContext::get().streamline_capabilities.dlss_rr_available;
 
+	const bool mode_switched = !context->first_frame && (context->last_use_dlss_rr != use_dlss_rr);
+	if (mode_switched) {
+		// Disable the previously active feature so Streamline releases its resources on mode switch.
+		if (context->last_use_dlss_rr && StreamlineContext::get().slDLSSDSetOptions != nullptr) {
+			sl::DLSSDOptions off_opts = context->current_dlss_d_options;
+			off_opts.mode = sl::DLSSMode::eOff;
+			StreamlineContext::get().slDLSSDSetOptions(context->viewport, off_opts);
+		} else if (!context->last_use_dlss_rr && StreamlineContext::get().slDLSSSetOptions != nullptr) {
+			sl::DLSSOptions off_opts = context->current_dlss_options;
+			off_opts.mode = sl::DLSSMode::eOff;
+			StreamlineContext::get().slDLSSSetOptions(context->viewport, off_opts);
+		}
+	}
+
 	if (use_dlss_rr) {
+		context->used_dlss_rr = true;
 		context->current_dlss_d_options.mode = context->current_dlss_options.mode;
 		context->current_dlss_d_options.outputWidth = context->current_dlss_options.outputWidth;
 		context->current_dlss_d_options.outputHeight = context->current_dlss_options.outputHeight;
@@ -365,10 +428,11 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		char dlss_preset = p_params.preset;
 		if (dlss_preset == '?') {
+			MutexLock lock(StreamlineContext::get().state_mutex);
 			dlss_preset = StreamlineContext::get().dlss_rr_default_preset;
 		}
 		sl::DLSSDPreset preset = sl::DLSSDPreset::eDefault;
-		if (dlss_preset != '?') {
+		if (dlss_preset >= 'D' && dlss_preset <= 'O') {
 			preset = (sl::DLSSDPreset)((int)sl::DLSSDPreset::ePresetD + ((int)dlss_preset - (int)'D'));
 		}
 		context->current_dlss_d_options.dlaaPreset = preset;
@@ -380,6 +444,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		sl::Result result = StreamlineContext::get().slDLSSDSetOptions(context->viewport, context->current_dlss_d_options);
 		ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSDSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
 	} else if (StreamlineContext::get().slDLSSSetOptions != nullptr && StreamlineContext::get().streamline_capabilities.dlss_available) {
+		context->used_dlss_sr = true;
 		// The colour buffer handed to DLSS is raw, un-exposed linear HDR: tone mapping and
 		// exposure are applied later in the pipeline. Godot's luminance buffer holds average
 		// scene luminance, which is not the exposure multiplier DLSS expects, so rather than
@@ -389,11 +454,12 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		char dlss_preset = p_params.preset;
 		if (dlss_preset == '?') {
+			MutexLock lock(StreamlineContext::get().state_mutex);
 			dlss_preset = StreamlineContext::get().dlss_default_preset;
 		}
 
 		sl::DLSSPreset preset = sl::DLSSPreset::eDefault;
-		if (dlss_preset != '?') {
+		if (dlss_preset >= 'F' && dlss_preset <= 'O') {
 			preset = (sl::DLSSPreset)((int)sl::DLSSPreset::ePresetF + ((int)dlss_preset - (int)'F'));
 		}
 		context->current_dlss_options.dlaaPreset = preset;
@@ -437,7 +503,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		context->constants.jitterOffset = sl::float2(p_params.jitter.x, p_params.jitter.y);
 		context->constants.mvecScale = sl::float2(1.0f, 1.0f);
 		context->constants.orthographicProjection = p_params.cam_projection.is_orthogonal() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-		context->constants.reset = p_params.reset_accumulation ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		context->constants.reset = (p_params.reset_accumulation || context->first_frame || mode_switched) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		context->first_frame = false;
+		context->last_use_dlss_rr = use_dlss_rr;
 
 		sl::Result result = StreamlineContext::get().slSetConstants(context->constants, *StreamlineContext::get().render_token, context->viewport);
 		if (result == sl::Result::eErrorDuplicatedConstants) {
@@ -474,7 +542,13 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 	if (StreamlineContext::get().slDLSSGSetOptions != nullptr && StreamlineContext::get().is_game && StreamlineContext::get().streamline_capabilities.dlss_g_available) {
 		sl::DLSSGOptions dlss_g_options{};
 		bool want_activate_dlssg = p_params.dlss_g;
-		bool can_activate_dlssg = StreamlineContext::get().dlssg_delay == 0;
+		sl::ViewportHandle current_dlssg_vp = sl::ViewportHandle(-1);
+		bool can_activate_dlssg = false;
+		{
+			MutexLock lock(StreamlineContext::get().state_mutex);
+			current_dlssg_vp = StreamlineContext::get().dlssg_viewport;
+			can_activate_dlssg = (StreamlineContext::get().dlssg_delay == 0);
+		}
 
 		// DLSS-G presents magenta frames unless Reflex is running alongside it, so it needs both
 		// Reflex and PCL (which provides the latency markers Reflex consumes) to be available.
@@ -483,26 +557,30 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			want_activate_dlssg = false;
 		}
 
-		// Reflex has to be turned on before frame generation starts, and stays on for as long as it runs.
-		StreamlineContext::get().reflex_set_required_by_dlssg(want_activate_dlssg);
-
-		// Disable previous DLSS-G context if needed.
-		if (StreamlineContext::get().dlssg_viewport != sl::ViewportHandle(-1) && ((!want_activate_dlssg && StreamlineContext::get().dlssg_viewport == context->viewport) || (want_activate_dlssg && StreamlineContext::get().dlssg_viewport != context->viewport))) {
-			print_verbose("Disabling DLSS Frame Generation on viewport: " + itos((unsigned int)StreamlineContext::get().dlssg_viewport));
+		// Disable previous DLSS-G context if needed (either this viewport turned it off, or a new viewport took over).
+		if (current_dlssg_vp != sl::ViewportHandle(-1) && ((!want_activate_dlssg && current_dlssg_vp == context->viewport) || (want_activate_dlssg && current_dlssg_vp != context->viewport))) {
+			print_verbose("Disabling DLSS Frame Generation on viewport: " + itos((unsigned int)current_dlssg_vp));
 			dlss_g_options.mode = sl::DLSSGMode::eOff;
-			sl::Result result = StreamlineContext::get().slDLSSGSetOptions(StreamlineContext::get().dlssg_viewport, dlss_g_options);
+			sl::Result result = StreamlineContext::get().slDLSSGSetOptions(current_dlssg_vp, dlss_g_options);
 			ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSGSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
 
-			StreamlineContext::get().dlssg_viewport = sl::ViewportHandle(-1);
-			StreamlineContext::get().dlssg_last_status = 0;
+			{
+				MutexLock lock(StreamlineContext::get().state_mutex);
+				StreamlineContext::get().dlssg_viewport = sl::ViewportHandle(-1);
+				StreamlineContext::get().dlssg_last_status = 0;
+			}
+			current_dlssg_vp = sl::ViewportHandle(-1);
 		}
+
+		// Keep Reflex enabled whenever this viewport requests DLSS-G OR another viewport is currently running DLSS-G.
+		StreamlineContext::get().reflex_set_required_by_dlssg(want_activate_dlssg || current_dlssg_vp != sl::ViewportHandle(-1));
 
 		// Wait for Reflex to be running before starting frame generation, otherwise the first
 		// frames are presented as magenta. This costs at most one frame.
 		can_activate_dlssg = can_activate_dlssg && StreamlineContext::get().reflex_is_running();
 
 		// Enable new DLSS-G context if needed.
-		if (can_activate_dlssg && want_activate_dlssg && StreamlineContext::get().dlssg_viewport != context->viewport) {
+		if (can_activate_dlssg && want_activate_dlssg && current_dlssg_vp != context->viewport) {
 			print_verbose("Enabling DLSS Frame Generation on viewport: " + itos((unsigned int)context->viewport));
 
 			dlss_g_options.mode = sl::DLSSGMode::eOn;
@@ -510,11 +588,15 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			sl::Result result = StreamlineContext::get().slDLSSGSetOptions(context->viewport, dlss_g_options);
 			ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slDLSSGSetOptions. Result: " + String(StreamlineContext::result_to_string(result)));
 
-			StreamlineContext::get().dlssg_viewport = context->viewport;
+			{
+				MutexLock lock(StreamlineContext::get().state_mutex);
+				StreamlineContext::get().dlssg_viewport = context->viewport;
+			}
+			current_dlssg_vp = context->viewport;
 		}
 
 		// Report why frame generation is failing instead of silently presenting magenta frames.
-		if (StreamlineContext::get().dlssg_viewport == context->viewport) {
+		if (current_dlssg_vp == context->viewport) {
 			StreamlineContext::get().dlssg_report_status(context->viewport);
 		}
 	}
@@ -531,11 +613,11 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		}
 	}
 
-	// Optional post-upscale sharpening through NIS.
-	if (p_params.sharpness > 0.0f && StreamlineContext::get().slNISSetOptions != nullptr && StreamlineContext::get().streamline_capabilities.nis_available) {
+	// Optional post-upscale sharpening through NIS (linear HDR input/output).
+	if (p_params.sharpness > 0.001f && StreamlineContext::get().slNISSetOptions != nullptr && StreamlineContext::get().streamline_capabilities.nis_available) {
 		{ // Set NIS settings.
 			sl::NISOptions options;
-			options.hdrMode = sl::NISHDR::eNone;
+			options.hdrMode = sl::NISHDR::eLinear;
 			options.mode = sl::NISMode::eSharpen;
 			options.sharpness = p_params.sharpness;
 			StreamlineContext::get().slNISSetOptions(context->viewport, options);
@@ -558,6 +640,15 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			const sl::BaseStructure *inputs[] = { &context->viewport };
 			sl::Result result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureNIS, *StreamlineContext::get().render_token, inputs, 1, native_cmdlist);
 			ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slEvaluateFeature for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
+		}
+
+		// Restore kBufferTypeScalingInputColor to the pre-upscale color buffer so DLSS-G sees valid tags until Present.
+		{
+			sl::Resource resources[1];
+			sl::ResourceTag resource_tags[1];
+			int num_resources = 0;
+			assign_resource(resources, resource_tags, num_resources, p_params.color, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent);
+			StreamlineContext::get().slSetTag(context->viewport, resource_tags, num_resources, native_cmdlist);
 		}
 	}
 }

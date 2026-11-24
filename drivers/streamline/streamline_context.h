@@ -31,6 +31,7 @@
 #pragma once
 
 #ifdef STREAMLINE_ENABLED
+#include "core/os/mutex.h"
 #include "drivers/streamline/streamline_data.h"
 #include "drivers/streamline/streamline_headers.h"
 class StreamlineContext {
@@ -49,6 +50,9 @@ public:
 	PFun_slSetConstants *slSetConstants = nullptr;
 	PFun_slSetFeatureLoaded *slSetFeatureLoaded = nullptr;
 	PFun_slSetD3DDevice *slSetD3DDevice = nullptr;
+
+	// Synchronizes shared Reflex / PCL / DLSS-G / preset state accessed across main & render threads.
+	mutable Mutex state_mutex;
 
 	// Reflex
 	sl::ReflexOptions reflex_options;
@@ -101,10 +105,16 @@ public:
 	// DLSS-G renders magenta frames when Reflex is not running (DLSSGStatus::eFailReflexNotDetectedAtRuntime),
 	// so Reflex is forced on for as long as frame generation is active.
 	void reflex_set_required_by_dlssg(bool p_required);
-	bool reflex_is_active() const { return reflex_options.mode != sl::ReflexMode::eOff; }
+	bool reflex_is_active() const {
+		MutexLock lock(state_mutex);
+		return reflex_options.mode != sl::ReflexMode::eOff;
+	}
 	// True once the active Reflex options have actually been submitted to Streamline, which
 	// happens on the main thread. DLSS-G must not be enabled before that.
-	bool reflex_is_running() const { return reflex_is_active() && !reflex_options_dirty; }
+	bool reflex_is_running() const {
+		MutexLock lock(state_mutex);
+		return reflex_options.mode != sl::ReflexMode::eOff && !reflex_options_dirty;
+	}
 	void reflex_sleep(sl::FrameToken *frameToken);
 	void reflex_get_state(sl::ReflexState &reflexState);
 	void pcl_set_options(const sl::PCLOptions &opts);
@@ -123,7 +133,10 @@ public:
 
 	sl::ViewportHandle dlssg_viewport;
 	int dlssg_delay = 0;
-	bool dlssg_active() const { return (uint32_t)dlssg_viewport != UINT_MAX; }
+	bool dlssg_active() const {
+		MutexLock lock(state_mutex);
+		return (uint32_t)dlssg_viewport != UINT_MAX;
+	}
 	// Last reported DLSSGStatus bitmask, used to only log status changes.
 	uint32_t dlssg_last_status = 0;
 	void dlssg_report_status(const sl::ViewportHandle &p_viewport);

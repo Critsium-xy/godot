@@ -47,10 +47,10 @@ binormal = mat3(rt_world_to_object_decomp) * rt_bitangent;
 uv_interp = rt_uv;
 uv2_interp = rt_uv;
 color_interp = rt_color;
-view = -gl_WorldRayDirectionEXT;
+view = normalize(mat3(rt_view_matrix) * (-gl_WorldRayDirectionEXT));
 rt_front_facing = rt_front_face;
-rt_screen_uv = vec2(gl_LaunchIDEXT.xy) / vec2(gl_LaunchSizeEXT.xy);
-rt_frag_coord = vec4(gl_LaunchIDEXT.xy, 0.0, 1.0);
+rt_screen_uv = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
+rt_frag_coord = vec4(vec2(gl_LaunchIDEXT.xy) + vec2(0.5), 0.0, 1.0);
 
 // Run vertex shader (computes varyings, may modify built-ins).
 /* RT_CUSTOM_VERTEX_CALL */

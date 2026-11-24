@@ -2796,7 +2796,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			RendererRD::DLSSContext::Parameters params;
 			params.context = rb_data->get_dlss_context();
 			params.internal_size = rb->get_internal_size();
-			params.sharpness = CLAMP((rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+			params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
 			params.color = rb->get_internal_texture(v);
 			params.depth = rb->get_depth_texture(v);
 			params.velocity = rb->get_velocity_buffer(false, v);
@@ -6767,6 +6767,12 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_transform(con
 		transform_status = TransformStatus::MOVED;
 	} else if (unlikely(transform_status == TransformStatus::TELEPORTED)) {
 		prev_transform = transform;
+	}
+
+	// Invalidate cached RT final transforms so off-screen / PT-disabled moves
+	// are picked up immediately on the next TLAS build.
+	for (GeometryInstanceSurfaceDataCache *surf = surface_caches; surf != nullptr; surf = surf->next) {
+		surf->cached_final_transform_valid = false;
 	}
 
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);

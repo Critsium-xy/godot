@@ -450,7 +450,9 @@ void SceneShaderRaytracing::_finalize_uniforms_with_textures(
 		if (ShaderLanguage::is_sampler_type(uu.type) || uu.order < 0 || uu.order >= (int)p_gen_code.uniform_offsets.size()) {
 			continue;
 		}
-		uint32_t end = p_gen_code.uniform_offsets[uu.order] + ShaderLanguage::get_datatype_size(uu.type);
+		uint32_t elem_size = ShaderLanguage::get_datatype_size(uu.type);
+		uint32_t total_size = (uu.array_size > 0) ? (((elem_size + 15u) & ~15u) * (uint32_t)uu.array_size) : elem_size;
+		uint32_t end = p_gen_code.uniform_offsets[uu.order] + total_size;
 		if (end > raw_uniform_end) {
 			raw_uniform_end = end;
 		}
@@ -611,10 +613,10 @@ bool SceneShaderRaytracing::_preprocess_shader(RID p_material, bool p_is_procedu
 	return true;
 }
 
-void SceneShaderRaytracing::finalize_custom_shaders() {
+void SceneShaderRaytracing::finalize_custom_shaders(uint32_t p_preferred_rt_flags) {
 	async_compilation_enabled = GLOBAL_GET_CACHED(bool, "rendering/pathtracing/async_shader_compilation");
 
-	_kick_rebuild_if_idle(); // Async dispatch only; sync drains below.
+	_kick_rebuild_if_idle(p_preferred_rt_flags); // Async dispatch only; sync drains below.
 
 	if (!async_compilation_enabled) {
 		_drain_lane_inline_main_thread();
@@ -665,8 +667,22 @@ uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_e
 			flags |= RT_FLAG_DEBUG_VIS_ENABLED;
 		}
 
-		if (GLOBAL_GET("rendering/pathtracing/use_simple_shadows")) {
-			flags |= RT_FLAG_RAY_QUERY_SHADOWS_ENABLED;
+		if (GLOBAL_GET_CACHED(bool, "rendering/pathtracing/use_simple_shadows")) {
+			// Inline ray-query shadows cannot invoke custom intersection or custom alpha-clip
+			// any-hit shaders. Fall back to pipeline shadow rays whenever such hit groups exist.
+			bool has_incompatible_hg = false;
+			if (singleton) {
+				for (uint32_t i = 1; i < singleton->hit_group_slots.size(); i++) {
+					const CustomShaderEntry &e = singleton->hit_group_slots[i].entry;
+					if (e.is_procedural || (e.uses_alpha_clip && e.alpha_texture_buffer_offset == UINT32_MAX)) {
+						has_incompatible_hg = true;
+						break;
+					}
+				}
+			}
+			if (!has_incompatible_hg) {
+				flags |= RT_FLAG_RAY_QUERY_SHADOWS_ENABLED;
+			}
 		}
 
 		sample_count = MAX(1, env_storage->environment_get_pathtracing_samples_per_pixel(p_environment));
@@ -1348,7 +1364,7 @@ void SceneShaderRaytracing::_dispatch_next_locked() {
 			"RT Pipeline Build");
 }
 
-void SceneShaderRaytracing::_kick_rebuild_if_idle() {
+void SceneShaderRaytracing::_kick_rebuild_if_idle(uint32_t p_preferred_rt_flags) {
 	bool lane_idle;
 	{
 		MutexLock lock(compile_lane.mutex);
@@ -1356,6 +1372,17 @@ void SceneShaderRaytracing::_kick_rebuild_if_idle() {
 	}
 	if (!lane_idle) {
 		return;
+	}
+	// Prioritize the currently active rt_flags bundle first so newly registered
+	// custom shaders appear immediately instead of waiting behind inactive variants.
+	HashMap<uint32_t, PipelineBundle>::Iterator pref_it = pipeline_bundles.find(p_preferred_rt_flags);
+	if (pref_it != pipeline_bundles.end() && pref_it->value.dirty && pref_it->value.initial_pipeline_built) {
+		PipelineBuildTask *task = _make_pipeline_build_task(pref_it->key, pref_it->value);
+		if (task) {
+			pref_it->value.dirty = false;
+			_enqueue_build(task);
+			return;
+		}
 	}
 	for (KeyValue<uint32_t, PipelineBundle> &kv : pipeline_bundles) {
 		if (!kv.value.dirty || !kv.value.initial_pipeline_built) {

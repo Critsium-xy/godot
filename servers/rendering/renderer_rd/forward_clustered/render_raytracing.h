@@ -40,6 +40,7 @@
 #include "servers/rendering/renderer_rd/shaders/raytracing/multimesh_merge.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
 
+#define RB_SCOPE_RAYTRACING SNAME("raytracing")
 #define RB_TEX_RAYTRACING SNAME("raytracing")
 #define RB_TEX_RT_DEPTH SNAME("rt_depth")
 
@@ -369,6 +370,8 @@ class RenderRaytracing {
 
 	RID_Owner<RTMergedMMEntry> merged_mm_pool;
 	LocalVector<RID> merged_mm_active_this_frame;
+	LocalVector<RID> dedicated_ubo_active_this_frame;
+	LocalVector<RID> procedural_buffers_active_this_frame;
 
 	RTDeformedCacheEntry *_access_deformed_slot(RID &r_handle);
 	RTMergedMMEntry *_access_merged_mm_slot(RID &r_handle);
@@ -447,7 +450,6 @@ class RenderRaytracing {
 			uint32_t p_mm_count,
 			uint32_t p_surface_index,
 			uint32_t p_surface_counter,
-			RD::ComputeListID p_compute_list,
 			LocalVector<RID> &r_dirty_blas_list,
 			LocalVector<RID> &r_dirty_blas_update_list,
 			RTSurfaceData *r_surf_data);

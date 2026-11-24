@@ -167,30 +167,30 @@ void RenderRaytracing::rt_ensure_textures(RenderSceneBuffersRD *p_render_buffers
 			RD::TEXTURE_USAGE_SAMPLING_BIT |
 			RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 
-	if (!p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING)) {
-		p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
+	if (!p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RAYTRACING)) {
+		p_render_buffers->create_texture(RB_SCOPE_RAYTRACING, RB_TEX_RAYTRACING, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 	}
-	if (!p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH)) {
-		p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
+	if (!p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_DEPTH)) {
+		p_render_buffers->create_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 	}
 }
 
 bool RenderRaytracing::rt_has_texture(RenderSceneBuffersRD *p_render_buffers) const {
-	return p_render_buffers && p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING);
+	return p_render_buffers && p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RAYTRACING);
 }
 
 RID RenderRaytracing::rt_get_texture(RenderSceneBuffersRD *p_render_buffers) const {
 	ERR_FAIL_NULL_V(p_render_buffers, RID());
-	return p_render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RAYTRACING);
+	return p_render_buffers->get_texture(RB_SCOPE_RAYTRACING, RB_TEX_RAYTRACING);
 }
 
 bool RenderRaytracing::rt_has_depth_texture(RenderSceneBuffersRD *p_render_buffers) const {
-	return p_render_buffers && p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH);
+	return p_render_buffers && p_render_buffers->has_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_DEPTH);
 }
 
 RID RenderRaytracing::rt_get_depth_texture(RenderSceneBuffersRD *p_render_buffers) const {
 	ERR_FAIL_NULL_V(p_render_buffers, RID());
-	return p_render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_DEPTH);
+	return p_render_buffers->get_texture(RB_SCOPE_RAYTRACING, RB_TEX_RT_DEPTH);
 }
 
 void RenderRaytracing::dlss_rr_ensure_buffers(RenderSceneBuffersRD *p_render_buffers) {
@@ -322,11 +322,16 @@ uint64_t RenderRaytracing::mat_ubo_pool_get_address(uint32_t p_slot) const {
 // ---------------------------------------------------------------------------
 
 void RenderRaytracing::cleanup_caches() {
+	RD *rd = RD::get_singleton();
+
 	for (uint32_t i = 0; i < surface_chunks.size(); i++) {
 		if (surface_chunks[i]) {
 			for (uint32_t j = 0; j < RT_CACHE_CHUNK_SIZE; j++) {
 				RTCacheEntry *entry = &surface_chunks[i][j];
 				if (entry->ptr) {
+					if (entry->ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(entry->ptr->blas)) {
+						rd->free_rid(entry->ptr->blas);
+					}
 					memdelete(entry->ptr);
 					entry->ptr = nullptr;
 				}
@@ -335,8 +340,6 @@ void RenderRaytracing::cleanup_caches() {
 		}
 	}
 	surface_chunks.clear();
-
-	RD *rd = RD::get_singleton();
 
 	// Free all cached deformed surface data.
 	{
@@ -395,6 +398,8 @@ void RenderRaytracing::cleanup_caches() {
 	mm_handles.clear();
 	deformed_active_this_frame.clear();
 	merged_mm_active_this_frame.clear();
+	dedicated_ubo_active_this_frame.clear();
+	procedural_buffers_active_this_frame.clear();
 
 	// Free all cached material data
 	for (uint32_t i = 0; i < material_chunks.size(); i++) {
@@ -526,6 +531,8 @@ void RenderRaytracing::prepare_frame() {
 	motion_transforms.clear();
 	deformed_active_this_frame.clear();
 	merged_mm_active_this_frame.clear();
+	dedicated_ubo_active_this_frame.clear();
+	procedural_buffers_active_this_frame.clear();
 
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
 	RD *rd = RD::get_singleton();
@@ -650,11 +657,11 @@ RTSurfaceData *RenderRaytracing::process_surface(
 	if (!entry->ptr) {
 		entry->ptr = memnew(RTSurfaceData);
 	} else if (entry->ptr->blas.is_valid()) {
-		if (entry->cached_rid_version == mesh_version) {
+		if (entry->cached_rid_version == mesh_version && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
 			// Same mesh, surface data changed: BLAS is still live, free explicitly.
 			RD::get_singleton()->free_rid(entry->ptr->blas);
 		}
-		// Version mismatch: old mesh was deleted, BLAS already cascade-freed by RD.
+		// Version mismatch or already cascade-freed by RD (e.g. mesh_clear).
 		entry->ptr->blas = RID();
 	}
 
@@ -1073,7 +1080,7 @@ static void pack_uniform(const ShaderLanguage::ShaderNode::Uniform &u, const Var
 
 	switch (u.type) {
 		case SL::TYPE_FLOAT: {
-			float v = val.get_type() == Variant::FLOAT ? (float)(double)val : _def_real(u, 0);
+			float v = val.is_num() ? (float)(double)val : _def_real(u, 0);
 			memcpy(dst, &v, 4);
 		} break;
 		case SL::TYPE_INT: {
@@ -1229,15 +1236,45 @@ static void pack_uniform(const ShaderLanguage::ShaderNode::Uniform &u, const Var
 			memcpy(dst, uv, 16);
 		} break;
 		case SL::TYPE_BVEC2: {
-			uint32_t bv[2] = { _def_bool(u, 0), _def_bool(u, 1) };
+			uint32_t bv[2];
+			if (val.get_type() == Variant::INT) {
+				int64_t mask = val;
+				bv[0] = (mask & (1 << 0)) ? 1u : 0u;
+				bv[1] = (mask & (1 << 1)) ? 1u : 0u;
+			} else {
+				bv[0] = _def_bool(u, 0);
+				bv[1] = _def_bool(u, 1);
+			}
 			memcpy(dst, bv, 8);
 		} break;
 		case SL::TYPE_BVEC3: {
-			uint32_t bv[3] = { _def_bool(u, 0), _def_bool(u, 1), _def_bool(u, 2) };
+			uint32_t bv[3];
+			if (val.get_type() == Variant::INT) {
+				int64_t mask = val;
+				bv[0] = (mask & (1 << 0)) ? 1u : 0u;
+				bv[1] = (mask & (1 << 1)) ? 1u : 0u;
+				bv[2] = (mask & (1 << 2)) ? 1u : 0u;
+			} else {
+				bv[0] = _def_bool(u, 0);
+				bv[1] = _def_bool(u, 1);
+				bv[2] = _def_bool(u, 2);
+			}
 			memcpy(dst, bv, 12);
 		} break;
 		case SL::TYPE_BVEC4: {
-			uint32_t bv[4] = { _def_bool(u, 0), _def_bool(u, 1), _def_bool(u, 2), _def_bool(u, 3) };
+			uint32_t bv[4];
+			if (val.get_type() == Variant::INT) {
+				int64_t mask = val;
+				bv[0] = (mask & (1 << 0)) ? 1u : 0u;
+				bv[1] = (mask & (1 << 1)) ? 1u : 0u;
+				bv[2] = (mask & (1 << 2)) ? 1u : 0u;
+				bv[3] = (mask & (1 << 3)) ? 1u : 0u;
+			} else {
+				bv[0] = _def_bool(u, 0);
+				bv[1] = _def_bool(u, 1);
+				bv[2] = _def_bool(u, 2);
+				bv[3] = _def_bool(u, 3);
+			}
 			memcpy(dst, bv, 16);
 		} break;
 		case SL::TYPE_MAT2: {
@@ -1429,6 +1466,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			}
 		}
 		if (!needs_refresh) {
+			if (entry->ptr->uniform_buffer.is_valid()) {
+				dedicated_ubo_active_this_frame.push_back(entry->ptr->uniform_buffer);
+			}
 			return entry->ptr;
 		}
 	}
@@ -1522,21 +1562,43 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		mat.emission_strength = 1.0f;
 	}
 
+	auto release_custom_ubo = [&]() {
+		if (mat_data->uniform_pool_slot != UINT32_MAX) {
+			mat_ubo_pool_release(mat_data->uniform_pool_slot);
+			mat_data->uniform_pool_slot = UINT32_MAX;
+		}
+		if (mat_data->uniform_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(mat_data->uniform_buffer);
+			mat_data->uniform_buffer = RID();
+		}
+		mat.uniform_address = 0;
+	};
+
 	// Material properties
 	// Colors declared with source_color in Godot shaders are stored in sRGB;
 	// material_get_param returns the raw sRGB value, so we convert to linear here.
+	// Distinguish BaseMaterial3D (StandardMaterial3D / ORMMaterial3D) from user ShaderMaterials
+	// by checking the shader code header rather than merely probing for an "albedo" parameter
+	// (custom shaders frequently declare their own `uniform vec4 albedo : source_color`).
 	Variant albedo_var = material_storage->material_get_param(p_material_rid, "albedo");
-	if (albedo_var.get_type() == Variant::COLOR) {
-		Color c = ((Color)albedo_var).srgb_to_linear();
-		mat.albedo_color[0] = c.r;
-		mat.albedo_color[1] = c.g;
-		mat.albedo_color[2] = c.b;
-		mat.albedo_color[3] = c.a;
+	uint32_t shader_id = material_storage->material_get_shader_id(p_material_rid);
+	String rt_shader_code = (shader_id != 0) ? material_storage->material_get_shader_code_rt(p_material_rid) : String();
+	bool is_standard_material = (shader_id == 0) ||
+			(albedo_var.get_type() == Variant::COLOR && rt_shader_code.begins_with("// NOTE: Shader automatically converted from Godot Engine"));
+
+	if (is_standard_material) {
+		if (albedo_var.get_type() == Variant::COLOR) {
+			Color c = ((Color)albedo_var).srgb_to_linear();
+			mat.albedo_color[0] = c.r;
+			mat.albedo_color[1] = c.g;
+			mat.albedo_color[2] = c.b;
+			mat.albedo_color[3] = c.a;
+		}
 		mat_data->rt_sbt_offset = 0;
 		mat_data->is_custom_shader = false;
+		release_custom_ubo();
 	} else {
 		mat_data->is_custom_shader = true;
-		uint32_t shader_id = material_storage->material_get_shader_id(p_material_rid);
 		mat_data->rt_sbt_offset = SceneShaderRaytracing::get_singleton()->register_custom_shader(shader_id, p_material_rid);
 
 		const SceneShaderRaytracing::CustomShaderEntry *cse =
@@ -1556,8 +1618,10 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				}
 
 				uint32_t offset = cse->uniform_offsets[u.order];
-				uint32_t size = ShaderLanguage::get_datatype_size(u.type);
-				if (offset + size > cse->uniform_total_size) {
+				uint32_t elem_size = ShaderLanguage::get_datatype_size(u.type);
+				uint32_t elem_stride = (u.array_size > 0) ? ((elem_size + 15u) & ~15u) : elem_size;
+				uint32_t total_size = (u.array_size > 0) ? (elem_stride * (uint32_t)u.array_size) : elem_size;
+				if (offset + total_size > cse->uniform_total_size) {
 					continue;
 				}
 
@@ -1567,6 +1631,16 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 					int32_t idx = material_storage->global_shader_uniform_get_buffer_index(kv.key);
 					uint32_t uidx = (idx >= 0) ? (uint32_t)idx : 0;
 					memcpy(dst, &uidx, sizeof(uint32_t));
+				} else if (u.array_size > 0) {
+					Variant val = material_storage->material_get_param(p_material_rid, kv.key);
+					Array arr;
+					if (val.get_type() == Variant::ARRAY || val.is_array()) {
+						arr = val;
+					}
+					for (int ai = 0; ai < u.array_size; ai++) {
+						Variant elem_val = (ai < arr.size()) ? arr[ai] : Variant();
+						pack_uniform(u, elem_val, dst + (uint32_t)ai * elem_stride);
+					}
 				} else {
 					Variant val = material_storage->material_get_param(p_material_rid, kv.key);
 					pack_uniform(u, val, dst);
@@ -1683,7 +1757,10 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				mat_data->uniform_buffer = RD::get_singleton()->storage_buffer_create(cse->uniform_total_size, ubo_data, 0, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
 				RD::get_singleton()->set_resource_name(mat_data->uniform_buffer, String("RT Material UBO [sbt=") + itos(mat_data->rt_sbt_offset) + "]");
 				mat.uniform_address = RD::get_singleton()->buffer_get_device_address(mat_data->uniform_buffer);
+				dedicated_ubo_active_this_frame.push_back(mat_data->uniform_buffer);
 			}
+		} else {
+			release_custom_ubo();
 		}
 	}
 
@@ -1740,6 +1817,14 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		if (filter_mode == 0 || filter_mode == 2 || filter_mode == 4) {
 			mat.flags |= RT_MAT_FLAG_POINT_FILTER;
 		}
+	}
+
+	// Pack alpha_scissor_threshold into upper 16 bits of mat.flags (bit 3 marks presence)
+	// so HG0 any-hit and inline ray_query_alpha_test honor the material's exact threshold.
+	Variant alpha_scissor_var = material_storage->material_get_param(p_material_rid, "alpha_scissor_threshold");
+	if (alpha_scissor_var.is_num()) {
+		float threshold = CLAMP((float)alpha_scissor_var, 0.0f, 1.0f);
+		mat.flags |= (1u << 3) | (uint32_t(Math::round(threshold * 65535.0f)) << 16);
 	}
 
 	// Update cache entry
@@ -1838,7 +1923,6 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		uint32_t p_mm_count,
 		uint32_t p_surface_index,
 		uint32_t p_surface_counter,
-		RD::ComputeListID p_compute_list,
 		LocalVector<RID> &r_dirty_blas_list,
 		LocalVector<RID> &r_dirty_blas_update_list,
 		RTSurfaceData *r_surf_data) {
@@ -2096,10 +2180,11 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		pc.attr_stride_words = has_attr ? (attrib_stride / 4) : 0u;
 
 		MergeShader::Mode mode = indexed ? MergeShader::MODE_INDEXED : MergeShader::MODE_NON_INDEXED;
-		rd->compute_list_bind_compute_pipeline(p_compute_list, mm_merge_shader.pipeline[mode]);
-		rd->compute_list_bind_uniform_set(p_compute_list, merge_uniform_set, 0);
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, mm_merge_shader.pipeline[mode]);
+		rd->compute_list_bind_uniform_set(compute_list, merge_uniform_set, 0);
 		if (indexed) {
-			rd->compute_list_set_push_constant(p_compute_list, &pc, sizeof(MergePC));
+			rd->compute_list_set_push_constant(compute_list, &pc, sizeof(MergePC));
 		} else {
 			// Re-pack the non-indexed PC so that the common tail follows
 			// src_vtx_lo/hi without the index gap.
@@ -2126,7 +2211,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 			pc_ni.mm_offset = pc.mm_offset;
 			pc_ni.has_tbn = pc.has_tbn;
 			pc_ni.attr_stride_words = pc.attr_stride_words;
-			rd->compute_list_set_push_constant(p_compute_list, &pc_ni, sizeof(MergePCNonIndexed));
+			rd->compute_list_set_push_constant(compute_list, &pc_ni, sizeof(MergePCNonIndexed));
 		}
 
 		// Single thread count: every thread processes one vertex (idx < N*V)
@@ -2136,7 +2221,8 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		if (indexed) {
 			thread_count = MAX(thread_count, p_mm_count * index_count);
 		}
-		rd->compute_list_dispatch_threads(p_compute_list, thread_count, 1, 1);
+		rd->compute_list_dispatch_threads(compute_list, thread_count, 1, 1);
+		rd->compute_list_end();
 
 		// Drop the RID now that the dispatch is recorded; the underlying Vulkan
 		// descriptor set lives in the linear pool until frame end.
@@ -2341,10 +2427,17 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				RT_GeometryData geom = {};
 				geom.flags = RT_GEOM_FLAG_PROCEDURAL;
 				geom.vertex_buffer_address = ps->gpu_buffer_address;
+				geom.normal_byte_offset = RT_OFFSET_NONE;
+				geom.tangent_byte_offset = RT_OFFSET_NONE;
+				geom.uv_byte_offset = RT_OFFSET_NONE;
+				geom.color_byte_offset = RT_OFFSET_NONE;
 				geom.aabb_size_x = (float)ps->culling_aabb.size.x;
 				geom.aabb_size_y = (float)ps->culling_aabb.size.y;
 				geom.aabb_size_z = (float)ps->culling_aabb.size.z;
 				geometry_data.push_back(geom);
+				if (ps->expose_bounds && ps->gpu_buffer.is_valid()) {
+					procedural_buffers_active_this_frame.push_back(ps->gpu_buffer);
+				}
 
 				if (inst->transform_status == RenderForwardClustered::GeometryInstanceForwardClustered::TransformStatus::MOVED) {
 					motion_indices.push_back((int32_t)motion_transforms.size());
@@ -2629,9 +2722,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 	// -----------------------------------------------------------------------
 	// Phase 2: GPU compute — merged MultiMesh BLAS dispatches.
+	// Each _build_merged_mm_blas opens/closes its own tight compute list around
+	// the dispatch only, never holding an open compute list across buffer/BLAS/SBT work.
 	// -----------------------------------------------------------------------
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
 	for (const PendingMMSurface &pending : pending_mm_surfaces) {
 #ifdef TOOLS_ENABLED
 		uint32_t mm_pre_build_size = dirty_blas_list.size();
@@ -2641,7 +2734,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		bool use_merged = pending.mm_gpu_buffer.is_valid() &&
 				_build_merged_mm_blas(pending.mm_rid, pending.mm_gpu_buffer, pending.mesh_surface,
 						pending.mm_count, pending.surface_index, pending.surface_counter,
-						compute_list, dirty_blas_list, dirty_blas_update_list, &merged_sd);
+						dirty_blas_list, dirty_blas_update_list, &merged_sd);
 
 		if (use_merged) {
 			blass.push_back(merged_sd.blas);
@@ -2755,9 +2848,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	}
 #endif
 
-	SceneShaderRaytracing::get_singleton()->finalize_custom_shaders();
-
-	RD::get_singleton()->compute_list_end();
+	SceneShaderRaytracing::get_singleton()->finalize_custom_shaders(p_rt_flags);
 
 	build_acceleration_structures(state, dirty_blas_list, dirty_blas_update_list);
 	finalize_buffers(state);
@@ -3330,6 +3421,20 @@ void RenderRaytracing::register_raytracing_buffer_dependencies(RD::RaytracingLis
 	// Mat UBO pool buffer dependency.
 	if (mat_ubo_pool_buffer.is_valid()) {
 		rd->raytracing_list_add_buffer_dependency(p_list, mat_ubo_pool_buffer, /*p_writable=*/false);
+	}
+
+	// Dedicated per-material UBO buffer dependencies (for oversized/overflow custom materials).
+	for (uint32_t i = 0; i < dedicated_ubo_active_this_frame.size(); i++) {
+		if (dedicated_ubo_active_this_frame[i].is_valid()) {
+			rd->raytracing_list_add_buffer_dependency(p_list, dedicated_ubo_active_this_frame[i], /*p_writable=*/false);
+		}
+	}
+
+	// Exposed procedural AABB GPU buffer dependencies.
+	for (uint32_t i = 0; i < procedural_buffers_active_this_frame.size(); i++) {
+		if (procedural_buffers_active_this_frame[i].is_valid()) {
+			rd->raytracing_list_add_buffer_dependency(p_list, procedural_buffers_active_this_frame[i], /*p_writable=*/false);
+		}
 	}
 
 	// Deformed surface buffer dependencies.

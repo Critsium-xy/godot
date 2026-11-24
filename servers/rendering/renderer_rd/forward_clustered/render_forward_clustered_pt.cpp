@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -52,23 +53,28 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	const bool is_multiview = rb->get_view_count() > 1;
+	const bool pt_requested = !is_reflection_probe && p_render_data->environment.is_valid() &&
+			RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_enabled(p_render_data->environment);
+	if (pt_requested && is_multiview) {
+		WARN_PRINT_ONCE("Path tracing does not support multiview (XR/stereo) viewports; falling back to Forward+ renderer.");
+	}
 
-	const bool use_rt = !is_reflection_probe && p_render_data->environment.is_valid() &&
-			RendererEnvironmentStorage::get_singleton()->environment_get_pathtracing_enabled(p_render_data->environment) &&
-			_setup_rt();
+	const bool use_rt = pt_requested && !is_multiview && _setup_rt();
 	if (!use_rt) {
 		_age_out_motion_vectors(p_render_data);
 
-		// Path tracing is off for this view: drop any DLSS Ray Reconstruction state
+		// Path tracing is off for this view: drop any PT / DLSS Ray Reconstruction state.
 		if (rb_data.is_valid()) {
-			if (raytracing && raytracing->dlss_rr_has_buffers(rb.ptr())) {
-				raytracing->dlss_rr_free_buffers(rb.ptr());
-			}
+			_free_rt_viewport_state(rb.ptr());
 			rb->set_depth_reconstruct_requested(false);
 		}
 		RenderForwardClustered::_render_scene(p_render_data, p_default_bg_color);
 		return;
 	}
+
+	ERR_FAIL_COND(rb_data.is_null());
+	rb->set_upscaler_ready(false);
 
 	scene_state.used_uniform_buffer_count = 0;
 
@@ -117,10 +123,24 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		global_pipeline_data_required.use_motion_vectors = true;
 	}
 
-	// Free GPU resources for the screen-space and hybrid RT effects the path tracer replaces.
+	// Free GPU resources and reset active flags for screen-space and hybrid RT effects the path tracer replaces.
 	rb->clear_context(RB_SCOPE_SSIL);
 	rb->clear_context(RB_SCOPE_SSAO);
 	rb->clear_context(RB_SCOPE_SSR);
+	rb->clear_context(RB_SCOPE_SSR_TRANSPARENT);
+	rb->clear_context(RB_SCOPE_SSCS);
+	rb->clear_context(RB_SCOPE_SS_HIZ);
+	rb->clear_context(RB_SCOPE_RT_SHADOWS);
+	rb->clear_context(RB_SCOPE_RT_REFLECTIONS);
+	rb->clear_context(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT);
+	rb->clear_context(RB_SCOPE_RT_AO);
+	rb->clear_context(RB_SCOPE_RT_GI);
+	rb->clear_context(RB_SCOPE_HYBRID_DLSS_RR);
+	rb_data->ss_effects_data.rt_shadows_active = false;
+	rb_data->ss_effects_data.rt_reflections_active = false;
+	rb_data->ss_effects_data.rt_reflections_transparent_active = false;
+	rb_data->ss_effects_data.rt_ao_active = false;
+	rb_data->ss_effects_data.rt_gi_active = false;
 	RendererRD::DLSSRRGuidesEffect::free_buffers(rb);
 
 	if (p_render_data->scene_data->view_count > 1) {
@@ -374,6 +394,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		RID rt_pipeline = raytracing->get_shader()->get_raytracing_pipeline(rt_flags);
 		if (!rt_pipeline.is_valid()) {
 			ERR_PRINT_ONCE_ED("Failed to get raytracing pipeline. Aborting render.");
+			RD::get_singleton()->draw_command_end_label();
 			return;
 		}
 		RD::RaytracingListID raytracing_list = RD::get_singleton()->raytracing_list_begin();
@@ -485,9 +506,23 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 			// Motion vectors should not be overwritten by transparent objects.
 			transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
 
-			RID alpha_framebuffer = rb_data->get_color_pass_fb(transparent_color_pass_flags);
-			RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
-			_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+			const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
+			if (use_msaa && has_alpha) {
+				// Path tracing writes 1x internal_texture while RB_TEX_COLOR lacks attachment bits
+				// under MSAA. Seed RB_TEX_COLOR_MSAA from PT's 1x color so MSAA transparents blend
+				// over the traced image and resolve back into internal_texture below.
+				const Rect2i msaa_rect(0, 0, screen_size.x, screen_size.y);
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					RID color_msaa_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(1, rb->get_color_msaa(v));
+					copy_effects->copy_to_fb_rect(rb->get_internal_texture(v), color_msaa_fb, msaa_rect);
+				}
+			}
+
+			if (has_alpha) {
+				RID alpha_framebuffer = rb_data->get_color_pass_fb(transparent_color_pass_flags);
+				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+				_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -498,9 +533,11 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	RD::get_singleton()->draw_command_begin_label("Resolve");
 
 	if (use_msaa) {
-		// RT writes internal_texture and the path tracer writes velocity itself, so
-		// only depth needs resolving.
+		const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+			if (has_alpha) {
+				RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
+			}
 			resolve_effects->resolve_depth(rb->get_depth_msaa(v), rb->get_depth_texture(v), rb->get_internal_size(), texture_multisamples[msaa]);
 		}
 	}
@@ -590,6 +627,7 @@ void RenderForwardClusteredPT::_age_out_motion_vectors(const RenderDataRD *p_ren
 
 void RenderForwardClusteredPT::_free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) {
 	ERR_FAIL_NULL(p_render_buffers);
+	p_render_buffers->clear_context(RB_SCOPE_RAYTRACING);
 	p_render_buffers->clear_context(RB_SCOPE_DLSS_RR);
 	if (raytracing) {
 		raytracing->free_viewport_state(p_render_buffers);

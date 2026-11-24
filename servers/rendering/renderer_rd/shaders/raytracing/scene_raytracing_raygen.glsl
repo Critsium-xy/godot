@@ -37,9 +37,25 @@ void main() {
 			scene_data_block.data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
-	vec4 target = scene_data_block.data.inv_projection_matrix * vec4(d.x, d.y, 1.0, 1.0);
-	vec4 origin = inv_view * vec4(0.0, 0.0, 0.0, 1.0);
-	vec4 direction = inv_view * vec4(normalize(target.xyz), 0);
+	// Unproject near (reverse-Z = 1.0) and far (reverse-Z = 0.0) points so both
+	// perspective and orthographic cameras work accurately and primary rays respect z_near / z_far.
+	vec4 near_v = scene_data_block.data.inv_projection_matrix * vec4(d.x, d.y, 1.0, 1.0);
+	vec4 far_v = scene_data_block.data.inv_projection_matrix * vec4(d.x, d.y, 0.0, 1.0);
+	vec3 near_view = near_v.xyz / near_v.w;
+	vec3 primary_origin = (inv_view * vec4(near_view, 1.0)).xyz;
+	vec3 primary_dir;
+	float primary_t_max;
+	if (abs(far_v.w) > 1e-6) {
+		vec3 far_view = far_v.xyz / far_v.w;
+		vec3 far_world = (inv_view * vec4(far_view, 1.0)).xyz;
+		vec3 ray_delta = far_world - primary_origin;
+		primary_t_max = length(ray_delta);
+		primary_dir = ray_delta / max(primary_t_max, 1e-6);
+	} else {
+		// Infinite far plane fallback.
+		primary_dir = normalize((inv_view * vec4(far_v.xyz, 0.0)).xyz);
+		primary_t_max = 10000.0;
+	}
 
 	// Sample count from specialization constant, frame index from uniform
 	const uint samples_per_pixel = RT_GET_SAMPLE_COUNT();
@@ -60,15 +76,18 @@ void main() {
 		ps.packed_bounces_flags = (sample_idx == 0u) ? set_sample_zero(0u) : 0u;
 		ps.rng_state = init_rng(pixel, frame_index, sample_idx);
 
-		vec3 ray_origin = origin.xyz;
-		vec3 ray_dir = direction.xyz;
+		vec3 ray_origin = primary_origin;
+		vec3 ray_dir = primary_dir;
 
 		[[dont_unroll]] for (uint bounce = 0u; bounce <= max_bounces; bounce++) {
 			path_pack(payload, ps);
 
+			float ray_t_min = (bounce == 0u) ? 0.0 : 0.001;
+			float ray_t_max = (bounce == 0u) ? primary_t_max : 10000.0;
+
 #ifdef USE_SER
 			hitObjectEXT hitObject;
-			hitObjectTraceRayEXT(hitObject, tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, 0.001, ray_dir, 10000.0, 0);
+			hitObjectTraceRayEXT(hitObject, tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
 
 			// Reorder with a coherence hint that has 8 bits
 			uint hint = 0;
@@ -80,7 +99,7 @@ void main() {
 
 			hitObjectExecuteShaderEXT(hitObject, 0);
 #else
-			traceRayEXT(tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, 0.001, ray_dir, 10000.0, 0);
+			traceRayEXT(tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
 #endif
 
 			ps = path_unpack(payload);
@@ -123,6 +142,27 @@ void main() {
 // clang-format on
 
 layout(location = 0) rayPayloadInEXT PathPayload payload;
+
+struct RTLightData {
+	vec3 position;
+	uint type;
+	vec3 emission;
+	float radius;
+	float attenuation;
+	float inv_max_range;
+	float max_range_squared;
+	float specular_amount;
+	float indirect_energy;
+	float inv_spot_attenuation;
+	float cos_spot_angle;
+	float _pad0;
+	vec3 spot_direction;
+	float _pad1;
+};
+
+layout(set = 0, binding = 13, std430) readonly buffer LightBuffer {
+	RTLightData rt_lights[];
+};
 
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 
@@ -210,12 +250,67 @@ void main() {
 
 	vec3 sky_color = radiance_octmap_sample(sky_uv, 0.0) * sky_energy;
 
-	if ((RT_FLAGS & RT_FLAG_FOG_ENABLED) != 0u) {
+	uint miss_total_bounces = get_total_bounces(ps.packed_bounces_flags);
+	uint miss_light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
+	uint miss_dir_count = min(scene_data_block.data.directional_light_count, miss_light_count);
+	vec3 world_ray_dir = normalize(gl_WorldRayDirectionEXT);
+
+	// On secondary bounces, directional lights have already been explicitly sampled via NEE.
+	// Suppress the baked sun disc spike in radiance_octmap within each directional light's cone
+	// by clamping against the surrounding sky dome at the rim of the cone, preventing 2x sun
+	// specular double-counting and diffuse bounce fireflies without punching a black hole.
+	if (miss_total_bounces > 0u && miss_dir_count > 0u) {
+		for (uint i = 0u; i < miss_dir_count; i++) {
+			if (rt_lights[i].type != 1u) { // RT_LIGHT_TYPE_DIRECTIONAL
+				continue;
+			}
+			float dlen2 = dot(rt_lights[i].position, rt_lights[i].position);
+			if (dlen2 <= 1e-12) {
+				continue;
+			}
+			vec3 to_sun = -rt_lights[i].position * inversesqrt(dlen2);
+			float cos_angle = dot(world_ray_dir, to_sun);
+			float ring_angle = clamp(max(rt_lights[i].radius * 3.0, 0.10), 0.10, 0.25);
+			float cos_ring = cos(ring_angle);
+			if (cos_angle > cos_ring) {
+				vec3 perp = world_ray_dir - to_sun * cos_angle;
+				float plen2 = dot(perp, perp);
+				vec3 tangent;
+				if (plen2 > 1e-8) {
+					tangent = perp * inversesqrt(plen2);
+				} else {
+					vec3 ref_axis = abs(to_sun.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+					tangent = normalize(cross(ref_axis, to_sun));
+				}
+				vec3 ring_world_dir = normalize(to_sun * cos_ring + tangent * sin(ring_angle));
+				vec2 ring_uv = vec3_to_oct_with_border(world_to_sky * ring_world_dir, border);
+				vec3 ring_sky = radiance_octmap_sample(ring_uv, 0.0) * sky_energy;
+				float inner_cos = cos(ring_angle * 0.5);
+				float fade = smoothstep(inner_cos, cos_ring, cos_angle);
+				sky_color = min(sky_color, mix(ring_sky, sky_color, fade));
+			}
+		}
+	}
+
+	if (miss_total_bounces == 0u && (RT_FLAGS & RT_FLAG_FOG_ENABLED) != 0u) {
 		vec3 fog_color = scene_data_block.data.fog_light_color;
 
 		if (scene_data_block.data.fog_aerial_perspective > 0.0) {
 			vec3 sky_fog = radiance_octmap_sample(sky_uv, 1.0 / MAX_ROUGHNESS_LOD) * sky_energy;
 			fog_color = mix(fog_color, sky_fog, scene_data_block.data.fog_aerial_perspective);
+		}
+
+		if (scene_data_block.data.fog_sun_scatter > 0.001) {
+			for (uint i = 0u; i < miss_dir_count; i++) {
+				if (rt_lights[i].type == 1u) { // RT_LIGHT_TYPE_DIRECTIONAL
+					float dlen2 = dot(rt_lights[i].position, rt_lights[i].position);
+					if (dlen2 > 1e-12) {
+						vec3 to_sun = -rt_lights[i].position * inversesqrt(dlen2);
+						float light_amount = pow(max(dot(world_ray_dir, to_sun), 0.0), 8.0);
+						fog_color += rt_lights[i].emission * light_amount * scene_data_block.data.fog_sun_scatter;
+					}
+				}
+			}
 		}
 
 		sky_color = mix(sky_color, fog_color, scene_data_block.data.fog_sky_affect);
@@ -396,22 +491,27 @@ void main() {
 
 #include "raytracing_custom_fragment_inc.glsl"
 
-	// Build MaterialResult from fragment outputs.
+	// Build MaterialResult from fragment outputs (clamp PBR parameters to valid ranges).
 	MaterialResult m;
-	m.albedo = albedo;
-	m.alpha = alpha;
-	m.roughness = roughness;
-	m.metalness = metallic;
-	m.specular = specular;
-	m.emissive = emission * scene_data_block.data.emissive_exposure_normalization;
-	m.normal = normalize(mat3(inv_view_matrix) * normal); // view space -> world space
+	m.albedo = max(albedo, vec3(0.0));
+	m.alpha = saturate(alpha);
+	m.roughness = saturate(roughness);
+	m.metalness = saturate(metallic);
+	m.specular = saturate(specular);
+	m.emissive = max(emission, vec3(0.0)) * scene_data_block.data.emissive_exposure_normalization;
+	vec3 world_normal = normalize(mat3(inv_view_matrix) * normal); // view space -> world space
+	m.normal = world_normal;
 
-	// Apply normal map if it was written.
+	// Apply normal map using the shader's post-fragment tangent frame so any edits to
+	// NORMAL / TANGENT / BINORMAL inside fragment() are preserved.
 	if (normal_map != vec3(0.5, 0.5, 1.0)) {
 		vec3 ts_normal;
 		ts_normal.xy = normal_map.xy * 2.0 - 1.0;
 		ts_normal.z = sqrt(max(0.0, 1.0 - dot(ts_normal.xy, ts_normal.xy)));
-		m.normal = apply_normal_map(h, ts_normal, normal_map_depth);
+		vec3 world_tangent = normalize(mat3(inv_view_matrix) * tangent);
+		vec3 world_binormal = normalize(mat3(inv_view_matrix) * binormal);
+		vec3 mapped = world_tangent * ts_normal.x + world_binormal * ts_normal.y + world_normal * ts_normal.z;
+		m.normal = normalize(mix(world_normal, mapped, normal_map_depth));
 	}
 
 #ifdef RT_DEBUG_ENABLED
@@ -583,14 +683,17 @@ void main() {
 		ignoreIntersectionEXT;
 	}
 #else
-	// HG0: Standard material alpha test.
+	// HG0: Standard material alpha test (respects point filtering and alpha_scissor_threshold).
 	vec2 uv = fetch_uv(geom, i0, i1, i2, bary);
 	MaterialData mat = materials[geometry_idx];
 	uv = uv * mat.uv1_scale + mat.uv1_offset;
-	float alpha = texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv).a;
+	float alpha = ((mat.flags & 4u) != 0u)
+			? texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_NEAREST_REPEAT), uv).a
+			: texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv).a;
 	alpha *= mat.albedo_color.a;
+	float threshold = ((mat.flags & 8u) != 0u) ? (float(mat.flags >> 16u) / 65535.0) : 0.5;
 
-	if (alpha < 0.5) {
+	if (alpha < threshold) {
 		ignoreIntersectionEXT;
 	}
 #endif

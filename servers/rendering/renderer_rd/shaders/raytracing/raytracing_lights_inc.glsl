@@ -175,10 +175,13 @@ bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_b
 
 	MaterialData mat = materials[geometry_idx];
 	uv = uv * mat.uv1_scale + mat.uv1_offset;
-	float alpha = texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv).a;
+	float alpha = ((mat.flags & 4u) != 0u)
+			? texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_NEAREST_REPEAT), uv).a
+			: texture(sampler2D(bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv).a;
 	alpha *= mat.albedo_color.a;
+	float threshold = ((mat.flags & 8u) != 0u) ? (float(mat.flags >> 16u) / 65535.0) : 0.5;
 
-	return alpha >= 0.5;
+	return alpha >= threshold;
 }
 
 // ============================================================================

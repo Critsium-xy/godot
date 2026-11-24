@@ -31,16 +31,6 @@ HitData compute_hit_data() {
 	h.geometry_idx = gl_InstanceCustomIndexEXT;
 	GeometryData geom = geometries[h.geometry_idx];
 
-	// Custom hit groups may reference vertex color in their fragment code, so
-	// pull all attributes; default HGs can skip color for perf.
-#ifdef RT_CUSTOM_HIT_GROUP
-	VertexAttributes attrs = fetch_vertex_attributes(geom, attribs, FETCH_ALL);
-#else
-	VertexAttributes attrs = fetch_vertex_attributes(geom, attribs, FETCH_UV | FETCH_TBN);
-#endif
-	h.uv = attrs.uv;
-	h.color = attrs.color;
-
 	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
 	mat3 normal_matrix = mat3(
 			normalize(model_rotation[0]),
@@ -50,6 +40,7 @@ HitData compute_hit_data() {
 #ifdef ENABLE_INTERSECTION_SHADERS
 	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
 		h.uv = hit_attribs.bary_or_uv;
+		h.color = vec4(1.0);
 		vec3 obj_normal = normalize(unpackSnorm4x8(hit_attribs.packed_normal).xyz);
 		vec3 obj_tangent = normalize(unpackSnorm4x8(hit_attribs.packed_tangent).xyz);
 		h.geometry_normal = normalize(normal_matrix * obj_normal);
@@ -63,8 +54,17 @@ HitData compute_hit_data() {
 	} else
 #endif
 	{
-		// Triangle hit: reuse `attrs` from the top-level fetch (already has
-		// UV / TBN from FETCH_UV | FETCH_TBN or FETCH_ALL).
+		// Triangle hit: fetch vertex attributes via BDA only for triangle geometry.
+		// Custom hit groups may reference vertex color in their fragment code, so
+		// pull all attributes; default HGs can skip color for perf.
+#ifdef RT_CUSTOM_HIT_GROUP
+		VertexAttributes attrs = fetch_vertex_attributes(geom, attribs, FETCH_ALL);
+#else
+		VertexAttributes attrs = fetch_vertex_attributes(geom, attribs, FETCH_UV | FETCH_TBN);
+#endif
+		h.uv = attrs.uv;
+		h.color = attrs.color;
+
 		h.geometry_normal = normalize(normal_matrix * attrs.normal);
 		h.tangent = normalize(normal_matrix * attrs.tangent);
 		h.bitangent = cross(h.geometry_normal, h.tangent) * attrs.bitangent_sign;
@@ -210,11 +210,23 @@ void write_primary_hit_velocity(vec3 hit_pos) {
 // ============================================================================
 
 vec3 fog_get_directional_color(uint index) {
+	uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
+	if (index >= light_count || rt_lights[index].type != RT_LIGHT_TYPE_DIRECTIONAL) {
+		return vec3(0.0);
+	}
 	return rt_lights[index].emission;
 }
 
 vec3 fog_get_directional_direction(uint index) {
-	vec3 world_dir = -normalize(rt_lights[index].position);
+	uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
+	if (index >= light_count || rt_lights[index].type != RT_LIGHT_TYPE_DIRECTIONAL) {
+		return vec3(0.0, 0.0, 1.0);
+	}
+	float len2 = dot(rt_lights[index].position, rt_lights[index].position);
+	if (len2 <= 1e-12) {
+		return vec3(0.0, 0.0, 1.0);
+	}
+	vec3 world_dir = -rt_lights[index].position * inversesqrt(len2);
 	mat3 view_rot = transpose(mat3(
 			scene_data_block.data.view_matrix[0].xyz,
 			scene_data_block.data.view_matrix[1].xyz,
@@ -236,12 +248,18 @@ vec3 fog_sample_radiance(vec3 vertex, float mip_level) {
 
 #include "../fog_inc.glsl"
 
-/// Apply environment fog (volumetric on primary rays + fixed fog) for the ray segment that was just traversed.
+/// Apply environment fog (volumetric + fixed fog on primary rays) for the ray segment that was just traversed.
 /// Attenuates throughput and adds in-scattered fog color.
 void apply_segment_fog(float segment_dist, uint total_bounces, inout vec3 radiance, inout vec3 throughput) {
+	// Both fixed fog (camera-relative distance/height) and volumetric fog (camera frustum froxels)
+	// are defined along camera primary rays only; applying fixed fog on secondary bounces would
+	// repeatedly attenuate indirect lighting by full camera distance.
+	if (total_bounces != 0u) {
+		return;
+	}
 	bool use_fixed_fog = (RT_FLAGS & RT_FLAG_FOG_ENABLED) != 0u;
 	float vfog_inv_length = get_rt_param(RT_PARAM_VOLUMETRIC_FOG_INV_LENGTH);
-	bool use_volumetric_fog = (total_bounces == 0u) && (vfog_inv_length > 0.0);
+	bool use_volumetric_fog = (vfog_inv_length > 0.0);
 
 	if (!use_fixed_fog && !use_volumetric_fog) {
 		return;
@@ -521,23 +539,32 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 		float spec_hit_dist = -1.0;
 		if (m.roughness < MAX_DENOISER_SPECULAR_HIT_THRESHOLD) {
 			vec3 spec_dir = reflect(-V, N);
-			vec3 spec_origin = offset_ray_origin(h.hit_pos, spec_dir);
+			// Mirror grazing/normal-mapped reflections back above the geometric plane so
+			// the probe ray cannot dive into the surface and self-intersect.
+			if (dot(spec_dir, h.geometry_normal) <= 0.0) {
+				spec_dir = reflect(spec_dir, h.geometry_normal);
+			}
+			if (dot(spec_dir, h.geometry_normal) > 0.0) {
+				vec3 spec_origin = offset_ray_origin(h.hit_pos, h.geometry_normal);
 
-			rayQueryEXT spec_rq;
-			rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS | gl_RayFlagsTerminateOnFirstHitEXT,
-					0xFF, spec_origin, 0.001, spec_dir, 10000.0);
-			while (rayQueryProceedEXT(spec_rq)) {
-				if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-					if (ray_query_alpha_test(
-								rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, false),
-								rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, false),
-								rayQueryGetIntersectionBarycentricsEXT(spec_rq, false))) {
-						rayQueryConfirmIntersectionEXT(spec_rq);
+				// Do NOT pass gl_RayFlagsTerminateOnFirstHitEXT: DLSS-RR requires the closest
+				// specular hit distance, whereas TerminateOnFirstHit stops at arbitrary BVH order.
+				rayQueryEXT spec_rq;
+				rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS,
+						0xFF, spec_origin, 0.001, spec_dir, 10000.0);
+				while (rayQueryProceedEXT(spec_rq)) {
+					if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+						if (ray_query_alpha_test(
+									rayQueryGetIntersectionInstanceCustomIndexEXT(spec_rq, false),
+									rayQueryGetIntersectionPrimitiveIndexEXT(spec_rq, false),
+									rayQueryGetIntersectionBarycentricsEXT(spec_rq, false))) {
+							rayQueryConfirmIntersectionEXT(spec_rq);
+						}
 					}
 				}
-			}
-			if (rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-				spec_hit_dist = rayQueryGetIntersectionTEXT(spec_rq, true);
+				if (rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+					spec_hit_dist = rayQueryGetIntersectionTEXT(spec_rq, true);
+				}
 			}
 		}
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));

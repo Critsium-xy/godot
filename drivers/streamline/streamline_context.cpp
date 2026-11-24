@@ -195,26 +195,33 @@ void StreamlineContext::init_device_d3d12(void *d3d12_device) {
 void StreamlineContext::dlssg_disable() {
 	STREAMLINE_GAME_ONLY; // Disable DLSS-G for editor or project settings.
 
-	dlssg_delay = 10;
-	dlssg_last_status = 0;
+	sl::ViewportHandle active_vp = sl::ViewportHandle(-1);
+	{
+		MutexLock lock(state_mutex);
+		dlssg_delay = 10;
+		dlssg_last_status = 0;
+		active_vp = dlssg_viewport;
+		dlssg_viewport = sl::ViewportHandle(-1);
+	}
 	reflex_set_required_by_dlssg(false);
 
-	if (slDLSSGSetOptions && (uint32_t)dlssg_viewport != UINT_MAX) {
-		WARN_PRINT("Force disabling DLSS-G on viewport: " + itos((unsigned int)StreamlineContext::get().dlssg_viewport));
+	if (slDLSSGSetOptions && (uint32_t)active_vp != UINT_MAX) {
+		WARN_PRINT("Force disabling DLSS-G on viewport: " + itos((unsigned int)active_vp));
 
 		sl::DLSSGOptions dlssGOptions{};
 		dlssGOptions.mode = sl::DLSSGMode::eOff;
-		slDLSSGSetOptions(dlssg_viewport, dlssGOptions);
-
-		dlssg_viewport = sl::ViewportHandle(-1);
+		slDLSSGSetOptions(active_vp, dlssGOptions);
 	}
 }
 
 void StreamlineContext::reflex_set_options(const sl::ReflexOptions &opts) {
 	STREAMLINE_GAME_ONLY; // Disable reflex for editor or project settings.
 
-	reflex_options = opts;
-	reflex_options_dirty = false;
+	{
+		MutexLock lock(state_mutex);
+		reflex_options = opts;
+		reflex_options_dirty = false;
+	}
 	sl::Result result = this->slReflexSetOptions ? this->slReflexSetOptions(opts) : sl::Result::eOk;
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
 }
@@ -229,6 +236,7 @@ static sl::ReflexMode _effective_reflex_mode(sl::ReflexMode p_requested, bool p_
 }
 
 void StreamlineContext::reflex_request_mode(sl::ReflexMode p_mode) {
+	MutexLock lock(state_mutex);
 	reflex_requested_mode = p_mode;
 
 	sl::ReflexMode effective = _effective_reflex_mode(reflex_requested_mode, reflex_required_by_dlssg);
@@ -239,6 +247,7 @@ void StreamlineContext::reflex_request_mode(sl::ReflexMode p_mode) {
 }
 
 void StreamlineContext::reflex_set_required_by_dlssg(bool p_required) {
+	MutexLock lock(state_mutex);
 	if (reflex_required_by_dlssg == p_required) {
 		return;
 	}
@@ -303,14 +312,21 @@ void StreamlineContext::dlssg_report_status(const sl::ViewportHandle &p_viewport
 void StreamlineContext::pcl_set_options(const sl::PCLOptions &opts) {
 	STREAMLINE_GAME_ONLY; // Disable PCL for editor or project settings.
 
-	pcl_options = opts;
-	pcl_options_dirty = false;
+	{
+		MutexLock lock(state_mutex);
+		pcl_options = opts;
+		pcl_options_dirty = false;
+	}
 	sl::Result result = this->slPCLSetOptions ? this->slPCLSetOptions(opts) : sl::Result::eOk;
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
 }
 
 void StreamlineContext::pcl_marker(sl::FrameToken *frameToken, sl::PCLMarker marker) {
 	STREAMLINE_GAME_ONLY; // Disable PCL for editor or project settings.
+
+	if (frameToken == nullptr) {
+		return;
+	}
 
 	sl::Result result = this->slPCLSetMarker ? this->slPCLSetMarker(marker, *frameToken) : sl::Result::eOk;
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));

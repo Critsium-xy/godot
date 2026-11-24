@@ -6703,8 +6703,9 @@ void RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationS
 	r_accel_info->buffer = buffer;
 
 	// Scratch address must be a multiple of minAccelerationStructureScratchOffsetAlignment.
+	// Allocate enough for both initial build and in-place refit (updateScratchSize can exceed buildScratchSize on some drivers).
 	r_accel_info->scratch_alignment = acceleration_structure_capabilities.min_acceleration_structure_scratch_offset_alignment;
-	r_accel_info->scratch_size = p_size_info.buildScratchSize + r_accel_info->scratch_alignment;
+	r_accel_info->scratch_size = MAX(p_size_info.buildScratchSize, p_size_info.updateScratchSize) + r_accel_info->scratch_alignment;
 
 	VkAccelerationStructureCreateInfoKHR accel_create_info = {};
 	accel_create_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -6766,6 +6767,9 @@ void RenderingDeviceDriverVulkan::command_build_blas(CommandBufferID p_cmd_buffe
 	AccelerationStructureInfo *accel_info = (AccelerationStructureInfo *)p_acceleration_structure.id;
 
 	VkAccelerationStructureBuildGeometryInfoKHR *build_info = &accel_info->build_info;
+	build_info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	build_info->srcAccelerationStructure = VK_NULL_HANDLE;
+	build_info->dstAccelerationStructure = accel_info->vk_acceleration_structure;
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer);
 	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
@@ -6802,6 +6806,9 @@ void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffe
 	accel_info->range_infos[0].primitiveCount = p_instance_count;
 
 	VkAccelerationStructureBuildGeometryInfoKHR *build_info = &accel_info->build_info;
+	build_info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	build_info->srcAccelerationStructure = VK_NULL_HANDLE;
+	build_info->dstAccelerationStructure = accel_info->vk_acceleration_structure;
 	VkDeviceAddress scratch_address = buffer_get_device_address(p_scratch_buffer);
 	build_info->scratchData.deviceAddress = _align_up_address(scratch_address, accel_info->scratch_alignment);
 
@@ -7739,7 +7746,13 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 		}
 		case SUPPORTS_RAYTRACING_PIPELINE: {
 #if VULKAN_RAYTRACING_ENABLED
-			return acceleration_structure_capabilities.acceleration_structure_support && raytracing_capabilities.raytracing_pipeline_support;
+			return acceleration_structure_capabilities.acceleration_structure_support &&
+					raytracing_capabilities.raytracing_pipeline_support &&
+					buffer_device_address_support &&
+					descriptor_indexing_capabilities.runtime_descriptor_array &&
+					descriptor_indexing_capabilities.descriptor_binding_partially_bound &&
+					descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count &&
+					descriptor_indexing_capabilities.shader_sampled_image_array_non_uniform_indexing;
 #else
 			return false;
 #endif

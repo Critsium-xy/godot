@@ -439,7 +439,7 @@ public:
 
 	bool is_hg_ready_in_bundle(uint32_t p_slot_index, uint32_t p_rt_flags) const;
 	void drain_completed_compiles();
-	void finalize_custom_shaders();
+	void finalize_custom_shaders(uint32_t p_preferred_rt_flags = 0);
 
 	const PipelineBundle &ensure_pipeline_bundle(uint32_t p_rt_flags);
 
@@ -460,7 +460,7 @@ private:
 	// Bundle build / rebuild.
 	void _bundle_resize_for_slots(PipelineBundle &r_bundle);
 	bool _build_initial_bundle(uint32_t p_rt_flags, PipelineBundle &r_bundle);
-	void _kick_rebuild_if_idle();
+	void _kick_rebuild_if_idle(uint32_t p_preferred_rt_flags = 0);
 
 	// Compile lane / worker.
 	void _enqueue_build(PipelineBuildTask *p_task);

@@ -516,6 +516,13 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			uint32_t depth_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 			rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, depth_usage, RD::TEXTURE_SAMPLES_1, target_size, 0, 1, true, true);
 
+			bool has_history = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH_HISTORY);
+			if (!has_history) {
+				uint32_t history_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+				RID history_tex = rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH_HISTORY, RD::DATA_FORMAT_R32_SFLOAT, history_usage, RD::TEXTURE_SAMPLES_1, target_size, 0, 1, true, true);
+				RD::get_singleton()->texture_clear(history_tex, Color(0, 0, 0, 0), 0, 1, 0, rb->get_view_count());
+			}
+
 			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
 				float z_near = p_render_data->scene_data->view_projection[i].get_z_near();
 				float z_far = p_render_data->scene_data->view_projection[i].get_z_far();
@@ -523,9 +530,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				RID lowres_depth = rb->get_depth_texture(i);
 				RID upscaled_color = use_upscaled_texture ? rb->get_upscaled_texture(i) : rb->get_internal_texture(i);
 				RID velocity = rb->get_velocity_buffer(false, i);
+				RID history_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH_HISTORY, i, 0);
 				RID dest_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_RECONSTRUCTED_DEPTH, i, 0);
 
-				depth_reconstruct->process(lowres_depth, upscaled_color, velocity, dest_depth, target_size, internal_size, z_near, z_far);
+				depth_reconstruct->process(lowres_depth, upscaled_color, velocity, history_depth, dest_depth, target_size, internal_size, z_near, z_far, has_history);
 			}
 			has_reconstructed_depth = true;
 

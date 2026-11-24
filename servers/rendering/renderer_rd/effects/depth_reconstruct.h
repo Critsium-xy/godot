@@ -53,12 +53,6 @@ private:
 	RID shader_version;
 	RID pipeline;
 
-	RID history_texture;
-	Size2i history_size;
-	int frame_count = 0;
-
-	void _ensure_history_texture(const Size2i &p_size);
-
 public:
 	DepthReconstruct();
 	~DepthReconstruct();
@@ -67,15 +61,17 @@ public:
 	/// @param p_lowres_depth    Low-resolution depth texture (reverse-Z).
 	/// @param p_upscaled_color  Upscaled color texture for edge guidance.
 	/// @param p_velocity        Motion vector texture (RG16F, prev_uv - current_uv).
+	/// @param p_history_depth   Per-viewport/view R32F history texture at target resolution.
 	/// @param p_dest_depth      Output R32F image at target resolution.
 	/// @param p_target_size     Target (output) resolution.
 	/// @param p_lowres_size     Low-resolution input size.
 	/// @param p_z_near          Camera near plane.
 	/// @param p_z_far           Camera far plane.
+	/// @param p_has_history     Whether p_history_depth contains valid previous-frame depth.
 	void process(RID p_lowres_depth, RID p_upscaled_color, RID p_velocity,
-			RID p_dest_depth,
+			RID p_history_depth, RID p_dest_depth,
 			const Size2i &p_target_size, const Size2i &p_lowres_size,
-			float p_z_near, float p_z_far);
+			float p_z_near, float p_z_far, bool p_has_history);
 };
 
 } // namespace RendererRD
