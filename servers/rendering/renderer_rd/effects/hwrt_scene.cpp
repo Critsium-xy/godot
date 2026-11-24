@@ -681,14 +681,6 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		gpu_inst.attribute_stride = surf_rt.attribute_stride;
 		gpu_inst.uv_offset = surf_rt.uv_offset != UINT32_MAX ? surf_rt.uv_offset : 0;
 		gpu_inst.color_offset = surf_rt.color_offset != UINT32_MAX ? surf_rt.color_offset : 0;
-		gpu_inst.aabb_position[0] = surf_rt.aabb.position.x;
-		gpu_inst.aabb_position[1] = surf_rt.aabb.position.y;
-		gpu_inst.aabb_position[2] = surf_rt.aabb.position.z;
-		gpu_inst.aabb_position[3] = 0.0f;
-		gpu_inst.aabb_size[0] = surf_rt.aabb.size.x;
-		gpu_inst.aabb_size[1] = surf_rt.aabb.size.y;
-		gpu_inst.aabb_size[2] = surf_rt.aabb.size.z;
-		gpu_inst.aabb_size[3] = 0.0f;
 		gpu_inst.uv_scale[0] = surf_rt.uv_scale.x;
 		gpu_inst.uv_scale[1] = surf_rt.uv_scale.y;
 		gpu_inst.uv_scale[2] = surf_rt.uv_scale.z;
@@ -715,12 +707,12 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		return closest.distance_to(cam_pos);
 	};
 
-	auto push_tlas_instance = [&](const MeshStorage::MeshSurfaceRTData &p_surf_rt, RID p_blas, const Transform3D &p_world_xform, uint32_t p_mat_idx, BitField<RD::AccelerationStructureInstanceFlagBits> p_flags, uint8_t p_mask, const Color *p_inst_color = nullptr) -> bool {
+	auto push_tlas_instance_prebuilt = [&](const HWRTInstanceDataGPU &p_base_gpu_inst, const MeshStorage::MeshSurfaceRTData &p_surf_rt, RID p_blas, const Transform3D &p_world_xform, const Transform3D &p_aabb_xform, BitField<RD::AccelerationStructureInstanceFlagBits> p_flags, uint8_t p_mask, const Color *p_inst_color = nullptr) -> bool {
 		if (tlas_instances.size() >= max_tlas_instances || gpu_instances.size() >= (1u << 24)) {
 			return false;
 		}
 		uint32_t inst_idx = gpu_instances.size();
-		HWRTInstanceDataGPU gpu_inst = build_base_gpu_instance(p_surf_rt, p_mat_idx);
+		HWRTInstanceDataGPU gpu_inst = p_base_gpu_inst;
 		if (p_inst_color != nullptr) {
 			gpu_inst.instance_color[0] = p_inst_color->r;
 			gpu_inst.instance_color[1] = p_inst_color->g;
@@ -730,12 +722,7 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		gpu_instances.push_back(gpu_inst);
 
 		RD::AccelerationStructureInstance tlas_inst;
-		if (p_surf_rt.position_compressed) {
-			Transform3D aabb_xform(Basis::from_scale(p_surf_rt.aabb.size), p_surf_rt.aabb.position);
-			tlas_inst.transform = p_world_xform * aabb_xform;
-		} else {
-			tlas_inst.transform = p_world_xform;
-		}
+		tlas_inst.transform = p_surf_rt.position_compressed ? (p_world_xform * p_aabb_xform) : p_world_xform;
 		tlas_inst.id = inst_idx;
 		tlas_inst.hit_sbt_range = 0;
 		tlas_inst.blas = p_blas;
@@ -751,6 +738,15 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			last_stats.proxy_lod_instances++;
 		}
 		return true;
+	};
+
+	auto push_tlas_instance = [&](const MeshStorage::MeshSurfaceRTData &p_surf_rt, RID p_blas, const Transform3D &p_world_xform, uint32_t p_mat_idx, BitField<RD::AccelerationStructureInstanceFlagBits> p_flags, uint8_t p_mask, const Color *p_inst_color = nullptr) -> bool {
+		if (tlas_instances.size() >= max_tlas_instances || gpu_instances.size() >= (1u << 24)) {
+			return false;
+		}
+		HWRTInstanceDataGPU gpu_inst = build_base_gpu_instance(p_surf_rt, p_mat_idx);
+		Transform3D aabb_xform = p_surf_rt.position_compressed ? Transform3D(Basis::from_scale(p_surf_rt.aabb.size), p_surf_rt.aabb.position) : Transform3D();
+		return push_tlas_instance_prebuilt(gpu_inst, p_surf_rt, p_blas, p_world_xform, aabb_xform, p_flags, p_mask, p_inst_color);
 	};
 
 	auto resolve_mesh_surface_blas = [&](RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshStorage::MeshSurfaceRTData &r_surf_rt, float p_lod_bias, bool p_allow_dynamic_deform) -> RID {
@@ -985,8 +981,15 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				const BitField<RD::AccelerationStructureInstanceFlagBits> inst_flags = build_tlas_instance_flags(mat_rt, ginst->data->cast_double_sided_shadows);
 				const bool apply_instance_color = mm_rt.uses_colors && mat_rt.albedo_from_vertex_color;
 				const float base_diag = lod0_rt.aabb.size.length();
+				const Vector3 base_center = lod0_rt.aabb.get_center();
 				const Vector3 parent_scale = ginst->transform.basis.get_scale();
 				const float parent_max_scale = MAX(Math::abs(parent_scale.x), MAX(Math::abs(parent_scale.y), Math::abs(parent_scale.z)));
+
+				// Hoist BDA lookups and compressed AABB transforms out of the MultiMesh instance loop.
+				const HWRTInstanceDataGPU lod0_gpu_base = lod0_blas.is_valid() ? build_base_gpu_instance(lod0_rt, mat_idx) : HWRTInstanceDataGPU();
+				const HWRTInstanceDataGPU proxy_gpu_base = (has_proxy_lod && proxy_blas.is_valid()) ? build_base_gpu_instance(proxy_rt, mat_idx) : HWRTInstanceDataGPU();
+				const Transform3D lod0_aabb_xform = lod0_rt.position_compressed ? Transform3D(Basis::from_scale(lod0_rt.aabb.size), lod0_rt.aabb.position) : Transform3D();
+				const Transform3D proxy_aabb_xform = (has_proxy_lod && proxy_rt.position_compressed) ? Transform3D(Basis::from_scale(proxy_rt.aabb.size), proxy_rt.aabb.position) : Transform3D();
 
 				for (uint32_t i = 0; i < count; i++) {
 					if (tlas_instances.size() >= max_tlas_instances) {
@@ -1019,7 +1022,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 					const Transform3D world_xform = ginst->transform * mm_xform;
 					const float inst_max_scale = Math::sqrt(MAX(sx2, MAX(sy2, sz2))) * parent_max_scale;
 					const float approx_diag = base_diag * inst_max_scale;
-					const float approx_dist = MAX(0.0f, world_xform.origin.distance_to(cam_pos) - approx_diag * 0.5f);
+					const Vector3 world_center = world_xform.xform(base_center);
+					const float approx_dist = MAX(0.0f, world_center.distance_to(cam_pos) - approx_diag * 0.5f);
 
 					uint8_t inst_shadow_mask = base_shadow_mask;
 					uint8_t inst_refl_mask = base_refl_mask;
@@ -1057,15 +1061,15 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 						const bool use_proxy_shadow = (lod_mode == LOD_SIMPLIFY_ALL) ||
 								(lod_mode == LOD_SIMPLIFY_REFLECTIONS_GI_DISTANT_SHADOWS && approx_dist > shadow_lod0_distance);
 						if (inst_lod0_mask == 0 || use_proxy_shadow || !lod0_blas.is_valid()) {
-							push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, full_mask, color_ptr);
+							push_tlas_instance_prebuilt(proxy_gpu_base, proxy_rt, proxy_blas, world_xform, proxy_aabb_xform, inst_flags, full_mask, color_ptr);
 						} else {
-							push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, inst_lod0_mask, color_ptr);
+							push_tlas_instance_prebuilt(lod0_gpu_base, lod0_rt, lod0_blas, world_xform, lod0_aabb_xform, inst_flags, inst_lod0_mask, color_ptr);
 							if (inst_refl_mask != 0) {
-								push_tlas_instance(proxy_rt, proxy_blas, world_xform, mat_idx, inst_flags, inst_refl_mask, color_ptr);
+								push_tlas_instance_prebuilt(proxy_gpu_base, proxy_rt, proxy_blas, world_xform, proxy_aabb_xform, inst_flags, inst_refl_mask, color_ptr);
 							}
 						}
 					} else {
-						push_tlas_instance(lod0_rt, lod0_blas, world_xform, mat_idx, inst_flags, full_mask, color_ptr);
+						push_tlas_instance_prebuilt(lod0_gpu_base, lod0_rt, lod0_blas, world_xform, lod0_aabb_xform, inst_flags, full_mask, color_ptr);
 					}
 				}
 			}

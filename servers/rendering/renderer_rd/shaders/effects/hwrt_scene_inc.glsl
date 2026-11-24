@@ -52,8 +52,6 @@ struct HWRTInstanceData {
 	uint attribute_stride;
 	uint uv_offset;
 	uint color_offset;
-	vec4 aabb_position;
-	vec4 aabb_size;
 	vec4 uv_scale;
 	vec4 instance_color;
 };

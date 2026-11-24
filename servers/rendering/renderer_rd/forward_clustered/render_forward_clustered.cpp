@@ -2659,7 +2659,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
-		if (!using_rt_gi) {
+		if (using_rt_gi) {
+			static const PagedArray<RID> empty_voxel_gi;
+			gi.setup_voxel_gi_instances(p_render_data, p_render_data->render_buffers, p_render_data->scene_data->cam_transform, empty_voxel_gi, p_render_data->voxel_gi_count);
+		} else {
 			gi.setup_voxel_gi_instances(p_render_data, p_render_data->render_buffers, p_render_data->scene_data->cam_transform, *p_render_data->voxel_gi_instances, p_render_data->voxel_gi_count);
 		}
 	} else {
@@ -3201,7 +3204,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RENDER_TIMESTAMP("Render Selective RT Reflection Pre-Pass (Opaque)");
 		RD::get_singleton()->draw_command_begin_label("Render Selective RT Reflection Pre-Pass (Opaque)");
 
-		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_RT_REFLECTION_OPAQUE, p_render_data, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_RT_REFLECTION_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
 		Vector<Color> rt_refl_clear = { Color(0, 0, 0, 0) };
 		RenderListParameters render_list_params(render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].elements.ptr(), render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].elements.size(), reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
@@ -4831,7 +4834,7 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 	// depth and normal/roughness, which are complete by then and match what the transparent pass reads.
 	Ref<RenderSceneBuffersRD> opaque_prepass_rb;
 	Ref<RenderBufferDataForwardClustered> opaque_prepass_rb_data;
-	if (p_render_list == RENDER_LIST_TRANSPARENT_SSR) {
+	if (p_render_list == RENDER_LIST_TRANSPARENT_SSR || p_render_list == RENDER_LIST_RT_REFLECTION_TRANSPARENT) {
 		opaque_prepass_rb = rb;
 		opaque_prepass_rb_data = rb_data;
 		rb.unref();

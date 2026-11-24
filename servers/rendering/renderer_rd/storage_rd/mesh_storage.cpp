@@ -2350,8 +2350,12 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 		memcpy(cache_data + (multimesh->motion_vectors_current_offset * multimesh->stride_cache), p_buffer.ptr(), p_buffer.size() * sizeof(float));
 		_multimesh_mark_all_dirty(multimesh, true, true); //update AABB
 	} else {
-		if (!multimesh->indirect && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		if (!multimesh->indirect && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D &&
+				RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) &&
+				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled")) {
 			multimesh->rt_buffer_cache = p_buffer;
+		} else if (!multimesh->rt_buffer_cache.is_empty()) {
+			multimesh->rt_buffer_cache = Vector<float>();
 		}
 		if (multimesh->mesh.is_valid()) {
 			//if we have a mesh set, we need to re-generate the AABB from the new data

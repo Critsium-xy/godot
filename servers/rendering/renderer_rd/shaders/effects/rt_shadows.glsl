@@ -110,6 +110,7 @@ vec3 trace_shadow_ray(vec3 origin, vec3 dir, float t_min, float t_max, uint cull
 				vec4 color_alpha = hwrt_evaluate_albedo_alpha(inst, mat, prim_id, bary);
 				if (color_alpha.a >= mat.alpha_scissor_threshold) {
 					rayQueryConfirmIntersectionEXT(rq);
+					rayQueryTerminateEXT(rq);
 				}
 				continue;
 			}

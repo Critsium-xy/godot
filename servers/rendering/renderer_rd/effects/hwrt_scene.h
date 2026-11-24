@@ -92,12 +92,10 @@ public:
 		uint32_t attribute_stride = 0;
 		uint32_t uv_offset = 0;
 		uint32_t color_offset = 0;
-		float aabb_position[4] = {};
-		float aabb_size[4] = {};
 		float uv_scale[4] = {};
 		float instance_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	};
-	static_assert(sizeof(HWRTInstanceDataGPU) == 112);
+	static_assert(sizeof(HWRTInstanceDataGPU) == 80);
 
 	struct HWRTMaterialDataGPU {
 		float albedo_color[4] = { 1.0f, 1.0f, 1.0f, 1.0f };

@@ -318,6 +318,7 @@ vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored
 				vec4 color_alpha = hwrt_evaluate_albedo_alpha(inst, mat, prim_id, bary);
 				if (color_alpha.a >= mat.alpha_scissor_threshold) {
 					rayQueryConfirmIntersectionEXT(rq);
+					rayQueryTerminateEXT(rq);
 				}
 				continue;
 			}
@@ -472,7 +473,7 @@ void main() {
 	float cell_depth_size = abs(view_pos.z - get_depth_at_pos(fog_cell_size.z, pos.z + 1));
 	//compute directional lights
 
-	if (total_density > 0.00005) {
+	if (total_density > 0.00005 && max(scattering.r, max(scattering.g, scattering.b)) > 0.00001) {
 #ifdef ENABLE_RT_SHADOWS
 		vec3 rt_world_pos = mat3(params.cam_rotation) * view_pos + params.cam_position;
 		bool rt_allow_colored = bool(params.rt_shadow_flags & 1u);
@@ -590,7 +591,7 @@ void main() {
 
 						vec3 light = omni_lights.data[light_index].color;
 
-						if (omni_lights.data[light_index].shadow_opacity > 0.001) {
+						if (attenuation > 0.0001 && omni_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 							if (omni_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * (light_pos - view_pos);
@@ -674,7 +675,7 @@ void main() {
 
 						vec3 light = spot_lights.data[light_index].color;
 
-						if (spot_lights.data[light_index].shadow_opacity > 0.001) {
+						if (attenuation > 0.0001 && spot_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 							if (spot_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
@@ -781,7 +782,7 @@ void main() {
 							attenuation *= ltc_diffuse * cutoff;
 							vec3 light_color = area_lights.data[light_index].color * texture_color;
 
-							if (area_lights.data[light_index].shadow_opacity > 0.001) {
+							if (attenuation > 0.0001 && area_lights.data[light_index].shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 								if (area_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 									vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
