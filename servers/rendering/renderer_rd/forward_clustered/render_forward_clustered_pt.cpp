@@ -30,6 +30,7 @@
 
 #include "render_forward_clustered_pt.h"
 
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -315,12 +316,27 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// The path tracer produces the opaque color, while volumetric fog and
 	// rasterized transparents need the reflection-probe / light / decal buffers
 	// and the cluster grid to be valid for the current frame.
-	// Raster shadow maps are not rendered in path tracing mode, so disable
-	// shadow sampling on the clustered light buffers to avoid stale atlas reads.
+	// Raster shadow maps are not rendered in path tracing mode; instead, when
+	// volumetric fog is enabled we update HWRTScene (including off-screen RT
+	// instances) and pack RT shadow opacity into rt_shadow_index so volumetric fog
+	// gets accurate ray-traced light occlusion without raster transparents reading
+	// unrendered shadow atlases.
 	{
+		const bool vfog_enabled = p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment);
+		bool vfog_rt_shadows = false;
+		bool vfog_rt_colored = false;
+		uint32_t vfog_rt_bounces = 8u;
+		if (vfog_enabled && hwrt_scene != nullptr && RendererRD::HWRTScene::is_supported()) {
+			RENDER_TIMESTAMP("Update HWRT Scene (Volumetric Fog)");
+			vfog_rt_colored = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
+			vfog_rt_bounces = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
+			hwrt_scene->update(p_render_data, vfog_rt_colored, false, false);
+			vfog_rt_shadows = hwrt_scene->is_valid();
+		}
+
 		uint32_t pt_directional_light_count = 0;
 		uint32_t pt_positional_light_count = 0;
-		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count, false);
+		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count, false, vfog_rt_shadows);
 
 		if (rb_data.is_valid()) {
 			RENDER_TIMESTAMP("Update Volumetric Fog");
@@ -332,7 +348,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 					vfog_ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
 				}
 			}
-			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, false, false, 8u);
+			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, vfog_rt_shadows, vfog_rt_colored, vfog_rt_bounces);
 		}
 	}
 

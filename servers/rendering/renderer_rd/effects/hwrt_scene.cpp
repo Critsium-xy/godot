@@ -1124,6 +1124,19 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		}
 	}
 
+	// 5. Collect path-tracing scene instances when available (provides off-screen shadow casters
+	// for RT volumetric fog when raster shadow passes are skipped in Path Tracing mode).
+	if (p_render_data->rt_instances) {
+		const PagedArray<RenderGeometryInstance *> &rt_insts = *p_render_data->rt_instances;
+		for (uint32_t i = 0; i < rt_insts.size(); i++) {
+			const RenderGeometryInstance *gi = rt_insts[i];
+			if (gi && !seen_instances.has(gi)) {
+				seen_instances.insert(gi);
+				add_geometry_instance(gi);
+			}
+		}
+	}
+
 	// Ensure valid GPU buffers even if the scene has zero ray-traceable geometry.
 	if (gpu_materials.is_empty()) {
 		HWRTMaterialDataGPU dummy_mat;

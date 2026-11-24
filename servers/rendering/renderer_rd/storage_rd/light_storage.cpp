@@ -757,7 +757,7 @@ static _FORCE_INLINE_ bool _light_uses_rt_shadows(RSE::LightRayTracedShadowMode 
 	return p_default_all_lights;
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights, bool p_rt_default_all_lights) {
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights, bool p_rt_default_all_lights, bool p_rt_volumetric_shadows_only) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -832,6 +832,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 						? directional_contact_shadows_count++
 						: 0xffffffff;
 				light_data.rt_shadow_index = 0xffffffff;
+				if (!p_using_shadows && p_rt_volumetric_shadows_only && light->shadow) {
+					// Keep shadow_opacity at 0 so rasterized transparents never read unrendered shadow maps;
+					// pack the shadow opacity into rt_shadow_index (bit 31 marker) for RT volumetric fog.
+					float rt_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY];
+					if (rt_opacity > 0.001f) {
+						uint32_t packed_opacity = CLAMP((uint32_t)Math::round(rt_opacity * 65535.0f), 1u, 65535u);
+						light_data.rt_shadow_index = 0x80000000u | packed_opacity;
+					}
+				}
 
 				float angular_diameter_deg = light->param[RSE::LIGHT_PARAM_SIZE];
 				float angular_diameter = angular_diameter_deg;
@@ -1336,6 +1345,19 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		} else {
 			light_data.shadow_opacity = 0.0;
+			if (!p_using_shadows && p_rt_volumetric_shadows_only && light->shadow) {
+				bool rt_in_shadow_range = true;
+				if (light->distance_fade && distance > light->distance_fade_shadow + light->distance_fade_length) {
+					rt_in_shadow_range = false;
+				}
+				if (rt_in_shadow_range) {
+					float rt_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade;
+					if (rt_opacity > 0.001f) {
+						uint32_t packed_opacity = CLAMP((uint32_t)Math::round(rt_opacity * 65535.0f), 1u, 65535u);
+						light_data.rt_shadow_index = 0x80000000u | packed_opacity;
+					}
+				}
+			}
 		}
 
 		light_instance->cull_mask = light->cull_mask;

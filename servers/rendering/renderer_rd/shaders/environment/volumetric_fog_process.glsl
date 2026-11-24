@@ -298,6 +298,13 @@ const vec3 halton_map[TEMPORAL_FRAMES] = vec3[](
 const float INV_FOG_FADE = 10.0;
 
 #ifdef ENABLE_RT_SHADOWS
+float vfog_get_shadow_opacity(float shadow_opacity, uint rt_shadow_index) {
+	if (rt_shadow_index != 0xFFFFFFFFu && (rt_shadow_index & 0x80000000u) != 0u) {
+		return float(rt_shadow_index & 0xFFFFu) / 65535.0;
+	}
+	return shadow_opacity;
+}
+
 vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored, uint max_bounces) {
 	vec3 transmittance = vec3(1.0);
 	uint translucent_hits = 0u;
@@ -483,12 +490,17 @@ void main() {
 			if (directional_lights.data[i].volumetric_fog_energy > 0.001) {
 				vec3 shadow_attenuation = vec3(1.0);
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+#ifdef ENABLE_RT_SHADOWS
+				float dir_shadow_opacity = vfog_get_shadow_opacity(directional_lights.data[i].shadow_opacity, directional_lights.data[i].rt_shadow_index);
+#else
+				float dir_shadow_opacity = directional_lights.data[i].shadow_opacity;
+#endif
+				if (dir_shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 					if (directional_lights.data[i].rt_shadow_index != 0xFFFFFFFFu) {
 						vec3 rt_dir = safe_normalize(mat3(params.cam_rotation) * directional_lights.data[i].direction);
 						vec3 rt_vis = vfog_trace_rt_shadow(rt_world_pos, rt_dir, 1e6, rt_allow_colored, rt_max_bounces);
-						shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), rt_vis);
+						shadow_attenuation = mix(vec3(1.0 - dir_shadow_opacity), vec3(1.0), rt_vis);
 					} else
 #endif
 					{
@@ -591,13 +603,18 @@ void main() {
 
 						vec3 light = omni_lights.data[light_index].color;
 
-						if (attenuation > 0.0001 && omni_lights.data[light_index].shadow_opacity > 0.001) {
+#ifdef ENABLE_RT_SHADOWS
+						float omni_shadow_opacity = vfog_get_shadow_opacity(omni_lights.data[light_index].shadow_opacity, omni_lights.data[light_index].rt_shadow_index);
+#else
+						float omni_shadow_opacity = omni_lights.data[light_index].shadow_opacity;
+#endif
+						if (attenuation > 0.0001 && omni_shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 							if (omni_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * (light_pos - view_pos);
 								float rt_dist = length(to_light_world);
 								vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
-								shadow_attenuation = mix(vec3(1.0 - omni_lights.data[light_index].shadow_opacity), vec3(1.0), rt_vis);
+								shadow_attenuation = mix(vec3(1.0 - omni_shadow_opacity), vec3(1.0), rt_vis);
 							} else
 #endif
 							{
@@ -675,13 +692,18 @@ void main() {
 
 						vec3 light = spot_lights.data[light_index].color;
 
-						if (attenuation > 0.0001 && spot_lights.data[light_index].shadow_opacity > 0.001) {
+#ifdef ENABLE_RT_SHADOWS
+						float spot_shadow_opacity = vfog_get_shadow_opacity(spot_lights.data[light_index].shadow_opacity, spot_lights.data[light_index].rt_shadow_index);
+#else
+						float spot_shadow_opacity = spot_lights.data[light_index].shadow_opacity;
+#endif
+						if (attenuation > 0.0001 && spot_shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 							if (spot_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
 								float rt_dist = length(to_light_world);
 								vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
-								shadow_attenuation = mix(vec3(1.0 - spot_lights.data[light_index].shadow_opacity), vec3(1.0), rt_vis);
+								shadow_attenuation = mix(vec3(1.0 - spot_shadow_opacity), vec3(1.0), rt_vis);
 							} else
 #endif
 							{
@@ -782,13 +804,18 @@ void main() {
 							attenuation *= ltc_diffuse * cutoff;
 							vec3 light_color = area_lights.data[light_index].color * texture_color;
 
-							if (attenuation > 0.0001 && area_lights.data[light_index].shadow_opacity > 0.001) {
+#ifdef ENABLE_RT_SHADOWS
+							float area_shadow_opacity = vfog_get_shadow_opacity(area_lights.data[light_index].shadow_opacity, area_lights.data[light_index].rt_shadow_index);
+#else
+							float area_shadow_opacity = area_lights.data[light_index].shadow_opacity;
+#endif
+							if (attenuation > 0.0001 && area_shadow_opacity > 0.001) {
 #ifdef ENABLE_RT_SHADOWS
 								if (area_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 									vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
 									float rt_dist = length(to_light_world);
 									vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
-									shadow_attenuation = mix(vec3(1.0 - area_lights.data[light_index].shadow_opacity), vec3(1.0), rt_vis);
+									shadow_attenuation = mix(vec3(1.0 - area_shadow_opacity), vec3(1.0), rt_vis);
 								} else
 #endif
 								{
