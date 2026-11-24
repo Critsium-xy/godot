@@ -3358,8 +3358,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
+	const bool rt_supported = scene_render->is_raytracing_supported();
 	if (scenario) {
 		const bool rt_colored_shadows_now =
+				rt_supported &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/enabled") &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
@@ -3382,7 +3384,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_render->set_scene_pass(render_pass);
 
-	const bool rt_enabled_global = GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled");
+	const bool rt_enabled_global = rt_supported && GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled");
 	const bool rt_gi_setting = rt_enabled_global && GLOBAL_GET_CACHED(bool, "rendering/raytracing/gi/enabled");
 	const int rt_gi_activation = rt_gi_setting ? GLOBAL_GET_CACHED(int, "rendering/raytracing/gi/activation_mode") : 0;
 	const bool collect_rt_gi = p_reflection_probe.is_null() && rt_gi_setting &&

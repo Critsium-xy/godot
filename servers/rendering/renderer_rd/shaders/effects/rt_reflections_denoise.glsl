@@ -6,6 +6,15 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+	float len_sq = dot(v, v);
+	return (len_sq > 1e-12) ? (v * inversesqrt(len_sq)) : fallback;
+}
+
+vec3 decode_view_normal(vec3 raw) {
+	return safe_normalize(raw * 2.0 - 1.0, vec3(0.0, 0.0, 1.0));
+}
+
 float decode_roughness(float raw_w) {
 	float r = raw_w;
 	if (r > 0.5) {
@@ -106,8 +115,8 @@ void main() {
 	vec2 inv_full = 1.0 / vec2(params.full_size);
 	vec2 uv = (vec2(full_pixel) + 0.5) * inv_full;
 	vec3 cur_view_pos = reconstruct_view_pos(uv, depth);
-	vec3 cur_view_normal = normalize(nr_raw.xyz * 2.0 - 1.0);
-	vec3 cur_world_normal = normalize(mat3(params.cam_transform) * cur_view_normal);
+	vec3 cur_view_normal = decode_view_normal(nr_raw.xyz);
+	vec3 cur_world_normal = safe_normalize(mat3(params.cam_transform) * cur_view_normal, vec3(0.0, 1.0, 0.0));
 	vec3 cur_world_pos = (params.cam_transform * vec4(cur_view_pos, 1.0)).xyz;
 
 	// 5x5 geometry & roughness-aware bilateral neighborhood moment estimation in Reinhard-compressed space.
@@ -135,7 +144,7 @@ void main() {
 			if (abs(cur_roughness - s_rough) > 0.15) {
 				continue;
 			}
-			vec3 s_view_normal = normalize(s_nr.xyz * 2.0 - 1.0);
+			vec3 s_view_normal = decode_view_normal(s_nr.xyz);
 			if (dot(cur_view_normal, s_view_normal) < 0.85) {
 				continue;
 			}
@@ -172,7 +181,7 @@ void main() {
 		// 1. Try virtual reflection hit-point reprojection for smooth/glossy surfaces so moving cameras track parallax cleanly.
 		if (cur_roughness < 0.35 && hit_dist > 0.05) {
 			vec3 cam_pos = params.cam_transform[3].xyz;
-			vec3 view_dir = normalize(cur_world_pos - cam_pos);
+			vec3 view_dir = safe_normalize(cur_world_pos - cam_pos, vec3(0.0, 0.0, -1.0));
 			vec3 virt_world_pos = cur_world_pos + view_dir * hit_dist;
 			vec4 virt_clip = params.prev_view_proj * vec4(virt_world_pos, 1.0);
 			if (virt_clip.w > 1e-5) {
@@ -254,6 +263,14 @@ void main() {
 	float spatial_weight = clamp((8.0 - accum_count) / 7.0, 0.25, 1.0);
 	float out_variance = max(temporal_var, spatial_var * spatial_weight);
 
+	if (any(isnan(result)) || any(isinf(result))) {
+		result = vec3(0.0);
+	}
+	if (any(isnan(moments)) || any(isinf(moments)) || isnan(out_variance) || isinf(out_variance)) {
+		moments = vec2(0.0);
+		out_variance = 0.02;
+	}
+
 	imageStore(output_history, pixel_pos, vec4(result, accum_count));
 	imageStore(output_moments, pixel_pos, vec4(moments.x, moments.y, 0.0, 0.0));
 	imageStore(output_atrous_seed, pixel_pos, vec4(result, out_variance));
@@ -294,8 +311,8 @@ void main() {
 
 	vec4 v = params.inv_projection * vec4(0.0, 0.0, depth, 1.0);
 	float lin_z = abs(v.z / v.w);
-	vec3 view_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
-	vec3 world_n = normalize(mat3(params.cam_transform) * view_n);
+	vec3 view_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
+	vec3 world_n = safe_normalize(mat3(params.cam_transform) * view_n, vec3(0.0, 1.0, 0.0));
 	imageStore(output_normal_depth, pixel_pos, vec4(world_n, lin_z));
 }
 
@@ -380,7 +397,7 @@ void main() {
 
 	vec2 inv_full = 1.0 / vec2(params.full_size);
 	vec3 center_pos = reconstruct_view_pos((vec2(full_pixel) + 0.5) * inv_full, center_depth);
-	vec3 center_n = normalize(center_nr.xyz * 2.0 - 1.0);
+	vec3 center_n = decode_view_normal(center_nr.xyz);
 	vec3 center_comp = rt_compress(center.rgb);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.012);
@@ -417,7 +434,7 @@ void main() {
 			}
 
 			vec3 sample_pos = reconstruct_view_pos((vec2(fp) + 0.5) * inv_full, sample_depth);
-			vec3 sample_n = normalize(sample_nr.xyz * 2.0 - 1.0);
+			vec3 sample_n = decode_view_normal(sample_nr.xyz);
 			vec4 sample_c = texelFetch(input_refl, p, 0);
 
 			float plane_dist = abs(dot(sample_pos - center_pos, center_n));

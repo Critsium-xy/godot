@@ -1367,6 +1367,7 @@ private:
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
+	void _compute_list_add_tlas_blas_usages(const UniformSet *p_uniform_set);
 
 	RID_Owner<AccelerationStructure, true> acceleration_structure_owner;
 
@@ -1385,6 +1386,7 @@ public:
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
+	bool acceleration_structure_is_valid(RID p_acceleration_structure);
 
 	typedef int64_t HitShaderBindingTableRange;
 

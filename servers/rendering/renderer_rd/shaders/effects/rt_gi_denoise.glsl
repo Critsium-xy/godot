@@ -6,6 +6,15 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+	float len_sq = dot(v, v);
+	return (len_sq > 1e-12) ? (v * inversesqrt(len_sq)) : fallback;
+}
+
+vec3 decode_view_normal(vec3 raw) {
+	return safe_normalize(raw * 2.0 - 1.0, vec3(0.0, 0.0, 1.0));
+}
+
 float rt_luma(vec3 c) {
 	return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
 }
@@ -90,8 +99,8 @@ void main() {
 	vec2 inv_full = 1.0 / vec2(params.full_size);
 	vec2 uv = (vec2(full_pixel) + 0.5) * inv_full;
 	vec3 cur_view_pos = reconstruct_view_pos(uv, depth);
-	vec3 cur_view_normal = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
-	vec3 cur_world_normal = normalize(mat3(params.cam_transform) * cur_view_normal);
+	vec3 cur_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
+	vec3 cur_world_normal = safe_normalize(mat3(params.cam_transform) * cur_view_normal, vec3(0.0, 1.0, 0.0));
 
 	// 5x5 geometry-aware bilateral neighborhood statistics in Reinhard-compressed space.
 	vec3 m1 = cur_comp;
@@ -114,7 +123,7 @@ void main() {
 			if (s_depth <= 0.0) {
 				continue;
 			}
-			vec3 s_view_normal = normalize(texelFetch(normal_roughness_buffer, fp, 0).xyz * 2.0 - 1.0);
+			vec3 s_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, fp, 0).xyz);
 			float n_dot = dot(cur_view_normal, s_view_normal);
 			if (n_dot < 0.45) {
 				continue;
@@ -230,6 +239,17 @@ void main() {
 	float spatial_weight = clamp((10.0 - accum_count) / 9.0, 0.25, 1.0);
 	float out_variance = max(temporal_var, spatial_var * spatial_weight);
 
+	if (any(isnan(result_rgb)) || any(isinf(result_rgb))) {
+		result_rgb = vec3(0.0);
+	}
+	if (any(isnan(result_sh)) || any(isinf(result_sh))) {
+		result_sh = vec4(0.0);
+	}
+	if (any(isnan(moments)) || any(isinf(moments)) || isnan(out_variance) || isinf(out_variance)) {
+		moments = vec2(0.0);
+		out_variance = 0.08;
+	}
+
 	imageStore(output_history_irrad, pixel_pos, vec4(result_rgb, accum_count));
 	imageStore(output_history_sh_dir, pixel_pos, result_sh);
 	imageStore(output_moments, pixel_pos, vec4(moments.x, moments.y, 0.0, 0.0));
@@ -272,8 +292,8 @@ void main() {
 
 	vec4 v = params.inv_projection * vec4(0.0, 0.0, depth, 1.0);
 	float lin_z = abs(v.z / v.w);
-	vec3 view_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
-	vec3 world_n = normalize(mat3(params.cam_transform) * view_n);
+	vec3 view_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
+	vec3 world_n = safe_normalize(mat3(params.cam_transform) * view_n, vec3(0.0, 1.0, 0.0));
 	imageStore(output_normal_depth, pixel_pos, vec4(world_n, lin_z));
 }
 
@@ -349,7 +369,7 @@ void main() {
 
 	vec2 inv_full = 1.0 / vec2(params.full_size);
 	vec3 center_pos = reconstruct_view_pos((vec2(full_pixel) + 0.5) * inv_full, center_depth);
-	vec3 center_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
+	vec3 center_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
 	vec3 center_comp = rt_compress(center_irrad.rgb);
 
 	// Hit-distance-adaptive spatial scale: tighten kernel in close contact crevices (< 1m),
@@ -383,7 +403,7 @@ void main() {
 			}
 
 			vec3 sample_pos = reconstruct_view_pos((vec2(fp) + 0.5) * inv_full, sample_depth);
-			vec3 sample_n = normalize(texelFetch(normal_roughness_buffer, fp, 0).xyz * 2.0 - 1.0);
+			vec3 sample_n = decode_view_normal(texelFetch(normal_roughness_buffer, fp, 0).xyz);
 			vec4 sample_irrad = texelFetch(input_irrad, p, 0);
 			vec4 sample_sh = texelFetch(input_sh_dir, p, 0);
 
@@ -479,8 +499,8 @@ void main() {
 	vec2 inv_full = 1.0 / vec2(params.full_size);
 	vec2 uv = (vec2(full_pixel) + 0.5) * inv_full;
 	vec3 cur_view_pos = reconstruct_view_pos(uv, depth);
-	vec3 cur_view_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
-	vec3 cur_world_n = normalize(mat3(params.cam_transform) * cur_view_n);
+	vec3 cur_view_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
+	vec3 cur_world_n = safe_normalize(mat3(params.cam_transform) * cur_view_n, vec3(0.0, 1.0, 0.0));
 
 	vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec4 prev_clip = params.reprojection * cur_clip;
@@ -549,7 +569,7 @@ void main() {
 			if (sd <= 0.0) {
 				continue;
 			}
-			vec3 sn = normalize(texelFetch(normal_roughness_buffer, fp, 0).xyz * 2.0 - 1.0);
+			vec3 sn = decode_view_normal(texelFetch(normal_roughness_buffer, fp, 0).xyz);
 			if (dot(cur_view_n, sn) < 0.70) {
 				continue;
 			}
@@ -571,6 +591,13 @@ void main() {
 	vec3 blended_comp = mix(clamped_prev, cur_comp, eff_blend);
 	vec3 out_rgb = rt_decompress(blended_comp);
 	vec4 out_sh = mix(prev_sh, cur_sh, eff_blend);
+
+	if (any(isnan(out_rgb)) || any(isinf(out_rgb))) {
+		out_rgb = vec3(0.0);
+	}
+	if (any(isnan(out_sh)) || any(isinf(out_sh))) {
+		out_sh = vec4(0.0);
+	}
 
 	imageStore(out_stab_irrad, pixel_pos, vec4(out_rgb, 1.0));
 	imageStore(out_stab_sh, pixel_pos, out_sh);
@@ -616,8 +643,8 @@ void main() {
 		return;
 	}
 
-	vec3 center_n = normalize(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz * 2.0 - 1.0);
-	vec3 center_world_n = normalize(mat3(params.cam_transform) * center_n);
+	vec3 center_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
+	vec3 center_world_n = safe_normalize(mat3(params.cam_transform) * center_n, vec3(0.0, 1.0, 0.0));
 
 	vec3 irrad_rgb = vec3(0.0);
 	vec4 sh_dir = vec4(0.0);
@@ -652,7 +679,7 @@ void main() {
 					continue;
 				}
 				vec3 s_pos = reconstruct_view_pos((vec2(sfp) + 0.5) * inv_full, s_depth);
-				vec3 s_n = normalize(texelFetch(normal_roughness_buffer, sfp, 0).xyz * 2.0 - 1.0);
+				vec3 s_n = decode_view_normal(texelFetch(normal_roughness_buffer, sfp, 0).xyz);
 				vec3 s_rgb = max(texelFetch(input_irrad, hp, 0).rgb, vec3(0.0));
 				vec4 s_sh = texelFetch(input_sh_dir, hp, 0);
 

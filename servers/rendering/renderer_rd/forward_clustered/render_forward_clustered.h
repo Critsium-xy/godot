@@ -944,6 +944,8 @@ public:
 
 	virtual bool free(RID p_rid) override;
 
+	virtual bool is_raytracing_supported() const override;
+
 	virtual void update() override;
 
 	RenderForwardClustered();

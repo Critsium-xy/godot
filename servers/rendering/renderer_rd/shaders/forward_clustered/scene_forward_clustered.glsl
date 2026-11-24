@@ -1705,14 +1705,18 @@ void fragment_shader(in SceneData scene_data) {
 			rtao_bent_normal = bn_raw / bn_len;
 			// Keep bent normal in the valid hemisphere of the material normal map.
 			if (dot(rtao_bent_normal, normal) < 0.05) {
-				rtao_bent_normal = normalize(mix(normal, rtao_bent_normal, 0.5));
+				vec3 mixed_bn = mix(normal, rtao_bent_normal, 0.5);
+				float mixed_len_sq = dot(mixed_bn, mixed_bn);
+				rtao_bent_normal = (mixed_len_sq > 1e-8) ? (mixed_bn * inversesqrt(mixed_len_sq)) : normal;
 			}
 		}
 	}
 	bool apply_rtao_bent_normal = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
 			bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_BENT_NORMAL);
 #ifdef BENT_NORMAL_MAP_USED
-	vec3 indirect_normal = apply_rtao_bent_normal ? normalize(bent_normal_vector + rtao_bent_normal) : bent_normal_vector;
+	vec3 combined_bn = bent_normal_vector + rtao_bent_normal;
+	float combined_bn_len_sq = dot(combined_bn, combined_bn);
+	vec3 indirect_normal = apply_rtao_bent_normal ? ((combined_bn_len_sq > 1e-8) ? (combined_bn * inversesqrt(combined_bn_len_sq)) : bent_normal_vector) : bent_normal_vector;
 #else
 	vec3 indirect_normal = apply_rtao_bent_normal ? rtao_bent_normal : normal;
 #endif

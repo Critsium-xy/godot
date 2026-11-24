@@ -30,6 +30,7 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -425,8 +426,17 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	if (new_surface.index_count) {
 		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
 
-		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag | rt_blas_flags);
-		s->index_buffer_size = new_surface.index_data.size();
+		if (supports_ray_query && is_index_16 && (new_surface.index_count & 1)) {
+			// Pad odd 16-bit index buffers by 2 zero bytes so 4-byte uint BDA reads in HWRT shaders never read past buffer end.
+			Vector<uint8_t> padded_index_data;
+			padded_index_data.resize_initialized(new_surface.index_data.size() + sizeof(uint16_t));
+			memcpy(padded_index_data.ptrw(), new_surface.index_data.ptr(), new_surface.index_data.size());
+			s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_index_data, false, requested_storage_flag | rt_blas_flags);
+			s->index_buffer_size = padded_index_data.size();
+		} else {
+			s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag | rt_blas_flags);
+			s->index_buffer_size = new_surface.index_data.size();
+		}
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
 		if (new_surface.lods.size()) {
@@ -435,8 +445,16 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 			for (int i = 0; i < new_surface.lods.size(); i++) {
 				uint32_t indices = new_surface.lods[i].index_data.size() / (is_index_16 ? 2 : 4);
-				s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data, false, requested_storage_flag | rt_blas_flags);
-				s->lods[i].index_buffer_size = new_surface.lods[i].index_data.size();
+				if (supports_ray_query && is_index_16 && (indices & 1)) {
+					Vector<uint8_t> padded_lod_data;
+					padded_lod_data.resize_initialized(new_surface.lods[i].index_data.size() + sizeof(uint16_t));
+					memcpy(padded_lod_data.ptrw(), new_surface.lods[i].index_data.ptr(), new_surface.lods[i].index_data.size());
+					s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_lod_data, false, requested_storage_flag | rt_blas_flags);
+					s->lods[i].index_buffer_size = padded_lod_data.size();
+				} else {
+					s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data, false, requested_storage_flag | rt_blas_flags);
+					s->lods[i].index_buffer_size = new_surface.lods[i].index_data.size();
+				}
 				s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
 				s->lods[i].edge_length = new_surface.lods[i].edge_length;
 				s->lods[i].index_count = indices;
@@ -1333,6 +1351,7 @@ void MeshStorage::update_mesh_instances() {
 	//process skeletons and blend shapes
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
+	bool preserve_previous_buffer = uses_motion_vectors || (RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled"));
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 
 	while (dirty_mesh_instance_arrays.first()) {
@@ -1348,8 +1367,9 @@ void MeshStorage::update_mesh_instances() {
 
 			mi->surfaces[i].previous_buffer = mi->surfaces[i].current_buffer;
 
-			if (uses_motion_vectors && mi->surfaces[i].last_change) {
-				// Preserve the previous deformation whenever motion vectors are in use.
+			if (preserve_previous_buffer && mi->surfaces[i].last_change) {
+				// Preserve the previous deformation whenever motion vectors or hardware ray tracing are in use
+				// so in-flight BDA reads and earlier viewports never race with in-place skinning writes.
 				uint32_t new_buffer_index = mi->surfaces[i].current_buffer ^ 1;
 
 				if (mi->surfaces[i].uniform_set[new_buffer_index].is_null()) {

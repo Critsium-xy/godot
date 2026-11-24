@@ -500,6 +500,30 @@ RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<Acceler
 	return id;
 }
 
+bool RenderingDevice::acceleration_structure_is_valid(RID p_acceleration_structure) {
+	_THREAD_SAFE_METHOD_
+
+	return acceleration_structure_owner.owns(p_acceleration_structure);
+}
+
+void RenderingDevice::_compute_list_add_tlas_blas_usages(const UniformSet *p_uniform_set) {
+	if (!p_uniform_set || p_uniform_set->acceleration_structures.is_empty()) {
+		return;
+	}
+	for (RID accel_id : p_uniform_set->acceleration_structures) {
+		AccelerationStructure *accel = acceleration_structure_owner.get_or_null(accel_id);
+		if (!accel || accel->type != RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+			continue;
+		}
+		for (RID blas_id : accel->acceleration_structure_dependencies) {
+			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(blas_id);
+			if (blas && blas->draw_tracker != nullptr) {
+				draw_graph.add_compute_list_usage(blas->draw_tracker, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+			}
+		}
+	}
+}
+
 Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
@@ -1501,6 +1525,8 @@ uint64_t RenderingDevice::buffer_get_device_address(RID p_buffer) {
 	Buffer *buffer = _get_buffer_from_owner(p_buffer);
 	ERR_FAIL_NULL_V_MSG(buffer, 0, "Buffer argument is not a valid buffer of any type.");
 	ERR_FAIL_COND_V_MSG(!buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT), 0, "Buffer was not created with device address flag.");
+
+	_check_transfer_worker_buffer(buffer);
 
 	return driver->buffer_get_device_address(buffer->driver_id);
 }
@@ -7062,6 +7088,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 			_uniform_set_update_clears(uniform_set);
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			_compute_list_add_tlas_blas_usages(uniform_set);
 			compute_list.state.sets[i].bound = true;
 		}
 	}
@@ -7199,6 +7226,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 			_uniform_set_update_clears(uniform_set);
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			_compute_list_add_tlas_blas_usages(uniform_set);
 			compute_list.state.sets[i].bound = true;
 		}
 	}

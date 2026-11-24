@@ -152,9 +152,11 @@ private:
 
 	HashMap<RID, CachedMesh *> mesh_blas_cache;
 
+	static constexpr uint32_t DYNAMIC_BLAS_RING_SLOTS = 4;
+
 	struct DynamicSurfaceBLASEntry {
 		struct BufferSlot {
-			RID blas[2];
+			RID blas[DYNAMIC_BLAS_RING_SLOTS];
 			uint32_t active_blas = 0;
 			RID vertex_buffer;
 			RID index_buffer;
@@ -185,6 +187,30 @@ private:
 	HashMap<RID, CachedMaterial> material_cache;
 	uint64_t cached_texture_replace_epoch = 0;
 
+	struct SceneUniformSetKey {
+		RID shader;
+		uint32_t set = 0;
+
+		bool operator==(const SceneUniformSetKey &p_other) const {
+			return shader == p_other.shader && set == p_other.set;
+		}
+	};
+
+	struct SceneUniformSetKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const SceneUniformSetKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.shader.get_id());
+			return hash_fmix32(hash_murmur3_one_32(p_key.set, h));
+		}
+	};
+
+	struct CachedSceneUniformSet {
+		RID uniform_set;
+		uint64_t texture_epoch = 0;
+		RID tlas;
+		RID instance_buffer;
+		RID material_buffer;
+	};
+
 	static constexpr uint32_t FRAME_RING_SLOTS = 3;
 	struct FrameRingSlot {
 		RID tlas;
@@ -193,6 +219,7 @@ private:
 		uint32_t instance_buffer_capacity = 0;
 		RID material_buffer;
 		uint32_t material_buffer_capacity = 0;
+		mutable HashMap<SceneUniformSetKey, CachedSceneUniformSet, SceneUniformSetKeyHasher> uniform_sets;
 	};
 	FrameRingSlot ring_slots[FRAME_RING_SLOTS];
 	uint32_t current_ring_slot = 0;
@@ -202,7 +229,9 @@ private:
 	LocalVector<HWRTInstanceDataGPU> gpu_instances;
 	LocalVector<HWRTMaterialDataGPU> gpu_materials;
 	Vector<RID> bindless_textures;
-	HashMap<RID, int32_t> frame_texture_map;
+	uint64_t bindless_texture_last_used[MAX_BINDLESS_TEXTURES] = {};
+	HashMap<RID, int32_t> persistent_texture_map;
+	uint64_t texture_table_epoch = 1;
 	HashMap<RID, uint32_t> frame_material_map;
 
 	static void _mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker);

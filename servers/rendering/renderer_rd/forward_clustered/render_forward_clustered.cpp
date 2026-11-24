@@ -183,6 +183,13 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_reflections_transparent.warmup_frames = 0;
 	ss_effects_data.rt_reflections_transparent_active = false;
 	ss_effects_data.prev_rt_refl_selection_hash = 0;
+	ss_effects_data.rt_ao.history_valid = false;
+	ss_effects_data.rt_ao.warmup_frames = 0;
+	ss_effects_data.rt_ao_active = false;
+	ss_effects_data.rt_gi.history_valid = false;
+	ss_effects_data.rt_gi.warmup_frames = 0;
+	ss_effects_data.rt_gi.free_reservoirs();
+	ss_effects_data.rt_gi_active = false;
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
@@ -196,6 +203,9 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		render_buffers->clear_context(RB_SCOPE_RT_SHADOWS);
 		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS);
 		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT);
+		render_buffers->clear_context(RB_SCOPE_RT_AO);
+		render_buffers->clear_context(RB_SCOPE_RT_GI);
+		render_buffers->clear_context(RB_SCOPE_HWRT_DEBUG);
 	}
 
 	if (cluster_builder) {
@@ -6495,6 +6505,10 @@ void RenderForwardClustered::_geometry_instance_dependency_changed(Dependency::D
 void RenderForwardClustered::_geometry_instance_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker) {
 	static_cast<RenderGeometryInstance *>(p_tracker->userdata)->_mark_dirty();
 	static_cast<GeometryInstanceForwardClustered *>(p_tracker->userdata)->data->dirty_dependencies = true;
+}
+
+bool RenderForwardClustered::is_raytracing_supported() const {
+	return RendererRD::HWRTScene::is_supported();
 }
 
 RenderGeometryInstance *RenderForwardClustered::geometry_instance_create(RID p_base) {

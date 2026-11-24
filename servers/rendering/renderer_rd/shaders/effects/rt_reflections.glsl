@@ -271,7 +271,9 @@ vec3 shade_reflected_hit(
 		vec3 brdf = diffuse_color * (1.0 / RT_PI);
 
 		// Compact GGX specular term
-		vec3 h = normalize(view_dir + light_dir);
+		vec3 h_raw = view_dir + light_dir;
+		float h_len_sq = dot(h_raw, h_raw);
+		vec3 h = (h_len_sq > 1e-12) ? (h_raw * inversesqrt(h_len_sq)) : hit_normal;
 		float ndoth = max(dot(hit_normal, h), 0.0);
 		float vdoth = max(dot(view_dir, h), 0.0);
 		float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -285,6 +287,9 @@ vec3 shade_reflected_hit(
 		total += brdf * l.color_range.rgb * (ndotl * atten * shadow);
 	}
 
+	if (any(isnan(total)) || any(isinf(total))) {
+		return vec3(0.0);
+	}
 	// Clamp extreme HDR spikes for numerical stability in downstream denoising.
 	return min(max(total, vec3(0.0)), vec3(64.0));
 }

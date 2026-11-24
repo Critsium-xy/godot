@@ -6,6 +6,15 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+	float len_sq = dot(v, v);
+	return (len_sq > 1e-12) ? (v * inversesqrt(len_sq)) : fallback;
+}
+
+vec3 decode_view_normal(vec3 raw) {
+	return safe_normalize(raw * 2.0 - 1.0, vec3(0.0, 0.0, 1.0));
+}
+
 #ifdef MODE_TEMPORAL
 
 layout(set = 0, binding = 0) uniform sampler2D current_shadow;
@@ -60,8 +69,8 @@ void main() {
 	vec2 inv_size = 1.0 / vec2(params.screen_size);
 	vec2 uv = (vec2(pixel_pos) + 0.5) * inv_size;
 	vec3 cur_view_pos = reconstruct_view_pos(uv, depth);
-	vec3 cur_view_normal = normalize(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz * 2.0 - 1.0);
-	vec3 cur_world_normal = normalize(mat3(params.cam_transform) * cur_view_normal);
+	vec3 cur_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz);
+	vec3 cur_world_normal = safe_normalize(mat3(params.cam_transform) * cur_view_normal, vec3(0.0, 1.0, 0.0));
 
 	// 5x5 geometry-aware bilateral neighborhood moment estimation on current 1 SPP sample.
 	// Using 25 geometry-filtered taps eliminates the frame-to-frame box jitter that plagues 3x3 clamping at 1 SPP.
@@ -83,7 +92,7 @@ void main() {
 			if (s_depth <= 0.0) {
 				continue;
 			}
-			vec3 s_view_normal = normalize(texelFetch(normal_roughness_buffer, p, 0).xyz * 2.0 - 1.0);
+			vec3 s_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, p, 0).xyz);
 			float n_dot = dot(cur_view_normal, s_view_normal);
 			if (n_dot < 0.85) {
 				continue;
@@ -169,6 +178,14 @@ void main() {
 	float spatial_weight = clamp((8.0 - accum_count) / 7.0, 0.25, 1.0);
 	float out_variance = max(temporal_var, spatial_var * spatial_weight);
 
+	if (any(isnan(result)) || any(isinf(result))) {
+		result = clamp(cur.rgb, vec3(0.0), vec3(1.0));
+	}
+	if (any(isnan(moments)) || any(isinf(moments)) || isnan(out_variance) || isinf(out_variance)) {
+		moments = vec2(cur_lum, cur_lum * cur_lum);
+		out_variance = 0.04;
+	}
+
 	imageStore(output_history, pixel_pos, vec4(result, accum_count));
 	imageStore(output_moments, pixel_pos, vec4(moments.x, moments.y, 0.0, 0.0));
 	imageStore(output_atrous_seed, pixel_pos, vec4(result, out_variance));
@@ -205,8 +222,8 @@ void main() {
 
 	vec4 v = params.inv_projection * vec4(0.0, 0.0, depth, 1.0);
 	float lin_z = abs(v.z / v.w);
-	vec3 view_n = normalize(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz * 2.0 - 1.0);
-	vec3 world_n = normalize(mat3(params.cam_transform) * view_n);
+	vec3 view_n = decode_view_normal(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz);
+	vec3 world_n = safe_normalize(mat3(params.cam_transform) * view_n, vec3(0.0, 1.0, 0.0));
 	imageStore(output_normal_depth, pixel_pos, vec4(world_n, lin_z));
 }
 
@@ -265,7 +282,7 @@ void main() {
 
 	vec2 inv_size = 1.0 / vec2(params.screen_size);
 	vec3 center_pos = reconstruct_view_pos((vec2(pixel_pos) + 0.5) * inv_size, center_depth);
-	vec3 center_n = normalize(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz * 2.0 - 1.0);
+	vec3 center_n = decode_view_normal(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.01);
 	float phi_c = params.phi_color * sqrt(max(filtered_var, 0.0)) + 0.015;
@@ -292,7 +309,7 @@ void main() {
 			}
 
 			vec3 sample_pos = reconstruct_view_pos((vec2(p) + 0.5) * inv_size, sample_depth);
-			vec3 sample_n = normalize(texelFetch(normal_roughness_buffer, p, 0).xyz * 2.0 - 1.0);
+			vec3 sample_n = decode_view_normal(texelFetch(normal_roughness_buffer, p, 0).xyz);
 			vec4 sample_c = texelFetch(input_shadow, p, 0);
 
 			// Point-to-plane distance weight: stays 1.0 across grazing flat floors/walls, drops sharply at object silhouettes.
