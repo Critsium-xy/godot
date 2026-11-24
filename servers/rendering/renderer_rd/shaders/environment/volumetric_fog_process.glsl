@@ -306,12 +306,16 @@ float vfog_get_shadow_opacity(float shadow_opacity, uint rt_shadow_index) {
 }
 
 vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored, uint max_bounces) {
+	if (t_max <= 0.002) {
+		return vec3(1.0);
+	}
 	vec3 transmittance = vec3(1.0);
 	uint translucent_hits = 0u;
 	uint cull_mask = allow_colored ? HWRT_MASK_ALL_SHADOW : HWRT_MASK_OPAQUE_SHADOW;
+	uint ray_flags = allow_colored ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, cull_mask, origin, 0.002, dir, t_max);
+	rayQueryInitializeEXT(rq, hwrt_tlas, ray_flags, cull_mask, origin, 0.002, dir, t_max);
 
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -613,7 +617,7 @@ void main() {
 							if (omni_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * (light_pos - view_pos);
 								float rt_dist = length(to_light_world);
-								vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								vec3 rt_vis = (rt_dist > 0.007) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, rt_dist - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								shadow_attenuation = mix(vec3(1.0 - omni_shadow_opacity), vec3(1.0), rt_vis);
 							} else
 #endif
@@ -702,7 +706,7 @@ void main() {
 							if (spot_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
 								float rt_dist = length(to_light_world);
-								vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								vec3 rt_vis = (rt_dist > 0.007) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, rt_dist - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								shadow_attenuation = mix(vec3(1.0 - spot_shadow_opacity), vec3(1.0), rt_vis);
 							} else
 #endif
@@ -814,7 +818,7 @@ void main() {
 								if (area_lights.data[light_index].rt_shadow_index != 0xFFFFFFFFu) {
 									vec3 to_light_world = mat3(params.cam_rotation) * light_rel_vec;
 									float rt_dist = length(to_light_world);
-									vec3 rt_vis = (rt_dist > 0.005) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, max(rt_dist - 0.005, 0.001), rt_allow_colored, rt_max_bounces) : vec3(1.0);
+									vec3 rt_vis = (rt_dist > 0.007) ? vfog_trace_rt_shadow(rt_world_pos, to_light_world / rt_dist, rt_dist - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 									shadow_attenuation = mix(vec3(1.0 - area_shadow_opacity), vec3(1.0), rt_vis);
 								} else
 #endif

@@ -360,6 +360,9 @@ SceneShaderRaytracing::~SceneShaderRaytracing() {
 }
 
 void SceneShaderRaytracing::invalidate_pipeline_bundles() {
+	// Wait for any in-flight worker referencing bundle shaders before freeing RIDs.
+	_join_lane_for_shutdown();
+
 	// Bundles own HG + base_shader RIDs; free_rid is deferred-safe for in-flight frames.
 	for (KeyValue<uint32_t, PipelineBundle> &kv : pipeline_bundles) {
 		PipelineBundle &b = kv.value;
@@ -405,6 +408,7 @@ struct SceneShaderRaytracing::PipelineBuildTask {
 	LocalVector<SlotInput> slots;
 
 	LocalVector<RID> new_per_hg_shaders;
+	LocalVector<RID> created_per_hg_shaders; // Newly created by worker; freed on render thread on failure/shutdown.
 	LocalVector<bool> new_ready_mask;
 	RID new_pipeline;
 	bool failed = false;
@@ -676,7 +680,8 @@ uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_e
 		flags |= RT_FLAG_FOG_ENABLED;
 	}
 
-	if (GLOBAL_GET("rendering/pathtracing/use_shader_execution_reordering")) {
+	if (GLOBAL_GET("rendering/pathtracing/use_shader_execution_reordering") &&
+			RD::get_singleton() && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_INVOCATION_REORDER)) {
 		flags |= RT_FLAG_SER_ENABLED;
 	}
 
@@ -1060,14 +1065,10 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	p_task->new_per_hg_shaders.resize(n);
 	p_task->new_ready_mask.resize(n);
 
-	LocalVector<RID> created_here;
-	auto cleanup_created = [&]() {
-		for (const RID &r : created_here) {
-			if (r.is_valid()) {
-				RD::get_singleton()->free_rid(r);
-			}
-		}
-		created_here.clear();
+	// Do NOT call RD::free_rid() on the worker thread (enforces render-thread guard).
+	// Retain created RIDs on p_task->created_per_hg_shaders so the render thread frees them
+	// on failure, abort, or shutdown.
+	auto mark_aborted_slots = [&]() {
 		for (uint32_t i = 0; i < n; i++) {
 			if (p_task->slots[i].existing_per_hg_shader.is_null()) {
 				p_task->new_per_hg_shaders[i] = RID();
@@ -1083,7 +1084,7 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 	String error;
 	for (uint32_t i = 1; i < n; i++) {
 		if (check_abort()) {
-			cleanup_created();
+			mark_aborted_slots();
 			p_task->failed = true;
 			finish();
 			return;
@@ -1183,11 +1184,11 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 		}
 		p_task->new_per_hg_shaders[i] = rid;
 		p_task->new_ready_mask[i] = true;
-		created_here.push_back(rid);
+		p_task->created_per_hg_shaders.push_back(rid);
 	}
 
 	if (check_abort()) {
-		cleanup_created();
+		mark_aborted_slots();
 		p_task->failed = true;
 		finish();
 		return;
@@ -1227,7 +1228,7 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 			{ hit_groups.ptr(), (uint64_t)hit_groups.size() },
 			RT_MAX_RECURSION_DEPTH);
 	if (new_pipeline.is_null()) {
-		cleanup_created();
+		mark_aborted_slots();
 		p_task->failed = true;
 		p_task->error = "raytracing_pipeline_create returned null";
 		finish();
@@ -1238,24 +1239,29 @@ void SceneShaderRaytracing::_build_pipeline_worker(PipelineBuildTask *p_task) {
 }
 
 void SceneShaderRaytracing::_finalize_pipeline_build(PipelineBuildTask *p_task) {
-	HashMap<uint32_t, PipelineBundle>::Iterator bit = pipeline_bundles.find(p_task->rt_flags);
-	if (bit == pipeline_bundles.end()) {
-		for (uint32_t i = 0; i < p_task->slots.size(); i++) {
-			if (p_task->slots[i].existing_per_hg_shader.is_null() &&
-					i < p_task->new_per_hg_shaders.size() &&
-					p_task->new_per_hg_shaders[i].is_valid()) {
-				RD::get_singleton()->free_rid(p_task->new_per_hg_shaders[i]);
+	auto free_task_created_rids = [](PipelineBuildTask *t) {
+		for (const RID &r : t->created_per_hg_shaders) {
+			if (r.is_valid()) {
+				RD::get_singleton()->free_rid(r);
 			}
 		}
-		if (p_task->new_pipeline.is_valid()) {
-			RD::get_singleton()->free_rid(p_task->new_pipeline);
+		t->created_per_hg_shaders.clear();
+		if (t->new_pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(t->new_pipeline);
+			t->new_pipeline = RID();
 		}
+	};
+
+	HashMap<uint32_t, PipelineBundle>::Iterator bit = pipeline_bundles.find(p_task->rt_flags);
+	if (bit == pipeline_bundles.end()) {
+		free_task_created_rids(p_task);
 		return;
 	}
 	PipelineBundle &bundle = bit->value;
 	_bundle_resize_for_slots(bundle);
 
 	if (p_task->failed) {
+		free_task_created_rids(p_task);
 		WARN_PRINT(vformat("RT: pipeline rebuild failed for variant 0x%x: %s",
 				p_task->rt_flags, p_task->error));
 		return;
@@ -1428,6 +1434,11 @@ void SceneShaderRaytracing::_join_lane_for_shutdown() {
 		}
 		if (current->new_pipeline.is_valid()) {
 			RD::get_singleton()->free_rid(current->new_pipeline);
+		}
+		for (const RID &r : current->created_per_hg_shaders) {
+			if (r.is_valid()) {
+				RD::get_singleton()->free_rid(r);
+			}
 		}
 		memdelete(current);
 	}

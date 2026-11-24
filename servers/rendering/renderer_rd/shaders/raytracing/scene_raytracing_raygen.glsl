@@ -21,7 +21,7 @@
 #define RT_STAGE_RAYGEN 1
 #include "raytracing_common_inc.glsl"
 
-layout(set = 0, binding = 0, rgba32f) uniform image2D image;
+layout(set = 0, binding = 0, rgba16f) uniform image2D image;
 layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas;
 
 layout(location = 0) rayPayloadEXT PathPayload payload;
@@ -93,7 +93,9 @@ void main() {
 			ray_dir = ps.next_ray_dir;
 		}
 
-		total_radiance += ps.radiance;
+		if (!any(isnan(ps.radiance)) && !any(isinf(ps.radiance))) {
+			total_radiance += max(ps.radiance, vec3(0.0));
+		}
 	}
 
 	vec3 final_radiance = total_radiance / float(samples_per_pixel);

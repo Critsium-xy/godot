@@ -75,7 +75,7 @@ vec2 fetch_uv(in GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) {
 
 	uint stride_words = geom.attribute_stride >> 2;
 	uint uv_word_off = geom.uv_byte_offset >> 2;
-	bool compressed = (geom.flags & FLAG_COMPRESSED) != 0u;
+	bool compressed = (geom.flags & FLAG_ATTR_COMPRESSED) != 0u;
 
 	vec2 uv0, uv1, uv2;
 

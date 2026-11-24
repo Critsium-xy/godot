@@ -74,10 +74,17 @@ PathState path_unpack(PathPayload p) {
 	return s;
 }
 
-void path_pack(inout PathPayload p, PathState s) {
+vec3 rt_sanitize_fp16(vec3 v) {
 	const float FP16_MAX = 65504.0;
-	vec3 r = clamp(s.radiance, vec3(0.0), vec3(FP16_MAX));
-	vec3 t = clamp(s.throughput, vec3(0.0), vec3(FP16_MAX));
+	return vec3(
+			(isnan(v.x) || isinf(v.x)) ? 0.0 : clamp(v.x, 0.0, FP16_MAX),
+			(isnan(v.y) || isinf(v.y)) ? 0.0 : clamp(v.y, 0.0, FP16_MAX),
+			(isnan(v.z) || isinf(v.z)) ? 0.0 : clamp(v.z, 0.0, FP16_MAX));
+}
+
+void path_pack(inout PathPayload p, PathState s) {
+	vec3 r = rt_sanitize_fp16(s.radiance);
+	vec3 t = rt_sanitize_fp16(s.throughput);
 	p.packed_rt[0] = packHalf2x16(vec2(r.r, r.g));
 	p.packed_rt[1] = packHalf2x16(vec2(r.b, t.r));
 	p.packed_rt[2] = packHalf2x16(vec2(t.g, t.b));
@@ -146,6 +153,8 @@ const uint FLAG_COMPRESSED = 1u;
 const uint FLAG_PROCEDURAL = 2u;
 // Set when the BLAS uses a per-frame-deformed vertex buffer.
 const uint FLAG_DEFORMED = 4u;
+// Set when the attribute buffer stores compressed UNORM16 UVs (independent of position compression).
+const uint FLAG_ATTR_COMPRESSED = 8u;
 
 // ============================================================================
 // RANDOM NUMBER GENERATION - PCG (Permuted Congruential Generator)

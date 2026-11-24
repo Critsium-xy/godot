@@ -173,6 +173,8 @@ enum {
 	RT_GEOM_FLAG_PROCEDURAL = 2u,
 	// Set when the BLAS uses a per-frame-deformed vertex buffer.
 	RT_GEOM_FLAG_DEFORMED = 4u,
+	// Set when the attribute buffer stores compressed UNORM16 UVs (independent of position compression).
+	RT_GEOM_FLAG_ATTR_COMPRESSED = 8u,
 };
 
 /// Per-instance state for procedural RT geometry. Heap-allocated, only exists for procedural instances.

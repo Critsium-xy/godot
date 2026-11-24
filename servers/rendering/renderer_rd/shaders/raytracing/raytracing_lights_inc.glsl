@@ -189,12 +189,16 @@ bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_b
 /// Uses SkipClosestHitShader so only any_hit (alpha test) and miss are invoked.
 /// TerminateOnFirstHit causes early exit on first confirmed opaque hit.
 bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout uint rng_state) {
+	float t_max = max_dist - 0.001;
+	if (t_max <= 0.001) {
+		return true;
+	}
 #ifdef USE_RAY_QUERY_SHADOWS
 	// Ray queries are significantly faster, but can not handle complex alpha materials
 	rayQueryEXT shadow_rq;
 	rayQueryInitializeEXT(shadow_rq, tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT,
-			0xFF, origin, 0.001, direction, max_dist - 0.001);
+			0xFF, origin, 0.001, direction, t_max);
 
 	while (rayQueryProceedEXT(shadow_rq)) {
 		if (rayQueryGetIntersectionTypeEXT(shadow_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -215,7 +219,7 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 	hitObjectTraceRayEXT(hitObject, tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
 			0xFF, 0, 0, 0,
-			origin, 0.001, direction, max_dist - 0.001, 0);
+			origin, 0.001, direction, t_max, 0);
 
 	return !(hitObjectIsHitEXT(hitObject));
 #else
@@ -237,7 +241,7 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 	traceRayEXT(tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
 			0xFF, 0, 0, 0,
-			origin, 0.001, direction, max_dist - 0.001, 0);
+			origin, 0.001, direction, t_max, 0);
 
 	// Unpack to check visibility (miss shader packs radiance = 1.0).
 	shadow_ps = path_unpack(payload);

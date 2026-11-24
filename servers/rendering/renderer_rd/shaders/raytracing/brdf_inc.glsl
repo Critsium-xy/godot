@@ -863,12 +863,12 @@ float specularSampleWeightBeckmannWalter(float alpha, float alphaSquared, float 
 }
 
 // Multiple scattering compensation approximations for GGX
-// Ems = (1-Ess) / Ess
+// Ems = (1-Ess) / Ess (largest at grazing angles NdV -> 0, smallest at normal incidence NdV -> 1).
 float evalEmsApprox(float r2, float NdV) {
 	float r4 = r2 * r2;
 	float nv0 = 0.2 * r2;
 	float nv1 = 0.32 * r2 + 1.94 * r4;
-	return lerp(nv0, nv1, NdV);
+	return lerp(nv1, nv0, saturate(NdV));
 }
 
 float3 evalMultiScatterApproximation(float alpha, float NdV, float3 F0) {
@@ -919,11 +919,16 @@ float3 evalMicrofacet(const BrdfData data) {
 	float D = Microfacet_D(max(0.00001f, data.alphaSquared), data.NdotH);
 	float G2 = Smith_G2(data.alpha, data.alphaSquared, data.NdotL, data.NdotV);
 	//float3 F = evalFresnel(data.specularF0, shadowedF90(data.specularF0), data.VdotH); //< Unused, F is precomputed already
+#if MICROFACET_DISTRIBUTION == GGX
+	float3 ms = evalMultiScatterApproximation(data.alpha, data.NdotV, data.specularF0);
+#else
+	float3 ms = float3(1.0f, 1.0f, 1.0f);
+#endif
 
 #if G2_DIVIDED_BY_DENOMINATOR
-	return data.F * (G2 * D * data.NdotL);
+	return ms * data.F * (G2 * D * data.NdotL);
 #else
-	return ((data.F * G2 * D) / (4.0f * data.NdotL * data.NdotV)) * data.NdotL;
+	return ms * ((data.F * G2 * D) / (4.0f * data.NdotL * data.NdotV)) * data.NdotL;
 #endif
 }
 
@@ -954,11 +959,19 @@ float3 evalMicrofacet(const BrdfData data) {
 float3 clampShadingNormal(float3 shading_n, float3 geometry_n, float3 V, float threshold) {
 #if RT_SHADING_NORMAL_CLAMP_ENABLED
 	float NdotV_geo = dot(geometry_n, V);
-	if (NdotV_geo >= threshold) {
-		return shading_n;
+	float3 clamped_n = shading_n;
+	if (NdotV_geo < threshold) {
+		float t = max(0.0f, NdotV_geo) * rcp(max(0.0001f, threshold));
+		clamped_n = normalize(lerp(geometry_n, shading_n, t));
 	}
-	float t = max(0.0f, NdotV_geo) * rcp(max(0.0001f, threshold));
-	return normalize(lerp(geometry_n, shading_n, t));
+	// Ensure the resulting shading normal never faces away from V (prevents VNDF NaNs and 1/NdotV fireflies).
+	float NdotV_sh = dot(clamped_n, V);
+	if (NdotV_sh <= 0.01f && NdotV_geo > 0.01f) {
+		float denom = max(NdotV_geo - NdotV_sh, 0.0001f);
+		float blend_to_geo = saturate((0.02f - NdotV_sh) / denom);
+		clamped_n = normalize(lerp(clamped_n, geometry_n, blend_to_geo));
+	}
+	return clamped_n;
 #else
 	return shading_n;
 #endif
@@ -1021,7 +1034,9 @@ BrdfData prepareBRDFData(float3 N, float3 L, float3 V, MaterialProperties materi
 	// Evaluate VNHL vectors
 	data.V = V;
 	data.N = N;
-	data.H = normalize(L + V);
+	float3 h_sum = L + V;
+	float h_len_sq = dot(h_sum, h_sum);
+	data.H = (h_len_sq > 1e-12f) ? normalize(h_sum) : N;
 	data.L = L;
 
 	float NdotL = dot(N, L);
@@ -1081,8 +1096,8 @@ void evalCombinedBRDFSeparate(float3 N, float3 L, float3 V, MaterialProperties m
 	outSpecular = float3(0.0f, 0.0f, 0.0f);
 	// Prepare data needed for BRDF evaluation (uses shading normal N for all BRDF math).
 	const BrdfData data = prepareBRDFData(N, L, V, material);
-	// Ignore L rays "below" the hemisphere
-	if (data.Lbackfacing) {
+	// Ignore V and L rays "below" the hemisphere
+	if (data.Vbackfacing || data.Lbackfacing) {
 		return;
 	}
 
@@ -1105,6 +1120,10 @@ bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNor
 	// (local space is oriented so that its positive Z axis points along the shading normal)
 	float4 qRotationToZ = getRotationToZAxis(shadingNormal);
 	float3 Vlocal = rotatePoint(qRotationToZ, V);
+	if (Vlocal.z <= 0.0f) {
+		sampleWeight = float3(0.0f, 0.0f, 0.0f);
+		return false;
+	}
 	const float3 Nlocal = float3(0.0f, 0.0f, 1.0f);
 
 	float3 rayDirectionLocal = float3(0.0f, 0.0f, 0.0f);
@@ -1118,8 +1137,8 @@ bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNor
 		sampleWeight = data.diffuseReflectance * diffuseTerm(data);
 
 #if COMBINE_BRDFS_WITH_FRESNEL
-		// Sample a half-vector of specular BRDF. Note that we're reusing random variable 'u' here, but correctly it should be an new independent random number
-		float3 Hspecular = sampleSpecularHalfVector(Vlocal, float2(data.alpha, data.alpha), u);
+		// Sample a half-vector of specular BRDF. Guard alpha == 0 to avoid VNDF 0/0 NaNs.
+		float3 Hspecular = (data.alpha == 0.0f) ? Nlocal : sampleSpecularHalfVector(Vlocal, float2(data.alpha, data.alpha), u);
 
 		// Clamp HdotL to small value to prevent numerical instability. Assume that rays incident from below the hemisphere have been filtered
 		float VdotH = max(0.00001f, min(1.0f, dot(Vlocal, Hspecular)));
@@ -1136,8 +1155,9 @@ bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNor
 	// direction in 'rayDirection' (e.g. for below-hemisphere mirroring).
 	rayDirection = normalize(rotatePoint(invertRotation(qRotationToZ), rayDirectionLocal));
 
-	// Prevent tracing direction with no contribution
-	if (luminance(sampleWeight) == 0.0f) {
+	// Prevent tracing direction with no contribution or NaN/Inf weights
+	if (any(isnan(sampleWeight)) || any(isinf(sampleWeight)) || luminance(sampleWeight) <= 0.0f) {
+		sampleWeight = float3(0.0f, 0.0f, 0.0f);
 		return false;
 	}
 

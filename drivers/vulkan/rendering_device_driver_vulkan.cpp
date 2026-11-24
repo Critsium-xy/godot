@@ -599,6 +599,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
@@ -940,6 +941,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceVulkanMemoryModelFeatures memory_model_features = {};
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features = {};
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
+		VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT raytracing_invocation_reorder_features = {};
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
 		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
@@ -1025,6 +1027,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			raytracing_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 			raytracing_pipeline_features.pNext = next_features;
 			next_features = &raytracing_pipeline_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) {
+			raytracing_invocation_reorder_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT;
+			raytracing_invocation_reorder_features.pNext = next_features;
+			next_features = &raytracing_invocation_reorder_features;
 		}
 
 		if (enabled_device_extension_names.has(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME)) {
@@ -1147,6 +1155,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		if (enabled_device_extension_names.has(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
 			raytracing_capabilities.raytracing_pipeline_support = raytracing_pipeline_features.rayTracingPipeline;
 			raytracing_capabilities.validation = raytracing_validation_features.rayTracingValidation;
+		}
+
+		if (enabled_device_extension_names.has(VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) {
+			raytracing_capabilities.invocation_reorder_support = raytracing_invocation_reorder_features.rayTracingInvocationReorder;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
@@ -1510,6 +1522,14 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		raytracing_pipeline_features.pNext = create_info_next;
 		raytracing_pipeline_features.rayTracingPipeline = raytracing_capabilities.raytracing_pipeline_support;
 		create_info_next = &raytracing_pipeline_features;
+	}
+
+	VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT raytracing_invocation_reorder_features = {};
+	if (raytracing_capabilities.invocation_reorder_support) {
+		raytracing_invocation_reorder_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT;
+		raytracing_invocation_reorder_features.pNext = create_info_next;
+		raytracing_invocation_reorder_features.rayTracingInvocationReorder = VK_TRUE;
+		create_info_next = &raytracing_invocation_reorder_features;
 	}
 
 	VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
@@ -4440,11 +4460,13 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 				} break;
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-					layout_binding.descriptorCount = uniform.unbounded ? VK_UNBOUNDED_DESCRIPTOR_COUNT : uniform.length;
+					uint32_t max_unbounded = MIN(VK_UNBOUNDED_DESCRIPTOR_COUNT, MIN(physical_device_properties.limits.maxPerStageDescriptorSampledImages, physical_device_properties.limits.maxDescriptorSetSampledImages));
+					layout_binding.descriptorCount = uniform.unbounded ? MAX(1u, max_unbounded) : uniform.length;
 				} break;
 				case UNIFORM_TYPE_TEXTURE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-					layout_binding.descriptorCount = uniform.unbounded ? VK_UNBOUNDED_DESCRIPTOR_COUNT : uniform.length;
+					uint32_t max_unbounded = MIN(VK_UNBOUNDED_DESCRIPTOR_COUNT, MIN(physical_device_properties.limits.maxPerStageDescriptorSampledImages, physical_device_properties.limits.maxDescriptorSetSampledImages));
+					layout_binding.descriptorCount = uniform.unbounded ? MAX(1u, max_unbounded) : uniform.length;
 				} break;
 				case UNIFORM_TYPE_IMAGE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -4608,7 +4630,9 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 				}
 			}
 
-			const bool use_binding_flags = has_unbounded && descriptor_indexing_capabilities.descriptor_binding_partially_bound;
+			const bool use_binding_flags = has_unbounded &&
+					descriptor_indexing_capabilities.descriptor_binding_partially_bound &&
+					descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count;
 			LocalVector<VkDescriptorBindingFlags> binding_flags;
 			VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags_info = {};
 			if (use_binding_flags) {
@@ -4861,6 +4885,14 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 
 	// Immutable samplers will be skipped so we need to track the number of vk_writes used.
 	VkWriteDescriptorSet *vk_writes = ALLOCA_ARRAY(VkWriteDescriptorSet, p_uniforms.size());
+	// Heap backing for large bindless arrays (> 64 descriptors) to avoid stack overflow via alloca.
+	List<LocalVector<VkDescriptorImageInfo>> heap_img_infos;
+	auto alloc_heap_img_infos = [&](uint32_t p_count) -> VkDescriptorImageInfo * {
+		heap_img_infos.push_back(LocalVector<VkDescriptorImageInfo>());
+		LocalVector<VkDescriptorImageInfo> &vec = heap_img_infos.back()->get();
+		vec.resize(p_count);
+		return vec.ptr();
+	};
 	uint32_t writes_amount = 0;
 	uint32_t variable_descriptor_count = 0;
 	for (uint32_t i = 0; i < p_uniforms.size(); i++) {
@@ -4879,7 +4911,12 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 				if (uniform.immutable_sampler && immutable_samplers_enabled) {
 					add_write = false;
 				} else {
-					VkDescriptorImageInfo *vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+					VkDescriptorImageInfo *vk_img_infos = nullptr;
+					if (num_descriptors <= 64) {
+						vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+					} else {
+						vk_img_infos = alloc_heap_img_infos(num_descriptors);
+					}
 
 					for (uint32_t j = 0; j < num_descriptors; j++) {
 						vk_img_infos[j] = {};
@@ -4894,7 +4931,12 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 			} break;
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
 				num_descriptors = uniform.ids.size() / 2;
-				VkDescriptorImageInfo *vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				VkDescriptorImageInfo *vk_img_infos = nullptr;
+				if (num_descriptors <= 64) {
+					vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				} else {
+					vk_img_infos = alloc_heap_img_infos(num_descriptors);
+				}
 
 				for (uint32_t j = 0; j < num_descriptors; j++) {
 #ifdef DEBUG_ENABLED
@@ -4913,7 +4955,12 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 			} break;
 			case UNIFORM_TYPE_TEXTURE: {
 				num_descriptors = uniform.ids.size();
-				VkDescriptorImageInfo *vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				VkDescriptorImageInfo *vk_img_infos = nullptr;
+				if (num_descriptors <= 64) {
+					vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				} else {
+					vk_img_infos = alloc_heap_img_infos(num_descriptors);
+				}
 
 				for (uint32_t j = 0; j < num_descriptors; j++) {
 #ifdef DEBUG_ENABLED
@@ -4931,7 +4978,12 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 			} break;
 			case UNIFORM_TYPE_IMAGE: {
 				num_descriptors = uniform.ids.size();
-				VkDescriptorImageInfo *vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				VkDescriptorImageInfo *vk_img_infos = nullptr;
+				if (num_descriptors <= 64) {
+					vk_img_infos = ALLOCA_ARRAY(VkDescriptorImageInfo, num_descriptors);
+				} else {
+					vk_img_infos = alloc_heap_img_infos(num_descriptors);
+				}
 
 				for (uint32_t j = 0; j < num_descriptors; j++) {
 #ifdef DEBUG_ENABLED
@@ -5088,7 +5140,7 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 			writes_amount++;
 		}
 
-		ERR_FAIL_COND_V_MSG(pool_key.uniform_type[uniform.type] == MAX_UNIFORM_POOL_ELEMENT, UniformSetID(), "Uniform set reached the limit of bindings for the same type (" + itos(MAX_UNIFORM_POOL_ELEMENT) + ").");
+		ERR_FAIL_COND_V_MSG(num_descriptors > MAX_UNIFORM_POOL_ELEMENT - pool_key.uniform_type[uniform.type], UniformSetID(), "Uniform set reached the limit of bindings for the same type (" + itos(MAX_UNIFORM_POOL_ELEMENT) + ").");
 		pool_key.uniform_type[uniform.type] += num_descriptors;
 	}
 
@@ -7688,6 +7740,15 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 		case SUPPORTS_RAYTRACING_PIPELINE: {
 #if VULKAN_RAYTRACING_ENABLED
 			return acceleration_structure_capabilities.acceleration_structure_support && raytracing_capabilities.raytracing_pipeline_support;
+#else
+			return false;
+#endif
+		}
+		case SUPPORTS_RAYTRACING_INVOCATION_REORDER: {
+#if VULKAN_RAYTRACING_ENABLED
+			return acceleration_structure_capabilities.acceleration_structure_support &&
+					raytracing_capabilities.raytracing_pipeline_support &&
+					raytracing_capabilities.invocation_reorder_support;
 #else
 			return false;
 #endif

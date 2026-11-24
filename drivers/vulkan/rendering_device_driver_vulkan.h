@@ -102,6 +102,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 
 	struct RaytracingCapabilities {
 		bool raytracing_pipeline_support = false;
+		bool invocation_reorder_support = false;
 		uint32_t shader_group_handle_size = 0;
 		uint32_t shader_group_handle_alignment = 0;
 		uint32_t shader_group_handle_size_aligned = 0;
@@ -532,10 +533,10 @@ public:
 	// is used as the key.
 
 private:
-	static const uint32_t MAX_UNIFORM_POOL_ELEMENT = 65535;
+	static const uint32_t MAX_UNIFORM_POOL_ELEMENT = 1048576;
 
 	struct DescriptorSetPoolKey {
-		uint16_t uniform_type[UNIFORM_TYPE_MAX] = {};
+		uint32_t uniform_type[UNIFORM_TYPE_MAX] = {};
 
 		bool operator<(const DescriptorSetPoolKey &p_other) const {
 			return memcmp(uniform_type, p_other.uniform_type, sizeof(uniform_type)) < 0;

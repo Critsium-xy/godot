@@ -830,7 +830,8 @@ static void _fill_surface_geometry_data(
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 	uint64_t surface_format = mesh_storage->mesh_surface_get_format(p_mesh_surface);
-	bool compressed = (surface_format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && !p_force_uncompressed;
+	bool attr_compressed = (surface_format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
+	bool compressed = attr_compressed && !p_force_uncompressed;
 	bool is_2d = surface_format & RSE::ARRAY_FLAG_USE_2D_VERTICES;
 
 	r_surf_data->is_compressed = compressed;
@@ -909,7 +910,7 @@ static void _fill_surface_geometry_data(
 	}
 	geom.normal_stride = normal_stride;
 	geom.tangent_stride = tangent_stride;
-	geom.flags = compressed ? RT_GEOM_FLAG_COMPRESSED : 0;
+	geom.flags = (compressed ? RT_GEOM_FLAG_COMPRESSED : 0u) | (attr_compressed ? RT_GEOM_FLAG_ATTR_COMPRESSED : 0u);
 
 	if (compressed) {
 		AABB surface_aabb = mesh_storage->mesh_surface_get_aabb(p_mesh_surface);
@@ -939,10 +940,10 @@ static void _fill_surface_geometry_data(
 	}
 	if (surface_format & RSE::ARRAY_FORMAT_TEX_UV) {
 		geom.uv_byte_offset = attrib_offset;
-		attrib_offset += compressed ? sizeof(uint16_t) * 2 : sizeof(float) * 2;
+		attrib_offset += attr_compressed ? sizeof(uint16_t) * 2 : sizeof(float) * 2;
 	}
 	if (surface_format & RSE::ARRAY_FORMAT_TEX_UV2) {
-		attrib_offset += compressed ? sizeof(uint16_t) * 2 : sizeof(float) * 2;
+		attrib_offset += attr_compressed ? sizeof(uint16_t) * 2 : sizeof(float) * 2;
 	}
 	for (int ci = 0; ci < RSE::ARRAY_CUSTOM_COUNT; ci++) {
 		const uint32_t fmt_shift[RSE::ARRAY_CUSTOM_COUNT] = { RSE::ARRAY_FORMAT_CUSTOM0_SHIFT, RSE::ARRAY_FORMAT_CUSTOM1_SHIFT, RSE::ARRAY_FORMAT_CUSTOM2_SHIFT, RSE::ARRAY_FORMAT_CUSTOM3_SHIFT };

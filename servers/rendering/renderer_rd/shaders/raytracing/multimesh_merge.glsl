@@ -75,11 +75,18 @@ layout(push_constant, std430) uniform PC {
 }
 push;
 
+vec2 sign_not_zero(vec2 v) {
+	return mix(vec2(-1.0), vec2(1.0), greaterThanEqual(v, vec2(0.0)));
+}
+
 vec2 vec3_to_oct(vec3 v) {
 	float abs_sum = abs(v.x) + abs(v.y) + abs(v.z);
+	if (abs_sum <= 1e-12) {
+		return vec2(0.0);
+	}
 	v.xy /= abs_sum;
 	if (v.z < 0.0) {
-		v.xy = (1.0 - abs(v.yx)) * sign(v.xy);
+		v.xy = (1.0 - abs(v.yx)) * sign_not_zero(v.xy);
 	}
 	return v.xy;
 }
@@ -87,8 +94,13 @@ vec2 vec3_to_oct(vec3 v) {
 vec3 oct_to_vec3(vec2 e) {
 	vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
 	float t = max(-v.z, 0.0);
-	v.xy += t * -sign(v.xy);
+	v.xy += t * -sign_not_zero(v.xy);
 	return normalize(v);
+}
+
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+	float len_sq = dot(v, v);
+	return (len_sq > 1e-12) ? (v * inversesqrt(len_sq)) : fallback;
 }
 
 void main() {
@@ -131,24 +143,42 @@ void main() {
 			uint tbn_src = push.src_tbn_base_words + vtx * push.src_tbn_stride_words;
 			uint n_packed = src_u.v[tbn_src];
 
+			// Use cofactor matrix (proportional to inverse-transpose) so non-uniformly scaled
+			// instances transform normals accurately and zero-scaled instances never produce NaN.
+			mat3 normal_mat = mat3(
+					cross(rot[1], rot[2]),
+					cross(rot[2], rot[0]),
+					cross(rot[0], rot[1]));
+			float det = determinant(rot);
+			if (det < 0.0) {
+				normal_mat = -normal_mat;
+			}
+
 			vec2 n_oct = vec2(float(n_packed & 0xFFFFu), float(n_packed >> 16u)) / 65535.0 * 2.0 - 1.0;
-			vec3 rn = normalize(rot * oct_to_vec3(n_oct));
+			vec3 rn = safe_normalize(normal_mat * oct_to_vec3(n_oct), vec3(0.0, 1.0, 0.0));
 			vec2 rn_oct = vec3_to_oct(rn);
-			uint rn_packed = uint(rn_oct.x * 32767.5 + 32767.5) | (uint(rn_oct.y * 32767.5 + 32767.5) << 16u);
+			uint rn_x = uint(clamp(rn_oct.x * 32767.5 + 32767.5, 0.0, 65535.0));
+			uint rn_y = uint(clamp(rn_oct.y * 32767.5 + 32767.5, 0.0, 65535.0));
+			uint rn_packed = rn_x | (rn_y << 16u);
 
 			uint tbn_dst = push.dst_tbn_base_words + idx * push.src_tbn_stride_words;
 			dst_vtx.v[tbn_dst] = rn_packed;
 
 			if (push.src_tbn_stride_words >= 2u) {
-				// Tangent encodes the bitangent sign in sign(t_raw.y); preserve it.
+				// Tangent encodes bitangent sign in sign(t_raw.y), with abs(t_raw.y) = rt_oct.y * 0.5 + 0.5.
 				uint t_packed = src_u.v[tbn_src + 1u];
 				vec2 t_raw = vec2(float(t_packed & 0xFFFFu), float(t_packed >> 16u)) / 65535.0 * 2.0 - 1.0;
-				float bitan_sign = sign(t_raw.y);
+				float bitan_sign = (t_raw.y >= 0.0) ? 1.0 : -1.0;
+				if (det < 0.0) {
+					bitan_sign = -bitan_sign;
+				}
 				vec2 t_oct = vec2(t_raw.x, abs(t_raw.y) * 2.0 - 1.0);
-				vec3 rt = normalize(rot * oct_to_vec3(t_oct));
+				vec3 rt = safe_normalize(rot * oct_to_vec3(t_oct), vec3(1.0, 0.0, 0.0));
 				vec2 rt_oct = vec3_to_oct(rt);
-				float t_raw_y = (abs(rt_oct.y) * 0.5 + 0.5) * bitan_sign;
-				uint rt_packed = uint(rt_oct.x * 32767.5 + 32767.5) | (uint(t_raw_y * 32767.5 + 32767.5) << 16u);
+				float t_raw_y = (rt_oct.y * 0.5 + 0.5) * bitan_sign;
+				uint rt_x = uint(clamp(rt_oct.x * 32767.5 + 32767.5, 0.0, 65535.0));
+				uint rt_y = uint(clamp(t_raw_y * 32767.5 + 32767.5, 0.0, 65535.0));
+				uint rt_packed = rt_x | (rt_y << 16u);
 				dst_vtx.v[tbn_dst + 1u] = rt_packed;
 			}
 		}

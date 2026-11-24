@@ -2690,6 +2690,10 @@ RenderForwardClustered::Scale3DMode RenderForwardClustered::_resolve_scale_3d_mo
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
 			return SCALE_3D_FSR2;
 		case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
+			if (p_render_buffers->get_view_count() > 1) {
+				WARN_PRINT_ONCE("DLSS does not support multiview rendering. Falling back to FSR2.");
+				return SCALE_3D_FSR2;
+			}
 			return SCALE_3D_DLSS;
 		case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 #ifdef METAL_MFXTEMPORAL_ENABLED

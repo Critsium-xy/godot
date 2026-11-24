@@ -33,6 +33,7 @@
 #ifdef STREAMLINE_ENABLED
 
 #include "core/os/os.h"
+#include "core/templates/hash_set.h"
 #include "drivers/streamline/streamline_context.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -131,6 +132,14 @@ public:
 
 static Vector<unsigned int> g_dlss_free_viewport_indices;
 static unsigned int g_dlss_viewport_index = 1;
+static HashSet<DLSSContextInner *> g_live_dlss_contexts;
+static HashSet<DLSSEffect *> g_live_dlss_effects;
+
+struct DLSSPendingUpscale {
+	DLSSEffect *effect = nullptr;
+	DLSSContextInner *context = nullptr;
+	DLSSContext::Parameters params;
+};
 
 DLSSContextInner::DLSSContextInner() {
 	if (g_dlss_free_viewport_indices.is_empty()) {
@@ -138,9 +147,11 @@ DLSSContextInner::DLSSContextInner() {
 	}
 	viewport = g_dlss_free_viewport_indices[g_dlss_free_viewport_indices.size() - 1];
 	g_dlss_free_viewport_indices.remove_at(g_dlss_free_viewport_indices.size() - 1);
+	g_live_dlss_contexts.insert(this);
 }
 
 DLSSContextInner::~DLSSContextInner() {
+	g_live_dlss_contexts.erase(this);
 	if (StreamlineContext::get().dlssg_viewport == viewport) {
 		StreamlineContext::get().dlssg_disable();
 	}
@@ -148,6 +159,7 @@ DLSSContextInner::~DLSSContextInner() {
 }
 
 DLSSEffect::DLSSEffect() {
+	g_live_dlss_effects.insert(this);
 	Vector<String> modes;
 	modes.push_back("\n");
 	shaders.mvec_decode_shader.initialize(modes, "");
@@ -156,6 +168,7 @@ DLSSEffect::DLSSEffect() {
 }
 
 DLSSEffect::~DLSSEffect() {
+	g_live_dlss_effects.erase(this);
 	shaders.mvec_decode_shader.version_free(shaders.mvec_decode_version);
 }
 
@@ -185,12 +198,14 @@ static sl::float4x4 sl_make_identity_matrix() {
 	return ret;
 }
 
+// Streamline uses row-vector multiplication (v_out = v_in * M, translation in row[3]),
+// whereas Godot Projection uses column-vector multiplication (v_out = M * v_in, translation
+// in columns[3]). Mapping each Godot column directly to a Streamline row yields M^T.
 static sl::float4x4 sl_convert_matrix(const Projection &p_mtx) {
 	sl::float4x4 ret;
-	ret.setRow(0, sl::float4(p_mtx.columns[0].x, p_mtx.columns[1].x, p_mtx.columns[2].x, p_mtx.columns[3].x));
-	ret.setRow(1, sl::float4(p_mtx.columns[0].y, p_mtx.columns[1].y, p_mtx.columns[2].y, p_mtx.columns[3].y));
-	ret.setRow(2, sl::float4(p_mtx.columns[0].z, p_mtx.columns[1].z, p_mtx.columns[2].z, p_mtx.columns[3].z));
-	ret.setRow(3, sl::float4(p_mtx.columns[0].w, p_mtx.columns[1].w, p_mtx.columns[2].w, p_mtx.columns[3].w));
+	for (int i = 0; i < 4; i++) {
+		ret.setRow(i, sl::float4(p_mtx.columns[i].x, p_mtx.columns[i].y, p_mtx.columns[i].z, p_mtx.columns[i].w));
+	}
 	return ret;
 }
 
@@ -280,7 +295,11 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	res[num_resources].rid = p_params.output;
 	res[num_resources++].usage = RD::CALLBACK_RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE;
 
-	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_upscale_internal_graph_callback, p_params.context, VectorView<RD::CallbackResource>(res, num_resources));
+	DLSSPendingUpscale *pending = memnew(DLSSPendingUpscale);
+	pending->effect = this;
+	pending->context = context;
+	pending->params = p_params;
+	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)DLSSEffect::_upscale_internal_graph_callback, pending, VectorView<RD::CallbackResource>(res, num_resources));
 }
 
 void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params) {
@@ -342,7 +361,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		const Transform3D view_matrix = p_params.cam_transform.affine_inverse();
 		context->current_dlss_d_options.worldToCameraView = sl_convert_matrix(Projection(view_matrix));
-		context->current_dlss_d_options.cameraViewToWorld = sl_convert_matrix(Projection(view_matrix).inverse());
+		context->current_dlss_d_options.cameraViewToWorld = sl_convert_matrix(Projection(p_params.cam_transform));
 
 		char dlss_preset = p_params.preset;
 		if (dlss_preset == '?') {
@@ -544,8 +563,13 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 }
 
 void DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
-	DLSSContextInner *self = (DLSSContextInner *)p_userdata;
-	self->last_effect->_upscale_internal(p_command_buffer, self->last_parameters);
+	DLSSPendingUpscale *pending = (DLSSPendingUpscale *)p_userdata;
+	if (pending != nullptr) {
+		if (g_live_dlss_effects.has(pending->effect) && g_live_dlss_contexts.has(pending->context)) {
+			pending->effect->_upscale_internal(p_command_buffer, pending->params);
+		}
+		memdelete(pending);
+	}
 }
 
 bool DLSSEffect::is_context_valid(DLSSContext *p_context) {
