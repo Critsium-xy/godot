@@ -1588,7 +1588,7 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 ////////////////////////////////////////////////////////////////////////////////
 // FOG SHADER
 
-void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces) {
+void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
 	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -1657,6 +1657,7 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.env = p_environment;
 		settings.sky = &sky;
 		settings.gi = &gi;
+		settings.ibl_exposure_normalization = p_ibl_exposure_normalization;
 		settings.hwrt_scene = hwrt_scene;
 		settings.use_rt_shadows = p_use_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
 		settings.rt_colored_translucent = p_rt_colored_translucent;
@@ -2532,7 +2533,15 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/volumetric_fog");
 		const bool vfog_rt_colored = vfog_rt_shadows && GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
 		const uint32_t vfog_rt_bounces = vfog_rt_shadows ? (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32) : 8u;
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_rt_shadows, vfog_rt_colored, vfog_rt_bounces);
+		float vfog_ibl_exposure_normalization = 1.0f;
+		if (p_render_data->camera_attributes.is_valid() && p_render_data->environment.is_valid()) {
+			const RID sky_rid = environment_get_sky(p_render_data->environment);
+			if (sky_rid.is_valid()) {
+				const float current_exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) * environment_get_bg_intensity(p_render_data->environment) / rb->get_luminance_multiplier();
+				vfog_ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
+			}
+		}
+		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, vfog_rt_shadows, vfog_rt_colored, vfog_rt_bounces);
 	}
 }
 
@@ -3006,6 +3015,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
 	float sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
 	float sky_brightness_multiplier = 1.0;
+	float sky_exposure_multiplier = 1.0;
 
 	Color clear_color;
 	bool load_color = false;
@@ -3015,12 +3025,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	} else if (is_environment(p_render_data->environment)) {
 		RSE::EnvironmentBG bg_mode = environment_get_background(p_render_data->environment);
 		float bg_energy_multiplier = environment_get_bg_energy_multiplier(p_render_data->environment);
-		bg_energy_multiplier *= environment_get_bg_intensity(p_render_data->environment);
+		sky_exposure_multiplier = environment_get_bg_intensity(p_render_data->environment);
 		RSE::EnvironmentReflectionSource reflection_source = environment_get_reflection_source(p_render_data->environment);
 
 		if (p_render_data->camera_attributes.is_valid()) {
-			bg_energy_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+			sky_exposure_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 		}
+		bg_energy_multiplier *= sky_exposure_multiplier;
 
 		switch (bg_mode) {
 			case RSE::ENV_BG_CLEAR_COLOR:
@@ -3069,7 +3080,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid()) {
-				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_brightness_multiplier);
+				// Radiance buffers bake physical sky intensity and camera exposure normalization only;
+				// bg_energy_multiplier is applied dynamically by IBL consumers so changes do not require
+				// rebaking and are never applied twice.
+				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_exposure_multiplier);
 				radiance_texture = sky.sky_get_radiance_texture_rd(sky_rid);
 			} else {
 				// do not try to draw sky if invalid

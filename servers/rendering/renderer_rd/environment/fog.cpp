@@ -1189,7 +1189,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.cam_position[2] = p_cam_transform.origin.z;
 	params.pad2 = 0.0f;
 	params.rt_shadow_flags = (p_settings.rt_colored_translucent ? 1u : 0u) | ((CLAMP(p_settings.rt_max_translucent_bounces, 1u, 32u) & 0xFFu) << 8u);
-	params.pad = 0.0f;
+	params.sky_energy_multiplier = RendererSceneRenderRD::get_singleton()->environment_get_bg_energy_multiplier(p_settings.env) * p_settings.ibl_exposure_normalization;
 
 	const bool using_rt_shadows = volumetric_fog.rt_shadows_supported &&
 			p_settings.use_rt_shadows &&

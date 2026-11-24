@@ -2621,6 +2621,7 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 	bool draw_canvas = false;
 	bool draw_feed = false;
 	float sky_energy_multiplier = 1.0;
+	float sky_exposure_multiplier = 1.0;
 	int camera_feed_id = -1;
 	bool apply_canvas_bg_exposure = false;
 
@@ -2629,13 +2630,14 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 	} else if (render_data.environment.is_valid()) {
 		RSE::EnvironmentBG bg_mode = environment_get_background(render_data.environment);
 		float bg_energy_multiplier = environment_get_bg_energy_multiplier(render_data.environment);
-		bg_energy_multiplier *= environment_get_bg_intensity(render_data.environment);
+		sky_exposure_multiplier = environment_get_bg_intensity(render_data.environment);
 		RSE::EnvironmentReflectionSource reflection_source = environment_get_reflection_source(render_data.environment);
 		RSE::EnvironmentAmbientSource ambient_source = environment_get_ambient_source(render_data.environment);
 
 		if (render_data.camera_attributes.is_valid()) {
-			bg_energy_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(render_data.camera_attributes);
+			sky_exposure_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(render_data.camera_attributes);
 		}
+		bg_energy_multiplier *= sky_exposure_multiplier;
 
 		switch (bg_mode) {
 			case RSE::ENV_BG_CLEAR_COLOR:
@@ -2694,7 +2696,7 @@ void RasterizerSceneGLES3::render_scene(const Ref<RenderSceneBuffers> &p_render_
 
 			if (environment_get_sky(render_data.environment).is_valid()) {
 				if (sky_reflections || sky_ambient) {
-					_update_sky_radiance(render_data.environment, projection, render_data.cam_transform, sky_energy_multiplier);
+					_update_sky_radiance(render_data.environment, projection, render_data.cam_transform, sky_exposure_multiplier);
 				}
 			} else {
 				// do not try to draw sky if invalid

@@ -188,7 +188,7 @@ private:
 
 			float sky_border_size[2];
 			uint32_t rt_shadow_flags;
-			float pad;
+			float sky_energy_multiplier;
 
 			float cam_rotation[12];
 			float to_prev_view[16];
@@ -379,6 +379,7 @@ public:
 		Ref<GI::RenderBuffersGI> rbgi;
 		RID env;
 		SkyRD *sky;
+		float ibl_exposure_normalization = 1.0f;
 		const HWRTScene *hwrt_scene = nullptr;
 		bool use_rt_shadows = false;
 		bool rt_colored_translucent = false;
