@@ -237,11 +237,6 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	}
 #endif
 
-	if (dlss_context) {
-		memdelete(dlss_context);
-		dlss_context = nullptr;
-	}
-
 	if (!render_hddagi_uniform_set.is_null() && RD::get_singleton()->uniform_set_is_valid(render_hddagi_uniform_set)) {
 		RD::get_singleton()->free_rid(render_hddagi_uniform_set);
 	}
@@ -2788,15 +2783,21 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 		}
 
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-			real_t fov = p_render_data->scene_data->cam_projection.get_fov();
-			real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
-			// get_fov() is the horizontal FOV, so the aspect has to be inverted to get the vertical one.
-			real_t fovy = p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect);
+			real_t fovy = 0.0;
+			if (!p_render_data->scene_data->cam_projection.is_orthogonal()) {
+				real_t fov = p_render_data->scene_data->cam_projection.get_fov();
+				real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
+				// get_fov() is the horizontal FOV, so the aspect has to be inverted to get the vertical one.
+				fovy = p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect);
+			}
 			Vector2 jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
 			RendererRD::DLSSContext::Parameters params;
 			params.context = rb_data->get_dlss_context();
 			params.internal_size = rb->get_internal_size();
 			params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+			params.exposure_scale = p_render_data->camera_attributes.is_valid()
+					? RSG::camera_attributes->camera_attributes_get_exposure_multiplier(p_render_data->camera_attributes)
+					: 1.0f;
 			params.color = rb->get_internal_texture(v);
 			params.depth = rb->get_depth_texture(v);
 			params.velocity = rb->get_velocity_buffer(false, v);
@@ -3936,6 +3937,21 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 	RendererSceneRenderRD::_render_buffers_debug_draw(p_render_data);
 
 	RID render_target = rb->get_render_target();
+
+	// Hybrid DLSS Ray Reconstruction guide buffer debug views.
+	if (rb->has_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
+		Size2i rtsize = texture_storage->render_target_get_size(render_target);
+		RID fb = texture_storage->render_target_get_rd_framebuffer(render_target);
+		if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_DIFFUSE_ALBEDO) {
+			copy_effects->copy_to_fb_rect(rb->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO), fb, Rect2(Vector2(), rtsize), false, false);
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_SPECULAR_ALBEDO) {
+			copy_effects->copy_to_fb_rect(rb->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_ALBEDO), fb, Rect2(Vector2(), rtsize), false, false);
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_NORMAL_ROUGHNESS) {
+			copy_effects->copy_to_fb_rect(rb->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_NORMAL_ROUGHNESS), fb, Rect2(Vector2(), rtsize), false, false);
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_SPECULAR_HIT_DIST) {
+			copy_effects->copy_to_fb_rect(rb->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST), fb, Rect2(Vector2(), rtsize), false, true);
+		}
+	}
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO) {
 		RID final;

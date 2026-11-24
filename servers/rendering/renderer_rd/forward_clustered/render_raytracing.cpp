@@ -257,7 +257,7 @@ RID RenderRaytracing::dlss_rr_get_specular_hit_dist(RenderSceneBuffersRD *p_rend
 
 namespace {
 constexpr uint32_t MAT_UBO_POOL_SLOT_SIZE = 512;
-constexpr uint32_t MAT_UBO_POOL_CAPACITY = 100000;
+constexpr uint32_t MAT_UBO_POOL_CAPACITY = 4096; // 2 MB pool (dedicated per-material fallback beyond capacity)
 constexpr uint64_t MAT_UBO_POOL_TOTAL_BYTES = uint64_t(MAT_UBO_POOL_SLOT_SIZE) * MAT_UBO_POOL_CAPACITY;
 } // namespace
 
@@ -265,13 +265,11 @@ void RenderRaytracing::mat_ubo_pool_ensure_initialized() {
 	if (mat_ubo_pool_buffer.is_valid()) {
 		return;
 	}
-	Vector<uint8_t> init;
-	init.resize(MAT_UBO_POOL_TOTAL_BYTES);
-	memset(init.ptrw(), 0, MAT_UBO_POOL_TOTAL_BYTES);
 	mat_ubo_pool_buffer = RD::get_singleton()->storage_buffer_create(
-			MAT_UBO_POOL_TOTAL_BYTES, init, 0,
+			MAT_UBO_POOL_TOTAL_BYTES, Vector<uint8_t>(), 0,
 			RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
 	if (mat_ubo_pool_buffer.is_valid()) {
+		RD::get_singleton()->buffer_clear(mat_ubo_pool_buffer, 0, MAT_UBO_POOL_TOTAL_BYTES);
 		RD::get_singleton()->set_resource_name(mat_ubo_pool_buffer, "RT Material UBO Pool");
 		mat_ubo_pool_bda = RD::get_singleton()->buffer_get_device_address(mat_ubo_pool_buffer);
 	}
@@ -769,6 +767,11 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 	// Per-frame copies run exactly once per frame, even when the same surface is visible from multiple viewports.
 	const bool first_touch_this_frame = entry.last_used_frame != current_frame;
 	if (first_touch_this_frame) {
+		// If the deformed mesh was off-screen / skipped for >= 1 frame, its cached owned_vb_full
+		// is stale from multiple frames ago; re-seed prev = current to avoid a velocity spike.
+		if (entry.last_used_frame != 0 && current_frame > entry.last_used_frame + 1) {
+			entry.prev_pos_seeded = false;
+		}
 		if (entry.prev_pos_seeded) {
 			rd->buffer_copy(entry.owned_vb_full, entry.prev_pos_vb, 0, 0, pos_size);
 		}
@@ -1431,7 +1434,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		s_default_mat.data.emission_strength = 0.0f;
 		s_default_mat.data.roughness = 1.0f;
 		s_default_mat.data.specular = 0.5f;
-		s_default_mat.data.ao_strength = 1.0f;
+		s_default_mat.data.metallic_texture_idx = 0;
 		s_default_mat.data.uv1_scale[0] = 1.0f;
 		s_default_mat.data.uv1_scale[1] = 1.0f;
 		s_default_mat.data.uv1_offset[0] = 0.0f;
@@ -1493,7 +1496,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	mat.metallic = 0.0f;
 	mat.roughness = 1.0f;
 	mat.specular = 0.5f;
-	mat.ao_strength = 1.0f;
+	mat.metallic_texture_idx = 0;
 	mat.flags = 0;
 	mat.albedo_texture_idx = 0;
 	mat.normal_texture_idx = 0;
@@ -1541,12 +1544,20 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	}
 
 	RID orm_rd = get_material_texture("texture_orm");
-	if (orm_rd.is_valid()) {
+	const bool has_orm_tex = orm_rd.is_valid();
+	if (has_orm_tex) {
 		mat.orm_texture_idx = bindless_block->add_texture(orm_rd);
+		mat.flags |= RT_MAT_FLAG_HAS_ORM_TEX;
 	} else {
 		RID roughness_rd = get_material_texture("texture_roughness");
 		if (roughness_rd.is_valid()) {
 			mat.orm_texture_idx = bindless_block->add_texture(roughness_rd);
+			mat.flags |= RT_MAT_FLAG_HAS_ROUGHNESS_TEX;
+		}
+		RID metallic_rd = get_material_texture("texture_metallic");
+		if (metallic_rd.is_valid()) {
+			mat.metallic_texture_idx = bindless_block->add_texture(metallic_rd);
+			mat.flags |= RT_MAT_FLAG_HAS_METALLIC_TEX;
 		}
 	}
 
@@ -1593,6 +1604,50 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 			mat.albedo_color[1] = c.g;
 			mat.albedo_color[2] = c.b;
 			mat.albedo_color[3] = c.a;
+		}
+		// Decode BaseMaterial3D roughness/metallic texture channels and vertex color usage
+		// from the generated shader code and parameters so PT matches Forward+ accurately.
+		if (!rt_shader_code.is_empty()) {
+			if (rt_shader_code.contains("albedo_tex *= COLOR")) {
+				mat.flags |= RT_MAT_FLAG_VERTEX_COLOR_ALBEDO;
+			}
+			if (rt_shader_code.contains("Vertex Color is sRGB")) {
+				mat.flags |= RT_MAT_FLAG_VERTEX_COLOR_SRGB;
+			}
+			if ((mat.flags & RT_MAT_FLAG_HAS_ROUGHNESS_TEX) != 0u) {
+				uint32_t rough_ch = 1u; // Default G channel
+				if (rt_shader_code.contains("vec4 roughness_texture_channel = vec4(1.0, 0.0, 0.0, 0.0);")) {
+					rough_ch = 0u;
+				} else if (rt_shader_code.contains("vec4 roughness_texture_channel = vec4(0.0, 1.0, 0.0, 0.0);")) {
+					rough_ch = 1u;
+				} else if (rt_shader_code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 1.0, 0.0);")) {
+					rough_ch = 2u;
+				} else if (rt_shader_code.contains("vec4 roughness_texture_channel = vec4(0.0, 0.0, 0.0, 1.0);")) {
+					rough_ch = 3u;
+				} else if (rt_shader_code.contains("vec4 roughness_texture_channel = vec4(0.333333, 0.333333, 0.333333, 0.0);")) {
+					rough_ch = 4u;
+				}
+				mat.flags |= (rough_ch & 7u) << RT_MAT_ROUGH_CH_SHIFT;
+			}
+			if ((mat.flags & RT_MAT_FLAG_HAS_METALLIC_TEX) != 0u) {
+				uint32_t metal_ch = 0u; // Default R channel
+				Variant m_ch_var = material_storage->material_get_param(p_material_rid, "metallic_texture_channel");
+				if (m_ch_var.get_type() == Variant::VECTOR4) {
+					Vector4 m = m_ch_var;
+					if (m.x > 0.5f && m.y < 0.2f && m.z < 0.2f && m.w < 0.2f) {
+						metal_ch = 0u;
+					} else if (m.y > 0.5f && m.x < 0.2f && m.z < 0.2f && m.w < 0.2f) {
+						metal_ch = 1u;
+					} else if (m.z > 0.5f && m.x < 0.2f && m.y < 0.2f && m.w < 0.2f) {
+						metal_ch = 2u;
+					} else if (m.w > 0.5f && m.x < 0.2f && m.y < 0.2f && m.z < 0.2f) {
+						metal_ch = 3u;
+					} else if (m.x > 0.2f && m.y > 0.2f && m.z > 0.2f) {
+						metal_ch = 4u;
+					}
+				}
+				mat.flags |= (metal_ch & 7u) << RT_MAT_METAL_CH_SHIFT;
+			}
 		}
 		mat_data->rt_sbt_offset = 0;
 		mat_data->is_custom_shader = false;
@@ -1772,6 +1827,12 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	Variant roughness_var = material_storage->material_get_param(p_material_rid, "roughness");
 	if (roughness_var.get_type() == Variant::FLOAT) {
 		mat.roughness = roughness_var;
+	}
+
+	// ORMMaterial3D drives roughness (G) and metallic (B) directly from texture_orm with unit factors.
+	if (has_orm_tex) {
+		mat.roughness = 1.0f;
+		mat.metallic = 1.0f;
 	}
 
 	Variant specular_var = material_storage->material_get_param(p_material_rid, "specular");
@@ -2477,8 +2538,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			}
 
 			RID mm_gpu_buffer = mesh_storage->multimesh_get_gpu_buffer(mm_rid);
-			// Populate data cache now — first access triggers GPU readback, safe here.
-			mesh_storage->multimesh_get_local_data_ptr(mm_rid);
+			// Do not eagerly read back MultiMesh transforms on CPU here: GPU-merged MultiMeshes
+			// never need CPU data, and the expanded-TLAS fallback in Phase 2 calls
+			// multimesh_get_local_data_ptr() lazily only when needed.
 
 			bool transform_moved = (inst->transform_status ==
 					RenderForwardClustered::GeometryInstanceForwardClustered::TransformStatus::MOVED);
@@ -2969,6 +3031,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		ld.indirect_energy = ls->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY);
 		ld.inv_spot_attenuation = 0.0f;
 		ld.cos_spot_angle = 0.0f;
+		ld.shadow_enabled = ls->light_has_shadow(base) ? 1.0f : 0.0f;
 		ld.spot_direction[0] = 0.0f;
 		ld.spot_direction[1] = 0.0f;
 		ld.spot_direction[2] = 0.0f;
@@ -2997,15 +3060,29 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		RID base = ls->light_instance_get_base_light(light_instance);
 		RSE::LightType type = ls->light_get_type(base);
 
-		RT_LightData &ld = r_light_data[rt_light_count];
 		Transform3D xform = ls->light_instance_get_base_transform(light_instance);
+		float distance_fade = 1.0f;
+		float shadow_fade = 1.0f;
+		if (ls->light_is_distance_fade_enabled(base)) {
+			float cam_dist = xform.origin.distance_to(cam_pos);
+			float fade_begin = ls->light_get_distance_fade_begin(base);
+			float fade_len = MAX(0.001f, ls->light_get_distance_fade_length(base));
+			distance_fade = CLAMP(1.0f - (cam_dist - fade_begin) / fade_len, 0.0f, 1.0f);
+			if (distance_fade <= 0.0f) {
+				continue;
+			}
+			float shadow_begin = ls->light_get_distance_fade_shadow(base);
+			shadow_fade = CLAMP(1.0f - (cam_dist - shadow_begin) / fade_len, 0.0f, 1.0f);
+		}
+
+		RT_LightData &ld = r_light_data[rt_light_count];
 		ld.position[0] = xform.origin.x;
 		ld.position[1] = xform.origin.y;
 		ld.position[2] = xform.origin.z;
 		ld.type = (type == RSE::LIGHT_SPOT) ? RT_LIGHT_TYPE_SPOT : RT_LIGHT_TYPE_OMNI;
 
 		Color linear_col = ls->light_get_color(base).srgb_to_linear();
-		float energy = compute_light_energy(base, type);
+		float energy = compute_light_energy(base, type) * distance_fade;
 		ld.emission[0] = linear_col.r * energy;
 		ld.emission[1] = linear_col.g * energy;
 		ld.emission[2] = linear_col.b * energy;
@@ -3021,6 +3098,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		}
 		ld.specular_amount = ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) * 2.0f; // Matches rasterizer convention (light_storage.cpp), normalizes 0.5 default to 1.0.
 		ld.indirect_energy = ls->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY);
+		ld.shadow_enabled = (ls->light_has_shadow(base) && shadow_fade > 0.0f) ? 1.0f : 0.0f;
 
 		if (type == RSE::LIGHT_SPOT) {
 			ld.inv_spot_attenuation = 1.0f / MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
@@ -3154,12 +3232,14 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		} rt_ubo = {};
 		static_assert(sizeof(rt_ubo) == 48 * sizeof(float));
 
+		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = 1.0f;
+		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = 3.0f;
 		if (p_render_data && p_render_data->environment.is_valid()) {
 			RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
 			RID env = p_render_data->environment;
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_VIS_MODE] = (float)env_storage->environment_get_pathtracing_debug_mode(env);
-			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = (float)env_storage->environment_get_pathtracing_samples_per_pixel(env);
-			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = (float)env_storage->environment_get_pathtracing_max_bounces(env);
+			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = (float)MAX(1, env_storage->environment_get_pathtracing_samples_per_pixel(env));
+			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = (float)CLAMP(env_storage->environment_get_pathtracing_max_bounces(env), 1, 8);
 			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_DENOISER] = (float)(int)env_storage->environment_get_pathtracing_denoiser(env);
 
 			if (rb->has_custom_data(RB_SCOPE_FOG) && owner->environment_get_volumetric_fog_enabled(env)) {

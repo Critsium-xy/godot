@@ -191,7 +191,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		RENDER_TIMESTAMP("Build Acceleration Structures");
 		RID rt_environment = p_render_data->environment.is_valid() ? p_render_data->environment : RID();
 		const bool fog_enabled = rt_environment.is_valid() && environment_get_fog_enabled(rt_environment);
-		rt_flags = SceneShaderRaytracing::compute_rt_flags(rt_environment, fog_enabled);
+		// Only run the DLSS-RR shader variant and allocate the 4 full-res guide buffers
+		// when DLSS scaling is actually active and the GPU/runtime supports DLSS-RR.
+		const bool dlss_rr_available = (scale_type == SCALE_3D_DLSS) && dlss_effect != nullptr && dlss_effect->is_dlss_rr_supported();
+		rt_flags = SceneShaderRaytracing::compute_rt_flags(rt_environment, fog_enabled, dlss_rr_available);
 
 		const bool dlss_rr_enabled = (rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED) != 0;
 		if (dlss_rr_enabled) {
@@ -357,6 +360,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		uint32_t pt_directional_light_count = 0;
 		uint32_t pt_positional_light_count = 0;
 		_setup_lights_cluster_decals(p_render_data, pt_directional_light_count, pt_positional_light_count, false, vfog_rt_shadows);
+		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 
 		if (rb_data.is_valid()) {
 			RENDER_TIMESTAMP("Update Volumetric Fog");
@@ -382,12 +386,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	// Execute raytracing (replaces the opaque + motion vector pass).
 	if (rb_data.is_valid() && raytracing && raytracing->get_shader() && rt_uniform_set.is_valid()) {
 		RD::get_singleton()->draw_command_begin_label("Raytracing");
-		RENDER_TIMESTAMP("TLAS Build");
+		RENDER_TIMESTAMP("Pathtracer");
 
 		// Ensure raytracing output textures exist.
 		raytracing->rt_ensure_textures(rb.ptr());
-
-		RENDER_TIMESTAMP("Pathtracer");
 
 		// rt_flags was computed at TLAS-build time above and matches what
 		// update_uniform_set used, so pipeline + uniform set stay in sync.

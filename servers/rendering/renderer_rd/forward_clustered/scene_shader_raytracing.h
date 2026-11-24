@@ -114,9 +114,11 @@ public:
 		return result;
 	}
 
-	// Build the full packed rt_flags from pathtracing environment settings.
+	// Build the compile-time feature flag mask from pathtracing environment settings.
+	// Sample count and max bounces are passed dynamically via the rt_params UBO so
+	// changing them never triggers shader recompilation or pipeline/SBT allocation.
 	// `p_environment` may be invalid (RT active with no pathtracing environment).
-	static uint32_t compute_rt_flags(RID p_environment, bool p_fog_enabled);
+	static uint32_t compute_rt_flags(RID p_environment, bool p_fog_enabled, bool p_dlss_rr_available = true);
 
 	struct ShaderSpecialization {
 		union {

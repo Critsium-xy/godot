@@ -94,8 +94,8 @@ struct MaterialData {
 
 	float metallic;
 	float roughness;
-	float ao_strength;
-	uint flags; // Bit 0: has_normal_map, Bit 1: has_emission
+	uint metallic_texture_idx; // Independent metallic texture (when bit 6 set in flags).
+	uint flags; // Bit 0: normal_map, Bit 1: emission, Bit 2: point_filter, Bit 3: alpha_scissor, Bit 4: orm_tex, Bit 5: rough_tex, Bit 6: metal_tex, Bit 7: vcolor_albedo, Bits 8-10: rough_ch, Bits 11-13: metal_ch, Bit 14: vcolor_srgb, Bits 16-31: alpha_scissor_threshold.
 
 	vec2 uv1_scale; // UV1 scale (default 1,1)
 	vec2 uv1_offset; // UV1 offset (default 0,0)

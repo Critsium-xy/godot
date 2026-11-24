@@ -352,7 +352,9 @@ void main() {
 		if (ssr_val.a >= 0.98) {
 			vec3 ssr_rad = min(max(ssr_val.rgb / max(ssr_val.a, 1e-4), vec3(0.0)), vec3(64.0));
 			imageStore(output_reflection, pixel_pos, vec4(ssr_rad, coverage));
-			imageStore(output_hit_dist, pixel_pos, vec4(0.5));
+			// SSR does not output a reflection hit distance; write -1.0 (unknown) rather than
+			// a fabricated 0.5m distance that corrupts virtual reflection reprojection and DLSS-RR.
+			imageStore(output_hit_dist, pixel_pos, vec4(-1.0));
 			return;
 		}
 	}
@@ -474,17 +476,18 @@ void main() {
 				hit_roughness,
 				hit_metallic);
 	} else {
-		hit_dist = params.max_distance;
+		hit_dist = -1.0;
 		radiance = evaluate_sky_reflection(ray_dir, roughness);
 	}
 
 	// Composite foreground transparent layers (back-to-front: farther layer t1 first, then nearer t0).
-	if (trans_t1 < hit_dist && trans_c1.a > 0.01) {
+	float opaque_limit = (hit_dist > 0.0) ? hit_dist : params.max_distance;
+	if (trans_t1 < opaque_limit && trans_c1.a > 0.01) {
 		radiance = mix(radiance, trans_c1.rgb, trans_c1.a);
 	}
-	if (trans_t0 < hit_dist && trans_c0.a > 0.01) {
+	if (trans_t0 < opaque_limit && trans_c0.a > 0.01) {
 		radiance = mix(radiance, trans_c0.rgb, trans_c0.a);
-		hit_dist = min(hit_dist, trans_t0);
+		hit_dist = (hit_dist > 0.0) ? min(hit_dist, trans_t0) : trans_t0;
 	}
 
 	imageStore(output_reflection, pixel_pos, vec4(radiance, coverage));

@@ -31,7 +31,7 @@ struct RTLightData {
 	float indirect_energy; // Godot indirect energy multiplier.
 	float inv_spot_attenuation; // Spot cone softness.
 	float cos_spot_angle; // Cosine of spot cone half-angle.
-	float _pad0;
+	float shadow_enabled; // > 0.5 when light casts shadows, 0.0 when shadows disabled.
 	vec3 spot_direction; // Spot direction (normalized, world space).
 	float _pad1;
 };
@@ -134,7 +134,9 @@ float lights_get_attenuation(LightSample ls, float inv_max_range, float decay) {
 	}
 
 	float distance = sqrt(ls.distance_sq);
-	float atten = min(pow(max(distance, 0.0001), -decay), 1.0);
+	// Match Godot Forward+ / volumetric fog (get_omni_attenuation): do not clamp to <= 1.0
+	// at close range (< 1m); use a high ceiling only to prevent FP16/inf blowup at d -> 0.
+	float atten = min(pow(max(distance, 0.0001), -decay), 10000.0);
 
 	// Windowed falloff if range is finite (inv_max_range >= 0).
 	if (inv_max_range >= 0.0) {
@@ -341,6 +343,11 @@ vec3 lights_evaluate_direct_lighting(
 			shadow_dist = max(0.0, t_center - dt);
 		}
 
+		// Backfacing early-out before tracing a shadow ray (saves ~50% of positional shadow rays).
+		if (dot(N, L) <= 0.0) {
+			return vec3(0.0);
+		}
+
 		// Spot cone early-out.
 		float spot_atten = 1.0;
 		if (light.type == RT_LIGHT_TYPE_SPOT) {
@@ -352,7 +359,7 @@ vec3 lights_evaluate_direct_lighting(
 			spot_atten = 1.0 - pow(spot_rim, light.inv_spot_attenuation);
 		}
 
-		if (!lights_trace_shadow_ray(hit_pos, L, shadow_dist, rng_state)) {
+		if (light.shadow_enabled > 0.5 && !lights_trace_shadow_ray(hit_pos, L, shadow_dist, rng_state)) {
 			return vec3(0.0);
 		}
 
@@ -385,7 +392,7 @@ vec3 lights_evaluate_direct_lighting(
 			return vec3(0.0);
 		}
 
-		if (!lights_trace_shadow_ray(hit_pos, L, ls.max_distance, rng_state)) {
+		if (light.shadow_enabled > 0.5 && !lights_trace_shadow_ray(hit_pos, L, ls.max_distance, rng_state)) {
 			return vec3(0.0);
 		}
 

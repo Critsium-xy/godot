@@ -1184,7 +1184,7 @@ float3 DLSSRR_envBRDFApprox(float3 specularColor, float roughness, float NdotV) 
 	float4 r = roughness * c0 + c1;
 	float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
 	float2 AB = float2(-1.04, 1.04) * a004 + r.zw;
-	return (specularColor * AB.x + AB.y) * 2.0f;
+	return specularColor * AB.x + AB.y;
 }
 
 float3 DLSSRR_computeDiffuseAlbedo(float3 baseColor, float metalness) {

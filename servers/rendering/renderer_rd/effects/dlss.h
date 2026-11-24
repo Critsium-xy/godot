@@ -57,6 +57,7 @@ public:
 		Vector2 jitter;
 		float delta_time = 0.0f;
 		float sharpness = 0.0f;
+		float exposure_scale = 1.0f;
 		char preset = '?';
 		bool reset_accumulation = false;
 		// Reprojection in the [-1,1] depth convention, used to derive motion vectors for

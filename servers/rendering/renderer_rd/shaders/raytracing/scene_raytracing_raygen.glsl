@@ -75,6 +75,9 @@ void main() {
 		ps.throughput = vec3(1.0);
 		ps.packed_bounces_flags = (sample_idx == 0u) ? set_sample_zero(0u) : 0u;
 		ps.rng_state = init_rng(pixel, frame_index, sample_idx);
+		ps.hit_t = 0.0;
+		ps.offset_normal = vec3(0.0, 0.0, 1.0);
+		ps.next_ray_dir = vec3(0.0, 0.0, 1.0);
 
 		vec3 ray_origin = primary_origin;
 		vec3 ray_dir = primary_dir;
@@ -177,7 +180,10 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 	float layer;
 	float blend = modf(clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD, layer);
 	vec3 a = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer), 0.0).rgb;
-	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer + 1.0), 0.0).rgb;
+	if (blend <= 0.001 || layer >= MAX_ROUGHNESS_LOD) {
+		return a;
+	}
+	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, min(layer + 1.0, MAX_ROUGHNESS_LOD)), 0.0).rgb;
 	return mix(a, b, blend);
 }
 
@@ -228,12 +234,18 @@ void main() {
 
 			imageStore(rt_depth_image, pixel, vec4(0.0));
 
-			// Sky velocity: reproject a far-plane point using unjittered VPs.
+			// Sky velocity: project pure infinite direction (w=0) so camera translation introduces
+			// zero parallax error; falls back to zero motion on orthographic projections (clip.w=0).
 			{
-				vec3 far_world = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * 10000.0;
-				vec2 curr_uv = project_uv(far_world, curr_vp_unjittered);
-				vec2 prev_uv = project_uv(far_world, prev_vp_unjittered);
-				imageStore(rt_velocity_image, pixel, vec4(prev_uv - curr_uv, 0.0, 0.0));
+				vec4 curr_sky_clip = curr_vp_unjittered * vec4(gl_WorldRayDirectionEXT, 0.0);
+				vec4 prev_sky_clip = prev_vp_unjittered * vec4(gl_WorldRayDirectionEXT, 0.0);
+				vec2 sky_mv = vec2(0.0);
+				if (abs(curr_sky_clip.w) > 1e-6 && abs(prev_sky_clip.w) > 1e-6) {
+					vec2 curr_uv = (curr_sky_clip.xy / curr_sky_clip.w) * 0.5 + 0.5;
+					vec2 prev_uv = (prev_sky_clip.xy / prev_sky_clip.w) * 0.5 + 0.5;
+					sky_mv = prev_uv - curr_uv;
+				}
+				imageStore(rt_velocity_image, pixel, vec4(sky_mv, 0.0, 0.0));
 			}
 		}
 	}
@@ -443,7 +455,10 @@ vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
 	float layer;
 	float blend = modf(clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD, layer);
 	vec3 a = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer), 0.0).rgb;
-	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer + 1.0), 0.0).rgb;
+	if (blend <= 0.001 || layer >= MAX_ROUGHNESS_LOD) {
+		return a;
+	}
+	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, min(layer + 1.0, MAX_ROUGHNESS_LOD)), 0.0).rgb;
 	return mix(a, b, blend);
 }
 
@@ -546,9 +561,42 @@ void main() {
 	// Texture sampling.
 	vec4 albedo_tex = sample_material_texture(mat.albedo_texture_idx, uv, mat.flags);
 	vec3 albedo = albedo_tex.rgb * mat.albedo_color.rgb;
-	vec3 orm = sample_material_texture(mat.orm_texture_idx, uv, mat.flags).rgb;
-	float roughness = saturate(orm.g * mat.roughness);
-	float metalness = saturate(orm.b * mat.metallic);
+	if ((mat.flags & (1u << 7)) != 0u) {
+		GeometryData vc_geom = geometries[h.geometry_idx];
+		uint vc_i0, vc_i1, vc_i2;
+		get_triangle_indices(vc_geom, vc_i0, vc_i1, vc_i2);
+		vec3 vc_bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
+		vec3 vcol = fetch_color(vc_geom, vc_i0, vc_i1, vc_i2, vc_bary).rgb;
+		if ((mat.flags & (1u << 14)) != 0u) {
+			vcol = mix(pow((vcol + vec3(0.055)) * (1.0 / 1.055), vec3(2.4)), vcol * (1.0 / 12.92), lessThan(vcol, vec3(0.04045)));
+		}
+		albedo *= vcol;
+	}
+
+	vec3 orm = vec3(1.0, 1.0, 1.0);
+	float roughness = saturate(mat.roughness);
+	float metalness = saturate(mat.metallic);
+	if ((mat.flags & (1u << 4)) != 0u) {
+		// ORMMaterial3D: R=AO, G=Roughness, B=Metallic.
+		orm = sample_material_texture(mat.orm_texture_idx, uv, mat.flags).rgb;
+		roughness = saturate(orm.g * mat.roughness);
+		metalness = saturate(orm.b * mat.metallic);
+	} else {
+		if ((mat.flags & (1u << 5)) != 0u) {
+			vec4 r_sample = sample_material_texture(mat.orm_texture_idx, uv, mat.flags);
+			uint r_ch = (mat.flags >> 8u) & 7u;
+			float r_tex = (r_ch == 0u) ? r_sample.r : ((r_ch == 1u) ? r_sample.g : ((r_ch == 2u) ? r_sample.b : ((r_ch == 3u) ? r_sample.a : dot(r_sample.rgb, vec3(0.3333333)))));
+			roughness = saturate(r_tex * mat.roughness);
+			orm.g = r_tex;
+		}
+		if ((mat.flags & (1u << 6)) != 0u) {
+			vec4 m_sample = sample_material_texture(mat.metallic_texture_idx, uv, mat.flags);
+			uint m_ch = (mat.flags >> 11u) & 7u;
+			float m_tex = (m_ch == 0u) ? m_sample.r : ((m_ch == 1u) ? m_sample.g : ((m_ch == 2u) ? m_sample.b : ((m_ch == 3u) ? m_sample.a : dot(m_sample.rgb, vec3(0.3333333)))));
+			metalness = saturate(m_tex * mat.metallic);
+			orm.b = m_tex;
+		}
+	}
 
 	// The emission colour and strength stand on their own; an emission texture, when
 	// present, modulates them. Gating the whole term on the texture flag would drop
@@ -659,15 +707,18 @@ void main() {
 	vec2 rt_uv = fetch_uv(geom, i0, i1, i2, bary);
 	TBNResult ah_tbn = fetch_tbn(geom, i0, i1, i2, bary);
 
-	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
-	mat3 normal_matrix = mat3(
-			normalize(model_rotation[0]),
-			normalize(model_rotation[1]),
-			normalize(model_rotation[2]));
+	mat3 obj_to_world = mat3(gl_ObjectToWorldEXT);
+	mat3 normal_matrix = transpose(mat3(gl_WorldToObjectEXT));
+	float handedness = (determinant(obj_to_world) < 0.0) ? -1.0 : 1.0;
 
-	vec3 rt_normal = normalize(normal_matrix * ah_tbn.normal);
-	vec3 rt_tangent = normalize(normal_matrix * ah_tbn.tangent);
-	vec3 rt_bitangent = cross(rt_normal, rt_tangent) * ah_tbn.bitangent_sign;
+	vec3 rt_wn = normal_matrix * ah_tbn.normal;
+	float rt_wn_len2 = dot(rt_wn, rt_wn);
+	vec3 rt_normal = (rt_wn_len2 > 1e-12) ? (rt_wn * inversesqrt(rt_wn_len2)) : vec3(0.0, 1.0, 0.0);
+	vec3 rt_wt = obj_to_world * ah_tbn.tangent;
+	rt_wt -= rt_normal * dot(rt_wt, rt_normal);
+	float rt_wt_len2 = dot(rt_wt, rt_wt);
+	vec3 rt_tangent = (rt_wt_len2 > 1e-12) ? (rt_wt * inversesqrt(rt_wt_len2)) : normalize(cross(abs(rt_normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), rt_normal));
+	vec3 rt_bitangent = cross(rt_normal, rt_tangent) * (ah_tbn.bitangent_sign * handedness);
 
 	bool rt_front_face = (gl_HitKindEXT == gl_HitKindFrontFacingTriangleEXT);
 	if (!rt_front_face) {

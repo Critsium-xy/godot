@@ -655,10 +655,8 @@ bool SceneShaderRaytracing::is_hg_ready_in_bundle(uint32_t p_slot_index, uint32_
 	return b.live_ready_mask[p_slot_index];
 }
 
-uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_enabled) {
+uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_enabled, bool p_dlss_rr_available) {
 	uint32_t flags = RT_FLAG_NONE;
-	uint32_t sample_count = 1;
-	uint32_t max_bounces = 3;
 
 	if (p_environment.is_valid()) {
 		RendererEnvironmentStorage *env_storage = RendererEnvironmentStorage::get_singleton();
@@ -685,9 +683,7 @@ uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_e
 			}
 		}
 
-		sample_count = MAX(1, env_storage->environment_get_pathtracing_samples_per_pixel(p_environment));
-		max_bounces = CLAMP(env_storage->environment_get_pathtracing_max_bounces(p_environment), 1, 8);
-		if (env_storage->environment_get_pathtracing_denoiser(p_environment) == RSE::PT_DENOISER_DLSS_RAY_RECONSTRUCTION) {
+		if (p_dlss_rr_available && env_storage->environment_get_pathtracing_denoiser(p_environment) == RSE::PT_DENOISER_DLSS_RAY_RECONSTRUCTION) {
 			flags |= RT_FLAG_DLSS_RR_ENABLED;
 		}
 	}
@@ -696,12 +692,14 @@ uint32_t SceneShaderRaytracing::compute_rt_flags(RID p_environment, bool p_fog_e
 		flags |= RT_FLAG_FOG_ENABLED;
 	}
 
-	if (GLOBAL_GET("rendering/pathtracing/use_shader_execution_reordering") &&
+	if (GLOBAL_GET_CACHED(bool, "rendering/pathtracing/use_shader_execution_reordering") &&
 			RD::get_singleton() && RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_INVOCATION_REORDER)) {
 		flags |= RT_FLAG_SER_ENABLED;
 	}
 
-	return rt_flags_pack(flags, sample_count, max_bounces);
+	// Only compile-time feature bits key the RT pipeline cache; samples_per_pixel
+	// and max_bounces are read dynamically from the per-frame rt_params UBO.
+	return flags;
 }
 
 SceneShaderRaytracing *SceneShaderRaytracing::get_singleton() {

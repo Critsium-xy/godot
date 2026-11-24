@@ -31,11 +31,10 @@ HitData compute_hit_data() {
 	h.geometry_idx = gl_InstanceCustomIndexEXT;
 	GeometryData geom = geometries[h.geometry_idx];
 
-	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
-	mat3 normal_matrix = mat3(
-			normalize(model_rotation[0]),
-			normalize(model_rotation[1]),
-			normalize(model_rotation[2]));
+	mat3 obj_to_world = mat3(gl_ObjectToWorldEXT);
+	// Normals transform by inverse-transpose (handles non-uniform & negative/mirrored scales accurately).
+	mat3 normal_matrix = transpose(mat3(gl_WorldToObjectEXT));
+	float handedness = (determinant(obj_to_world) < 0.0) ? -1.0 : 1.0;
 
 #ifdef ENABLE_INTERSECTION_SHADERS
 	if ((geom.flags & FLAG_PROCEDURAL) != 0u) {
@@ -43,9 +42,19 @@ HitData compute_hit_data() {
 		h.color = vec4(1.0);
 		vec3 obj_normal = normalize(unpackSnorm4x8(hit_attribs.packed_normal).xyz);
 		vec3 obj_tangent = normalize(unpackSnorm4x8(hit_attribs.packed_tangent).xyz);
-		h.geometry_normal = normalize(normal_matrix * obj_normal);
-		h.tangent = normalize(normal_matrix * obj_tangent);
-		h.bitangent = cross(h.geometry_normal, h.tangent);
+		vec3 wn = normal_matrix * obj_normal;
+		float wn_len2 = dot(wn, wn);
+		h.geometry_normal = (wn_len2 > 1e-12) ? (wn * inversesqrt(wn_len2)) : vec3(0.0, 1.0, 0.0);
+		vec3 wt = obj_to_world * obj_tangent;
+		wt -= h.geometry_normal * dot(wt, h.geometry_normal);
+		float wt_len2 = dot(wt, wt);
+		if (wt_len2 > 1e-12) {
+			h.tangent = wt * inversesqrt(wt_len2);
+		} else {
+			vec3 up = abs(h.geometry_normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+			h.tangent = normalize(cross(up, h.geometry_normal));
+		}
+		h.bitangent = cross(h.geometry_normal, h.tangent) * handedness;
 
 		h.is_front_face = (dot(h.geometry_normal, -gl_WorldRayDirectionEXT) > 0.0);
 		if (!h.is_front_face) {
@@ -56,7 +65,7 @@ HitData compute_hit_data() {
 	{
 		// Triangle hit: fetch vertex attributes via BDA only for triangle geometry.
 		// Custom hit groups may reference vertex color in their fragment code, so
-		// pull all attributes; default HGs can skip color for perf.
+		// pull all attributes; default HGs can skip color unless needed.
 #ifdef RT_CUSTOM_HIT_GROUP
 		VertexAttributes attrs = fetch_vertex_attributes(geom, attribs, FETCH_ALL);
 #else
@@ -65,9 +74,19 @@ HitData compute_hit_data() {
 		h.uv = attrs.uv;
 		h.color = attrs.color;
 
-		h.geometry_normal = normalize(normal_matrix * attrs.normal);
-		h.tangent = normalize(normal_matrix * attrs.tangent);
-		h.bitangent = cross(h.geometry_normal, h.tangent) * attrs.bitangent_sign;
+		vec3 wn = normal_matrix * attrs.normal;
+		float wn_len2 = dot(wn, wn);
+		h.geometry_normal = (wn_len2 > 1e-12) ? (wn * inversesqrt(wn_len2)) : vec3(0.0, 1.0, 0.0);
+		vec3 wt = obj_to_world * attrs.tangent;
+		wt -= h.geometry_normal * dot(wt, h.geometry_normal);
+		float wt_len2 = dot(wt, wt);
+		if (wt_len2 > 1e-12) {
+			h.tangent = wt * inversesqrt(wt_len2);
+		} else {
+			vec3 up = abs(h.geometry_normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+			h.tangent = normalize(cross(up, h.geometry_normal));
+		}
+		h.bitangent = cross(h.geometry_normal, h.tangent) * (attrs.bitangent_sign * handedness);
 
 		h.is_front_face = (gl_HitKindEXT == gl_HitKindFrontFacingTriangleEXT);
 		if (!h.is_front_face) {
@@ -500,13 +519,6 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 	// Emissive contribution.
 	ps.radiance += ps.throughput * m.emissive;
 
-	// Bounce limit check.
-	if (total_bounces >= RT_GET_MAX_BOUNCES() || diffuse_bounces >= MAX_DIFFUSE_BOUNCES) {
-		ps.packed_bounces_flags = set_path_terminated(ps.packed_bounces_flags);
-		path_pack(payload, ps);
-		return;
-	}
-
 	// BRDF material setup.
 	MaterialProperties brdf_mat;
 	brdf_mat.baseColor = m.albedo;
@@ -583,6 +595,14 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 		vec3 direct_light = lights_evaluate_direct_lighting(
 				hit_pos_offset, N, V, brdf_mat, ps.rng_state, is_indirect, rt_light_count);
 		ps.radiance += ps.throughput * direct_light;
+	}
+
+	// Bounce limit check AFTER NEE so the final traced bounce still collects direct lighting
+	// instead of discarding its traced hit with emissive-only output.
+	if (total_bounces >= RT_GET_MAX_BOUNCES() || diffuse_bounces >= MAX_DIFFUSE_BOUNCES) {
+		ps.packed_bounces_flags = set_path_terminated(ps.packed_bounces_flags);
+		path_pack(payload, ps);
+		return;
 	}
 
 	// =================================================================

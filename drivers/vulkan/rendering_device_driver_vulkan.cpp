@@ -2684,6 +2684,9 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	// Preserve underlying VkDeviceMemory for DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY (e.g. Streamline/DLSS),
+	// while keeping allocation.handle null so texture_free never frees the owner's memory.
+	tex_info->allocation.info.deviceMemory = owner_tex_info->allocation.info.deviceMemory;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image)));
@@ -2737,6 +2740,9 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	// Preserve underlying VkDeviceMemory for DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY (e.g. Streamline/DLSS),
+	// while keeping allocation.handle null so texture_free never frees the owner's memory.
+	tex_info->allocation.info.deviceMemory = owner_tex_info->allocation.info.deviceMemory;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX (%d %d %d %d)", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image), p_mipmap, p_mipmaps, p_layer, p_layers));

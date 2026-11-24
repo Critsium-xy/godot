@@ -419,6 +419,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		context->current_dlss_d_options.outputWidth = context->current_dlss_options.outputWidth;
 		context->current_dlss_d_options.outputHeight = context->current_dlss_options.outputHeight;
 		context->current_dlss_d_options.colorBuffersHDR = sl::Boolean::eTrue;
+		context->current_dlss_d_options.preExposure = 1.0f;
+		context->current_dlss_d_options.exposureScale = MAX(0.001f, p_params.exposure_scale);
 		context->current_dlss_d_options.alphaUpscalingEnabled = p_params.dlss_rr_alpha_upscaling ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		context->current_dlss_d_options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked; // World normal XYZ + roughness W.
 
@@ -488,7 +490,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		context->constants.cameraNear = p_params.z_near;
 		context->constants.cameraFar = p_params.z_far;
-		context->constants.cameraFOV = Math::deg_to_rad(p_params.fovy);
+		context->constants.cameraFOV = p_params.cam_projection.is_orthogonal() ? 0.0f : Math::deg_to_rad(p_params.fovy);
 		context->constants.cameraMotionIncluded = sl::Boolean::eTrue;
 		context->constants.cameraAspectRatio = static_cast<float>(context->current_dlss_options.outputWidth) / static_cast<float>(context->current_dlss_options.outputHeight);
 		context->constants.cameraPinholeOffset = sl::float2(0.0f, 0.0f);

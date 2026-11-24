@@ -99,6 +99,11 @@ public:
 	void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization);
 	float camera_attributes_get_exposure_normalization_factor(RID p_camera_attributes);
 
+	_FORCE_INLINE_ float camera_attributes_get_exposure_multiplier(RID p_camera_attributes) {
+		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
+		return cam_attributes ? cam_attributes->exposure_multiplier : 1.0f;
+	}
+
 	void camera_attributes_set_auto_exposure(RID p_camera_attributes, bool p_enable, float p_min_sensitivity, float p_max_sensitivity, float p_speed, float p_scale);
 	float camera_attributes_get_auto_exposure_min_sensitivity(RID p_camera_attributes);
 	float camera_attributes_get_auto_exposure_max_sensitivity(RID p_camera_attributes);

@@ -52,7 +52,7 @@ vec3 dlssrr_env_brdf_approx(vec3 f0, float roughness, float n_dot_v) {
 	vec4 r = roughness * c0 + c1;
 	float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
 	vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-	return (f0 * ab.x + ab.y) * 2.0;
+	return f0 * ab.x + ab.y;
 }
 
 vec3 dlssrr_encode_diffuse_albedo(vec3 diffuse_albedo) {
@@ -170,7 +170,7 @@ void main() {
 	vec3 specular_albedo = clamp(dlssrr_env_brdf_approx(f0, roughness, n_dot_v), vec3(0.04), vec3(1.0));
 
 	float spec_hit_dist = -1.0;
-	if (bool(params.flags & DLSS_RR_GUIDE_FLAG_HAS_RT_REFL_HIT_DIST)) {
+	if (roughness < 0.25 && bool(params.flags & DLSS_RR_GUIDE_FLAG_HAS_RT_REFL_HIT_DIST)) {
 		float hd = textureLod(rt_refl_hit_dist_buffer, uv, 0.0).r;
 		spec_hit_dist = (hd > 0.0) ? hd : -1.0;
 	}

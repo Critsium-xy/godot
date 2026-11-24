@@ -106,7 +106,7 @@ struct alignas(16) RT_MaterialData {
 	float emission_strength;
 	float metallic;
 	float roughness;
-	float ao_strength;
+	uint32_t metallic_texture_idx; // Independent metallic texture (when RT_MAT_FLAG_HAS_METALLIC_TEX set).
 	uint32_t flags;
 	float uv1_scale[2];
 	float uv1_offset[2];
@@ -136,7 +136,7 @@ struct alignas(16) RT_LightData {
 	float indirect_energy;
 	float inv_spot_attenuation;
 	float cos_spot_angle;
-	float _pad0;
+	float shadow_enabled;
 	float spot_direction[3];
 	float _pad1;
 };
@@ -157,9 +157,17 @@ enum {
 
 // Material flags for RT (matches GLSL mat_flags bit layout).
 enum {
-	RT_MAT_FLAG_HAS_NORMAL_MAP = 1u,
-	RT_MAT_FLAG_HAS_EMISSION_TEX = 2u,
-	RT_MAT_FLAG_POINT_FILTER = 4u,
+	RT_MAT_FLAG_HAS_NORMAL_MAP = 1u << 0,
+	RT_MAT_FLAG_HAS_EMISSION_TEX = 1u << 1,
+	RT_MAT_FLAG_POINT_FILTER = 1u << 2,
+	RT_MAT_FLAG_HAS_ALPHA_SCISSOR = 1u << 3,
+	RT_MAT_FLAG_HAS_ORM_TEX = 1u << 4,
+	RT_MAT_FLAG_HAS_ROUGHNESS_TEX = 1u << 5,
+	RT_MAT_FLAG_HAS_METALLIC_TEX = 1u << 6,
+	RT_MAT_FLAG_VERTEX_COLOR_ALBEDO = 1u << 7,
+	RT_MAT_ROUGH_CH_SHIFT = 8u,
+	RT_MAT_METAL_CH_SHIFT = 11u,
+	RT_MAT_FLAG_VERTEX_COLOR_SRGB = 1u << 14,
 };
 
 // Index format for RT geometry (matches GLSL fetch_indices).

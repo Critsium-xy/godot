@@ -182,8 +182,10 @@ TBNResult fetch_tbn_uncompressed_vertex(in GeometryData geom, uint idx) {
 
 		vec2 t_oct = vec2(t_raw.x, abs(t_raw.y) * 2.0 - 1.0);
 		result.tangent = oct_to_vec3(t_oct);
-		result.bitangent_sign = sign(t_raw.y);
-		result.binormal = normalize(cross(result.normal, result.tangent) * result.bitangent_sign);
+		result.bitangent_sign = (t_raw.y >= 0.0) ? 1.0 : -1.0;
+		vec3 raw_b = cross(result.normal, result.tangent) * result.bitangent_sign;
+		float b_len2 = dot(raw_b, raw_b);
+		result.binormal = (b_len2 > 1e-12) ? (raw_b * inversesqrt(b_len2)) : vec3(0.0, 0.0, 1.0);
 	} else {
 		result.tangent = vec3(1.0, 0.0, 0.0);
 		result.binormal = vec3(0.0, 0.0, 1.0);
@@ -217,10 +219,23 @@ TBNResult fetch_tbn(in GeometryData geom, uint i0, uint i1, uint i2, vec3 bary) 
 		t2 = fetch_tbn_uncompressed_vertex(geom, i2);
 	}
 
-	result.normal = normalize(bary.x * t0.normal + bary.y * t1.normal + bary.z * t2.normal);
-	result.tangent = normalize(bary.x * t0.tangent + bary.y * t1.tangent + bary.z * t2.tangent);
-	result.binormal = normalize(bary.x * t0.binormal + bary.y * t1.binormal + bary.z * t2.binormal);
-	result.bitangent_sign = sign(bary.x * t0.bitangent_sign + bary.y * t1.bitangent_sign + bary.z * t2.bitangent_sign);
+	vec3 interp_n = bary.x * t0.normal + bary.y * t1.normal + bary.z * t2.normal;
+	float n_len2 = dot(interp_n, interp_n);
+	result.normal = (n_len2 > 1e-12) ? (interp_n * inversesqrt(n_len2)) : vec3(0.0, 1.0, 0.0);
+
+	vec3 interp_t = bary.x * t0.tangent + bary.y * t1.tangent + bary.z * t2.tangent;
+	float t_len2 = dot(interp_t, interp_t);
+	if (t_len2 > 1e-12) {
+		result.tangent = interp_t * inversesqrt(t_len2);
+	} else {
+		vec3 up = abs(result.normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+		result.tangent = normalize(cross(up, result.normal));
+	}
+
+	vec3 interp_b = bary.x * t0.binormal + bary.y * t1.binormal + bary.z * t2.binormal;
+	float b_len2 = dot(interp_b, interp_b);
+	result.bitangent_sign = ((bary.x * t0.bitangent_sign + bary.y * t1.bitangent_sign + bary.z * t2.bitangent_sign) >= 0.0) ? 1.0 : -1.0;
+	result.binormal = (b_len2 > 1e-12) ? (interp_b * inversesqrt(b_len2)) : cross(result.normal, result.tangent) * result.bitangent_sign;
 
 	return result;
 }
