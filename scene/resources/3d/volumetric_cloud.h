@@ -83,7 +83,7 @@ private:
 	float back_anisotropy = -0.25f;
 	int multi_scatter_octaves = 3;
 	float ambient_occlusion_strength = 0.65f;
-	float silver_lining_intensity = 0.85f;
+	float silver_lining_intensity = 0.55f;
 	Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
 	float ambient_sky_affect = 0.85f;
 	float aerial_perspective_distance = 65000.0f;
@@ -98,8 +98,8 @@ private:
 	int shadow_map_size = 512;
 	float shadow_coverage_radius = 16000.0f;
 	float shadow_strength = 0.85f;
-	float god_rays_intensity = 0.65f;
-	float god_rays_density = 0.55f;
+	float god_rays_intensity = 0.35f;
+	float god_rays_density = 0.40f;
 	float god_rays_max_distance = 16000.0f;
 
 	// Quality & denoising.

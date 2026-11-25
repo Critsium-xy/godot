@@ -159,8 +159,8 @@ vec3 vc_sample_transmittance(sampler2D trans_lut, float altitude_m, float mu) {
 	float d_min = r_top - r;
 	float d_max = rho + H;
 	vec2 uv = clamp(vec2((d - d_min) / max(d_max - d_min, 1e-5), rho / max(H, 1e-5)), vec2(0.0), vec2(1.0));
-	// Slight boost (1.18) keeps high-noon clouds bright white while low sun/moon angles shift golden -> crimson.
-	return textureLod(trans_lut, uv, 0.0).rgb * 1.18;
+	// Slight boost (1.05) keeps high-noon clouds crisp white while low sun/moon angles shift golden -> crimson.
+	return textureLod(trans_lut, uv, 0.0).rgb * 1.05;
 }
 
 // Ray-sphere intersection for planetary cloud shell centered at (0, -earth_radius_m, 0).
@@ -645,20 +645,22 @@ vec3 vc_march_god_rays(
 	}
 
 	float t_max = min(max_dist, vc.god_rays_max_distance);
-	if (ro.y >= vc.cloud_ceiling && rd.y >= 0.0) {
+	if (ro.y >= vc.cloud_floor && rd.y >= 0.0) {
 		return vec3(0.0);
 	}
-	if (rd.y > 0.005 && ro.y < vc.cloud_ceiling) {
-		t_max = min(t_max, (vc.cloud_ceiling - ro.y) / rd.y);
+	// Smooth analytical clamp to cloud_floor (below the cloud base) so ray march length
+	// never jumps discontinuously at cloud silhouette edges.
+	if (rd.y > 0.005 && ro.y < vc.cloud_floor) {
+		t_max = min(t_max, (vc.cloud_floor - ro.y) / rd.y);
 	}
 	if (t_max <= 10.0) {
 		return vec3(0.0);
 	}
 
-	const int SHAFT_STEPS = 28;
+	const int SHAFT_STEPS = 24;
 	float inv_steps = 1.0 / float(SHAFT_STEPS);
 	float dy = max(vc.sun_direction.y, 0.12);
-	float h_scale = max(vc.cloud_floor * 1.35, 900.0);
+	float h_scale = max(vc.cloud_floor * 1.25, 800.0);
 
 	float accum = 0.0;
 	float prev_t = 0.0;
@@ -671,7 +673,7 @@ vec3 vc_march_god_rays(
 		prev_t = t_next;
 
 		vec3 pos = ro + rd * t;
-		if (pos.y >= vc.cloud_ceiling) {
+		if (pos.y >= vc.cloud_floor) {
 			continue;
 		}
 
@@ -684,18 +686,18 @@ vec3 vc_march_god_rays(
 
 		float raw_s = textureLod(cloud_shadow_tex, uv, 0.0).r;
 		float lit = pow(smoothstep(0.15, 0.85, raw_s), 1.35);
-		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(vc.cloud_ceiling * 0.85, vc.cloud_floor * 0.95, pos.y);
-		float dist_atten = exp(-t * 0.000045);
+		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(vc.cloud_floor, vc.cloud_floor * 0.72, pos.y);
+		float dist_atten = exp(-t * 0.000055);
 		accum += lit * h_atten * dist_atten * ds;
 	}
 
 	float cos_theta = dot(rd, vc.sun_direction);
-	float fwd_phase = min(vc_hg_phase(cos_theta, 0.76), 2.4);
-	float phase = mix(VC_INV_4PI * 0.28, fwd_phase, 0.88);
+	float fwd_phase = min(vc_hg_phase(cos_theta, 0.76), 2.0);
+	float phase = mix(VC_INV_4PI * 0.25, fwd_phase, 0.88);
 
 	float mid_alt_m = 0.35 * vc.cloud_floor;
 	vec3 sun_trans = vc_sample_transmittance(trans_lut, mid_alt_m, vc.sun_direction.y);
-	float scatter = accum * (0.00095 * vc.god_rays_density) * vc.god_rays_intensity;
-	vec3 shafts = vc.sun_color * sun_trans * vc.sun_energy * sun_up * phase * scatter * 6.5;
-	return shafts / (1.0 + shafts * 0.45);
+	float scatter = accum * (0.00065 * vc.god_rays_density) * vc.god_rays_intensity;
+	vec3 shafts = vc.sun_color * sun_trans * vc.sun_energy * sun_up * phase * scatter * 3.5;
+	return shafts / (1.0 + shafts * 0.65);
 }
