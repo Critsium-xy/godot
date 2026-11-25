@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_noise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_raymarch.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_shadow.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_baked.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_temporal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
@@ -117,6 +118,17 @@ public:
 		uint64_t version = 1;
 	};
 
+	struct CloudShadowParams {
+		bool active = false;
+		bool affects_volumetric_fog = false;
+		RID shadow_map;
+		Vector2 center_xz;
+		float inv_size = 0.0f; // 1.0 / (2.0 * radius)
+		float cloud_floor = 1500.0f;
+		float cloud_ceiling = 7500.0f;
+		Vector3 light_dir = Vector3(0.0f, 1.0f, 0.0f);
+	};
+
 	class VolumetricCloudBuffers : public RenderBufferCustomDataRD {
 		GDCLASS(VolumetricCloudBuffers, RenderBufferCustomDataRD);
 
@@ -139,6 +151,11 @@ public:
 		int sky_baked_tile_idx = 0;
 		bool sky_baked_needs_full_init = true;
 
+		// 2D World-Space Cloud Shadow Map (R16F, works in both Sky-Baked & Volumetric modes).
+		int shadow_map_size = 0;
+		RID shadow_map;
+		CloudShadowParams shadow_params;
+
 		uint32_t frame_index = 0;
 		int last_render_mode = -1;
 		uint64_t last_cloud_version = 0;
@@ -146,6 +163,7 @@ public:
 
 		void ensure_volumetric_buffers(const Size2i &p_size);
 		void ensure_sky_baked_buffers(int p_size);
+		void ensure_shadow_map(int p_size);
 		void free_buffers();
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
@@ -273,6 +291,10 @@ private:
 	RID composite_shader_version;
 	RID composite_pipelines[2]; // 0 = SKY_BAKED, 1 = VOLUMETRIC
 
+	VolumetricCloudShadowShaderRD shadow_shader;
+	RID shadow_shader_version;
+	RID shadow_pipeline;
+
 	RID ubo;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
@@ -302,6 +324,9 @@ public:
 	const CloudData *get_cloud_data(RID p_rid) const { return cloud_owner.get_or_null(p_rid); }
 
 	bool is_cloud_active(RID p_cloud_rid) const;
+
+	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
+	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 
 	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time);
 

@@ -911,8 +911,29 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
+	scene_state.ubo.cloud_shadow_bounds[0] = 0.0f;
+	scene_state.ubo.cloud_shadow_bounds[1] = 0.0f;
+	scene_state.ubo.cloud_shadow_bounds[2] = 0.0f;
+	scene_state.ubo.cloud_shadow_bounds[3] = 0.0f;
+	scene_state.ubo.cloud_shadow_light_dir_ceiling[0] = 0.0f;
+	scene_state.ubo.cloud_shadow_light_dir_ceiling[1] = 1.0f;
+	scene_state.ubo.cloud_shadow_light_dir_ceiling[2] = 0.0f;
+	scene_state.ubo.cloud_shadow_light_dir_ceiling[3] = 0.0f;
 
 	if (rd.is_valid()) {
+		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_data->reflection_probe.is_null()) {
+			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rd);
+			if (cs.active) {
+				scene_state.ubo.cloud_shadow_bounds[0] = cs.center_xz.x;
+				scene_state.ubo.cloud_shadow_bounds[1] = cs.center_xz.y;
+				scene_state.ubo.cloud_shadow_bounds[2] = cs.inv_size;
+				scene_state.ubo.cloud_shadow_bounds[3] = cs.cloud_floor;
+				scene_state.ubo.cloud_shadow_light_dir_ceiling[0] = cs.light_dir.x;
+				scene_state.ubo.cloud_shadow_light_dir_ceiling[1] = cs.light_dir.y;
+				scene_state.ubo.cloud_shadow_light_dir_ceiling[2] = cs.light_dir.z;
+				scene_state.ubo.cloud_shadow_light_dir_ceiling[3] = cs.cloud_ceiling;
+			}
+		}
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
 			scene_state.ubo.gi_upscale_for_msaa = true;
 		}
@@ -1733,6 +1754,18 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.rt_colored_translucent = p_rt_colored_translucent;
 		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
 
+		if (RendererRD::VolumetricCloudsRD::get_singleton()) {
+			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(p_render_buffers);
+			if (cs.active && cs.affects_volumetric_fog) {
+				settings.cloud_shadow_map = cs.shadow_map;
+				settings.cloud_shadow_center_xz = cs.center_xz;
+				settings.cloud_shadow_inv_size = cs.inv_size;
+				settings.cloud_shadow_floor = cs.cloud_floor;
+				settings.cloud_shadow_ceiling = cs.cloud_ceiling;
+				settings.cloud_shadow_light_dir = cs.light_dir;
+			}
+		}
+
 		RendererRD::Fog::get_singleton()->volumetric_fog_update(settings, p_cam_projection, p_cam_transform, p_prev_cam_inv_transform, p_shadow_atlas, p_directional_light_count, p_use_directional_shadows, p_positional_light_count, p_voxel_gi_count, p_fog_volumes);
 	}
 }
@@ -1977,6 +2010,11 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	}
 
 	RENDER_TIMESTAMP("Setup Shadows");
+
+	if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid()) {
+		RID cloud_rid = is_environment(p_render_data->environment) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
+		RendererRD::VolumetricCloudsRD::get_singleton()->render_shadow_map(p_render_data, cloud_rid, time);
+	}
 
 	if (rb.is_valid() && p_use_gi && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
 		Ref<RendererRD::GI::HDDAGI> hddagi = rb->get_custom_data(RB_SCOPE_HDDAGI);
@@ -5661,6 +5699,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 
 		RID rt_trans_depth = (p_render_list == RENDER_LIST_ALPHA && rb_data.is_valid() && rb_data->has_rt_refl_transparent()) ? rb_data->get_rt_refl_transparent_depth() : RID();
 		RID texture = rt_trans_depth.is_valid() ? rt_trans_depth : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 45;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+
+		RID cloud_shadow_tex;
+		if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
+			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
+			if (cs.active) {
+				cloud_shadow_tex = cs.shadow_map;
+			}
+		}
+		RID texture = cloud_shadow_tex.is_valid() ? cloud_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}

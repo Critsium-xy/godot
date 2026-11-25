@@ -422,6 +422,9 @@ protected:
 			float volumetric_fog_inv_length;
 			float volumetric_fog_detail_spread;
 			uint32_t volumetric_fog_pad;
+
+			float cloud_shadow_bounds[4];
+			float cloud_shadow_light_dir_ceiling[4];
 		};
 
 		struct PushConstantUbershader {

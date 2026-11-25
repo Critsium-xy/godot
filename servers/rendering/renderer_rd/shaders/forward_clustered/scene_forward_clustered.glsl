@@ -2832,6 +2832,14 @@ void fragment_shader(in SceneData scene_data) {
 			}
 #endif // !SHADOWS_DISABLED
 
+#if !defined(SHADOWS_DISABLED) && !defined(MODE_RENDER_SDF)
+			if (implementation_data.cloud_shadow_bounds.z > 0.0) {
+				vec3 cs_world_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+				vec3 cs_world_ldir = normalize(mat3(inv_view_matrix) * directional_lights.data[i].direction);
+				shadow *= sample_cloud_shadow(cs_world_pos, cs_world_ldir);
+			}
+#endif
+
 			light_compute(normal, directional_lights.data[i].direction, normalize(view), size_A,
 #ifndef DEBUG_DRAW_PSSM_SPLITS
 					dir_light_color,

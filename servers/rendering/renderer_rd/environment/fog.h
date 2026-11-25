@@ -198,6 +198,9 @@ private:
 
 			float cam_position[3];
 			float pad2;
+
+			float cloud_shadow_bounds[4];
+			float cloud_shadow_light_dir_ceiling[4];
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -343,6 +346,7 @@ public:
 		RID sky_uniform_set;
 
 		int last_shadow_filter = -1;
+		RID last_cloud_shadow_map;
 
 		// If the device doesn't support image atomics, use storage buffers instead.
 		RD::UniformType atomic_type = RD::UNIFORM_TYPE_IMAGE;
@@ -393,6 +397,13 @@ public:
 		const BindlessBlock *pt_rt_bindless = nullptr;
 		bool rt_colored_translucent = false;
 		uint32_t rt_max_translucent_bounces = 8;
+
+		RID cloud_shadow_map;
+		Vector2 cloud_shadow_center_xz;
+		float cloud_shadow_inv_size = 0.0f;
+		float cloud_shadow_floor = 1500.0f;
+		float cloud_shadow_ceiling = 7500.0f;
+		Vector3 cloud_shadow_light_dir = Vector3(0.0f, 1.0f, 0.0f);
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 };

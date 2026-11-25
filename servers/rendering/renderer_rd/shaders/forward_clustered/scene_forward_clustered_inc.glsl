@@ -356,6 +356,9 @@ struct ImplementationData {
 	float volumetric_fog_inv_length;
 	float volumetric_fog_detail_spread;
 	uint volumetric_fog_pad;
+
+	vec4 cloud_shadow_bounds; // xy = center_xz, z = inv_size (0 = disabled), w = cloud_floor
+	vec4 cloud_shadow_light_dir_ceiling; // xyz = world light dir toward sun/moon, w = cloud_ceiling
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -509,6 +512,32 @@ layout(set = 1, binding = 42) uniform texture2DArray rt_shadow_buffer;
 layout(set = 1, binding = 43) uniform texture2D rt_reflection_buffer;
 layout(set = 1, binding = 44) uniform texture2D rt_reflection_transparent_depth_buffer;
 #endif // USE_MULTIVIEW
+
+layout(set = 1, binding = 45) uniform texture2D cloud_shadow_map;
+
+float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
+	if (implementation_data.cloud_shadow_bounds.z <= 0.0) {
+		return 1.0;
+	}
+	if (dot(world_light_dir, implementation_data.cloud_shadow_light_dir_ceiling.xyz) < 0.92) {
+		return 1.0;
+	}
+	float cloud_floor = implementation_data.cloud_shadow_bounds.w;
+	float cloud_ceiling = implementation_data.cloud_shadow_light_dir_ceiling.w;
+	if (world_pos.y >= cloud_ceiling) {
+		return 1.0;
+	}
+	float dy = max(implementation_data.cloud_shadow_light_dir_ceiling.y, 0.12);
+	float t_plane = (cloud_floor - world_pos.y) / dy;
+	vec2 hit_xz = world_pos.xz + implementation_data.cloud_shadow_light_dir_ceiling.xz * t_plane;
+	vec2 uv = (hit_xz - implementation_data.cloud_shadow_bounds.xy) * implementation_data.cloud_shadow_bounds.z + 0.5;
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+		return 1.0;
+	}
+	float s = textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
+	float alt_fade = smoothstep(cloud_floor, cloud_ceiling, world_pos.y);
+	return mix(s, 1.0, alt_fade);
+}
 
 #endif
 

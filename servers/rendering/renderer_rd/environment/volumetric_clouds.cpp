@@ -117,6 +117,26 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_sky_baked_buffers(int p_
 	}
 }
 
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
+	if (shadow_map_size == p_size && shadow_map.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (shadow_map.is_valid()) {
+		rd->free_rid(shadow_map);
+		shadow_map = RID();
+	}
+
+	shadow_map_size = p_size;
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	shadow_map = rd->texture_create(tf, RD::TextureView());
+}
+
 void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
 	RD *rd = RD::get_singleton();
 	if (!rd) {
@@ -137,8 +157,11 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
 	for (int i = 0; i < 3; i++) {
 		free_tex(sky_baked_tex[i]);
 	}
+	free_tex(shadow_map);
 	render_size = Size2i();
 	sky_baked_size = 0;
+	shadow_map_size = 0;
+	shadow_params = CloudShadowParams();
 	history_valid = false;
 	sky_baked_needs_full_init = true;
 }
@@ -191,6 +214,10 @@ void VolumetricCloudsRD::init() {
 		temporal_shader.initialize(modes);
 		temporal_shader_version = temporal_shader.version_create();
 		temporal_pipeline = rd->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
+
+		shadow_shader.initialize(modes);
+		shadow_shader_version = shadow_shader.version_create();
+		shadow_pipeline = rd->compute_pipeline_create(shadow_shader.version_get_shader(shadow_shader_version, 0));
 	}
 
 	{
@@ -246,6 +273,7 @@ void VolumetricCloudsRD::cleanup() {
 		free_if(sky_baked_pipeline);
 		free_if(raymarch_pipeline);
 		free_if(temporal_pipeline);
+		free_if(shadow_pipeline);
 		for (int i = 0; i < 2; i++) {
 			free_if(composite_pipelines[i]);
 		}
@@ -276,6 +304,10 @@ void VolumetricCloudsRD::cleanup() {
 	if (composite_shader_version.is_valid()) {
 		composite_shader.version_free(composite_shader_version);
 		composite_shader_version = RID();
+	}
+	if (shadow_shader_version.is_valid()) {
+		shadow_shader.version_free(shadow_shader_version);
+		shadow_shader_version = RID();
 	}
 
 	noises_generated = false;
@@ -498,6 +530,224 @@ void VolumetricCloudsRD::_store_matrix(const Projection &p_mat, float *r_out) {
 void VolumetricCloudsRD::_store_transform(const Transform3D &p_xform, float *r_out) {
 	Projection p(p_xform);
 	_store_matrix(p, r_out);
+}
+
+VolumetricCloudsRD::CloudShadowParams VolumetricCloudsRD::get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		return CloudShadowParams();
+	}
+	Ref<VolumetricCloudBuffers> cb = p_render_buffers->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	if (cb.is_null() || !cb->shadow_params.active || !cb->shadow_params.shadow_map.is_valid()) {
+		return CloudShadowParams();
+	}
+	return cb->shadow_params;
+}
+
+void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time) {
+	if (!p_render_data || p_render_data->render_buffers.is_null()) {
+		return;
+	}
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	Ref<VolumetricCloudBuffers> cb;
+	if (rb->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		cb = rb->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	}
+
+	const CloudData *cd = is_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
+	if (!cd || !cd->cast_shadows || cd->shadow_strength <= 0.001f || p_render_data->reflection_probe.is_valid()) {
+		if (cb.is_valid()) {
+			cb->shadow_params.active = false;
+		}
+		return;
+	}
+
+	_ensure_default_noises();
+
+	if (cb.is_null()) {
+		cb.instantiate();
+		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
+	}
+
+	int shadow_size = CLAMP(cd->shadow_map_size, 128, 2048);
+	cb->ensure_shadow_map(shadow_size);
+
+	// Resolve primary active directional light (Sun or Moon above horizon).
+	Vector3 sun_dir = Vector3(0.0f, 0.707f, 0.707f);
+	float best_score = -1.0f;
+	LightStorage *light_storage = LightStorage::get_singleton();
+	if (light_storage && p_render_data->lights) {
+		const PagedArray<RID> &lights = *p_render_data->lights;
+		for (uint32_t i = 0; i < lights.size(); i++) {
+			if (!light_storage->owns_light_instance(lights[i])) {
+				continue;
+			}
+			RID base = light_storage->light_instance_get_base_light(lights[i]);
+			if (!base.is_valid() || light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
+				continue;
+			}
+			Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
+			Vector3 d = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
+			Color c = light_storage->light_get_color(base).srgb_to_linear();
+			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
+			float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
+			float score = e * up * lum;
+			if (score > best_score) {
+				best_score = score;
+				sun_dir = d;
+			}
+		}
+	}
+
+	if (sun_dir.y <= 0.01f) {
+		cb->shadow_params.active = false;
+		return;
+	}
+
+	TextureStorage *tex_storage = TextureStorage::get_singleton();
+	RID weather_rd = default_weather_2d;
+	RID shape_rd = default_shape_3d;
+	RID detail_rd = default_detail_3d;
+	RID default_white_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : RID();
+	RID hp1_rd = default_white_rd;
+	RID hp2_rd = default_white_rd;
+	bool has_hp1 = false;
+	bool has_hp2 = false;
+	if (tex_storage) {
+		if (cd->weather_map.is_valid() && tex_storage->owns_texture(cd->weather_map)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->weather_map);
+			if (t.is_valid()) {
+				weather_rd = t;
+			}
+		}
+		if (cd->height_profile_1.is_valid() && tex_storage->owns_texture(cd->height_profile_1)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_1);
+			if (t.is_valid()) {
+				hp1_rd = t;
+				has_hp1 = true;
+			}
+		}
+		if (cd->height_profile_2.is_valid() && tex_storage->owns_texture(cd->height_profile_2)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_2);
+			if (t.is_valid()) {
+				hp2_rd = t;
+				has_hp2 = true;
+			}
+		}
+		if (cd->shape_noise.is_valid() && tex_storage->owns_texture(cd->shape_noise)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->shape_noise);
+			if (t.is_valid()) {
+				shape_rd = t;
+			}
+		}
+		if (cd->detail_noise.is_valid() && tex_storage->owns_texture(cd->detail_noise)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->detail_noise);
+			if (t.is_valid()) {
+				detail_rd = t;
+			}
+		}
+	}
+
+	Vector2 wind_dir = cd->wind_direction.length_squared() > 1e-6f ? cd->wind_direction.normalized() : Vector2(1.0f, 0.0f);
+	float t_sec = float(p_time);
+	float sc = MAX(cd->cloud_scale, 0.005f);
+
+	VolumetricCloudUBO u = {};
+	u.sun_direction[0] = sun_dir.x;
+	u.sun_direction[1] = sun_dir.y;
+	u.sun_direction[2] = sun_dir.z;
+	u.coverage = CLAMP(cd->coverage, 0.0f, 1.0f);
+	u.density = MAX(cd->density, 0.0f);
+	u.cloud_floor = cd->cloud_floor;
+	u.cloud_ceiling = MAX(cd->cloud_ceiling, cd->cloud_floor + 50.0f);
+	u.cloud_scale = sc;
+	u.vertical_noise_detail = MAX(cd->vertical_noise_detail, 0.05f);
+	u.detail_erosion = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
+	u.detail_inversion_height = MAX(cd->detail_inversion_height, 0.0f);
+	u.coverage_density_influence = CLAMP(cd->coverage_density_influence, 0.0f, 1.0f);
+	u.curl_strength = MAX(cd->curl_strength, 0.0f);
+	u.cloud_type_influence = CLAMP(cd->cloud_type_influence, 0.0f, 1.0f);
+	u.cloud_type_scale = MAX(cd->cloud_type_scale, 0.02f);
+	u.cloud_type_bias = cd->cloud_type_bias;
+	u.cloud_type_contrast = MAX(cd->cloud_type_contrast, 0.1f);
+	u.light_absorption = MAX(cd->light_absorption, 0.01f);
+	u.wind_offset[0] = wind_dir.x * cd->wind_speed * sc * t_sec;
+	u.wind_offset[1] = wind_dir.y * cd->wind_speed * sc * t_sec;
+	u.detail_wind_offset[0] = wind_dir.x * cd->detail_wind_speed * sc * t_sec;
+	u.detail_wind_offset[1] = wind_dir.y * cd->detail_wind_speed * sc * t_sec;
+	u.earth_radius_m = 6371000.0f;
+	u.sharpness = CLAMP(cd->sharpness, 0.0f, 1.0f);
+	u.weather_map_as_mask = cd->weather_map_as_mask ? 1.0f : 0.0f;
+	u.weather_map_world_size = MAX(cd->weather_map_world_size, 100.0f);
+	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
+	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
+
+	int eff_count = MIN(int(cd->effectors.size() / 2), 16);
+	u.effector_count = eff_count;
+	for (int i = 0; i < eff_count; i++) {
+		Vector4 pr = cd->effectors[i * 2];
+		Vector4 ep = cd->effectors[i * 2 + 1];
+		u.effector_pos_rad[i][0] = pr.x;
+		u.effector_pos_rad[i][1] = pr.y;
+		u.effector_pos_rad[i][2] = pr.z;
+		u.effector_pos_rad[i][3] = MAX(pr.w, 1.0f);
+		u.effector_params[i][0] = ep.x;
+		u.effector_params[i][1] = MAX(ep.y, 0.05f);
+	}
+
+	// Center shadow map on camera XZ projected onto cloud_floor along sun_dir, snapped to texel grid.
+	float radius = MAX(cd->shadow_coverage_radius, 500.0f);
+	float texel_m = (2.0f * radius) / float(shadow_size);
+	Vector3 cam_pos = p_render_data->scene_data->cam_transform.origin;
+	float dy = MAX(sun_dir.y, 0.12f);
+	float t_cam_plane = (u.cloud_floor - cam_pos.y) / dy;
+	Vector2 raw_center(cam_pos.x + sun_dir.x * t_cam_plane, cam_pos.z + sun_dir.z * t_cam_plane);
+	Vector2 center_xz(Math::floor(raw_center.x / texel_m) * texel_m, Math::floor(raw_center.y / texel_m) * texel_m);
+
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+
+	struct ShadowPushConstant {
+		float center_xz[2];
+		float radius;
+		float strength;
+		int32_t shadow_size;
+		float pad[3];
+	} sp = {
+		{ center_xz.x, center_xz.y },
+		radius,
+		CLAMP(cd->shadow_strength, 0.0f, 1.0f),
+		shadow_size,
+		{ 0.0f, 0.0f, 0.0f }
+	};
+
+	rd->draw_command_begin_label("VolumetricCloud: Shadow Map");
+	RID sh = shadow_shader.version_get_shader(shadow_shader_version, 0);
+	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
+	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
+	RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+	RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, shadow_pipeline);
+	rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6), 0);
+	rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
+	rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+
+	cb->shadow_params.active = true;
+	cb->shadow_params.affects_volumetric_fog = cd->shadow_affects_volumetric_fog;
+	cb->shadow_params.shadow_map = cb->shadow_map;
+	cb->shadow_params.center_xz = center_xz;
+	cb->shadow_params.inv_size = 1.0f / (2.0f * radius);
+	cb->shadow_params.cloud_floor = u.cloud_floor;
+	cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
+	cb->shadow_params.light_dir = sun_dir;
 }
 
 void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time) {
