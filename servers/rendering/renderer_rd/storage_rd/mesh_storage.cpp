@@ -556,6 +556,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
 
+#ifdef RAYTRACING_ENABLED
 	// Free shared static BLASes before freeing the underlying vertex/index buffers.
 	if (!s.rt_blases.is_empty()) {
 		RD *rd = RD::get_singleton();
@@ -566,6 +567,7 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		}
 		s.rt_blases.clear();
 	}
+#endif
 
 	if (s.vertex_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
@@ -632,9 +634,11 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 
 	// Invalidate RT cache and mark shared static BLASes for rebuild.
 	mesh->surfaces[p_surface]->rt_invalidation_counter++;
+#ifdef RAYTRACING_ENABLED
 	for (uint32_t i = 0; i < mesh->surfaces[p_surface]->rt_blases.size(); i++) {
 		mesh->surfaces[p_surface]->rt_blases[i].built = false;
 	}
+#endif
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -683,9 +687,11 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 
 	// Invalidate RT cache and mark shared static BLASes for rebuild.
 	mesh->surfaces[p_surface]->rt_invalidation_counter++;
+#ifdef RAYTRACING_ENABLED
 	for (uint32_t i = 0; i < mesh->surfaces[p_surface]->rt_blases.size(); i++) {
 		mesh->surfaces[p_surface]->rt_blases[i].built = false;
 	}
+#endif
 }
 
 RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const {
@@ -797,6 +803,7 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	return true;
 }
 
+#ifdef RAYTRACING_ENABLED
 RID MeshStorage::mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod_index, bool &r_needs_build, uint64_t *r_size_bytes) {
 	r_needs_build = false;
 	if (r_size_bytes) {
@@ -932,6 +939,7 @@ RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_i
 	}
 	return blas;
 }
+#endif // RAYTRACING_ENABLED
 
 bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data, float p_proxy_lod_bias) const {
 	if (!mesh_get_surface_rt_data(p_mesh, p_surface_index, r_data, p_proxy_lod_bias)) {

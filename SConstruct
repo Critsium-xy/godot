@@ -208,7 +208,9 @@ opts.Add(BoolVariable("opengl3", "Enable the OpenGL/GLES3 rendering driver", Tru
 opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on supported platforms", False))
 opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
 opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
-opts.Add(BoolVariable("use_streamline", "Enable NVIDIA Streamline support (DLSS, Reflex; Windows only)", True))
+opts.Add(BoolVariable("use_streamline", "Enable NVIDIA Streamline support (DLSS Super Resolution, Ray Reconstruction, Reflex; Windows only)", True))
+opts.Add(BoolVariable("raytracing", "Enable hardware ray tracing features (RT Shadows, Reflections, AO, GI, Volumetric Fog RT Shadows)", True))
+opts.Add(BoolVariable("pathtracing", "Enable hardware path tracing renderer (requires raytracing)", True))
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
 opts.Add(BoolVariable("sdl", "Enable the SDL3 input driver", True))
@@ -744,6 +746,11 @@ if not env["rendering_device"] or not (env["forward_mobile_renderer"] or env["fo
     env["d3d12"] = False
     env["metal"] = False
     env["vulkan"] = False
+
+if not env["rendering_device"] or not env["forward_plus_renderer"]:
+    env["raytracing"] = False
+if not env["raytracing"]:
+    env["pathtracing"] = False
 
 # Must happen after the flags' definition, as configure is when most flags
 # are actually handled to change compile options, etc.

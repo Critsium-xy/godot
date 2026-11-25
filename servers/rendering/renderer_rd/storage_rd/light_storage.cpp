@@ -747,6 +747,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
+#ifdef RAYTRACING_ENABLED
 static _FORCE_INLINE_ bool _light_uses_rt_shadows(RSE::LightRayTracedShadowMode p_mode, bool p_default_all_lights) {
 	if (p_mode == RSE::LIGHT_RT_SHADOW_ENABLED) {
 		return true;
@@ -758,6 +759,9 @@ static _FORCE_INLINE_ bool _light_uses_rt_shadows(RSE::LightRayTracedShadowMode 
 }
 
 void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights, bool p_rt_default_all_lights, bool p_rt_volumetric_shadows_only) {
+#else
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, bool p_rt_volumetric_shadows_only) {
+#endif
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -922,6 +926,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
 
+#ifdef RAYTRACING_ENABLED
 					if (p_max_rt_shadow_lights > 0 && r_rt_shadow_lights != nullptr &&
 							_light_uses_rt_shadows(light->raytraced_shadow_mode, p_rt_default_all_lights) &&
 							r_rt_shadow_lights->size() < MIN(p_max_rt_shadow_lights, RTShadowsEffect::MAX_RT_SHADOW_LIGHTS)) {
@@ -939,6 +944,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 						light_data.rt_shadow_index = desc.layer_index;
 						r_rt_shadow_lights->push_back(desc);
 					}
+#endif
 				}
 
 				r_directional_light_count++;
@@ -1261,6 +1267,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 			light_data.soft_shadow_scale = light->param[RSE::LIGHT_PARAM_SHADOW_BLUR];
 
+#ifdef RAYTRACING_ENABLED
 			if (p_max_rt_shadow_lights > 0 && r_rt_shadow_lights != nullptr &&
 					_light_uses_rt_shadows(light->raytraced_shadow_mode, p_rt_default_all_lights) &&
 					r_rt_shadow_lights->size() < MIN(p_max_rt_shadow_lights, RTShadowsEffect::MAX_RT_SHADOW_LIGHTS)) {
@@ -1291,6 +1298,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.rt_shadow_index = desc.layer_index;
 				r_rt_shadow_lights->push_back(desc);
 			}
+#endif
 
 			if (type == RSE::LIGHT_OMNI) {
 				Transform3D proj = (inverse_transform * light_transform).inverse();

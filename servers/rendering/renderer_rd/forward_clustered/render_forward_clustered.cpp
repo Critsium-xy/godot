@@ -146,11 +146,13 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(Rende
 	}
 }
 
+#ifdef STREAMLINE_ENABLED
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_dlss(RendererRD::DLSSEffect *p_effect) {
 	if (dlss_context == nullptr) {
 		dlss_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
 	}
 }
+#endif
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect) {
@@ -173,6 +175,7 @@ bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_tempor
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.last_frame_valid = false;
+#ifdef RAYTRACING_ENABLED
 	ss_effects_data.rt_shadows.history_valid = false;
 	ss_effects_data.rt_shadows.warmup_frames = 0;
 	ss_effects_data.rt_shadows_active = false;
@@ -191,6 +194,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_gi.free_reservoirs();
 	ss_effects_data.rt_gi.free_sharc_buffers();
 	ss_effects_data.rt_gi_active = false;
+#endif
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
@@ -201,12 +205,14 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		render_buffers->clear_context(RB_SCOPE_SS_HIZ);
 		render_buffers->clear_context(RB_SCOPE_SSR_TRANSPARENT);
 		render_buffers->clear_context(RB_SCOPE_SSCS);
+#ifdef RAYTRACING_ENABLED
 		render_buffers->clear_context(RB_SCOPE_RT_SHADOWS);
 		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS);
 		render_buffers->clear_context(RB_SCOPE_RT_REFLECTIONS_TRANSPARENT);
 		render_buffers->clear_context(RB_SCOPE_RT_AO);
 		render_buffers->clear_context(RB_SCOPE_RT_GI);
 		render_buffers->clear_context(RB_SCOPE_HWRT_DEBUG);
+#endif
 		render_buffers->clear_context(RB_SCOPE_HYBRID_DLSS_RR);
 
 		// Path-tracing subclass frees its per-viewport RT/DLSS-RR state (no-op otherwise).
@@ -225,10 +231,12 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		fsr2_context = nullptr;
 	}
 
+#ifdef STREAMLINE_ENABLED
 	if (dlss_context) {
 		memdelete(dlss_context);
 		dlss_context = nullptr;
 	}
+#endif
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	if (mfx_temporal_context) {
@@ -964,6 +972,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.ss_effects_flags = 0;
 	}
 
+#ifdef RAYTRACING_ENABLED
 	if (get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && p_render_data->reflection_probe.is_null() && rd.is_valid() && rd->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
 		Ref<RenderBufferDataForwardClustered> rb_data = rd->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 		if (rb_data.is_valid()) {
@@ -1001,6 +1010,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			}
 		}
 	}
+#endif
 
 	if (uniform_buffer_index >= scene_state.implementation_uniform_buffers.size()) {
 		uint32_t from = scene_state.implementation_uniform_buffers.size();
@@ -1703,13 +1713,17 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.sky = &sky;
 		settings.gi = &gi;
 		settings.ibl_exposure_normalization = p_ibl_exposure_normalization;
+#ifdef RAYTRACING_ENABLED
 		settings.hwrt_scene = hwrt_scene;
 		settings.use_rt_shadows = p_use_rt_shadows && !p_use_pt_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
+#endif
+#ifdef PATHTRACING_ENABLED
 		settings.use_pt_rt_shadows = p_use_pt_rt_shadows && p_pt_rt_tlas.is_valid();
 		settings.pt_rt_tlas = p_pt_rt_tlas;
 		settings.pt_rt_geometry_buffer = p_pt_rt_geometry_buffer;
 		settings.pt_rt_material_buffer = p_pt_rt_material_buffer;
 		settings.pt_rt_bindless = p_pt_rt_bindless;
+#endif
 		settings.rt_colored_translucent = p_rt_colored_translucent;
 		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
 
@@ -1929,7 +1943,11 @@ void RenderForwardClustered::_setup_lights_cluster_decals(RenderDataRD *p_render
 
 	r_directional_light_count = 0;
 	r_positional_light_count = 0;
+#ifdef RAYTRACING_ENABLED
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, r_directional_light_count, r_positional_light_count, p_render_data->directional_light_soft_shadows, 0, nullptr, false, p_rt_volumetric_shadows_only);
+#else
+	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, r_directional_light_count, r_positional_light_count, p_render_data->directional_light_soft_shadows, p_rt_volumetric_shadows_only);
+#endif
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
 	p_render_data->directional_light_count = r_directional_light_count;
@@ -2164,6 +2182,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
+#ifdef RAYTRACING_ENABLED
 	uint32_t max_rt_shadow_lights = 0;
 	LocalVector<RendererRD::RTShadowsEffect::LightDesc> rt_shadow_lights;
 	const bool prev_rt_shadows_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_shadows_active : false;
@@ -2632,6 +2651,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			RenderingServerDefault::redraw_request();
 		}
 	}
+#else
+	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
+	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
+#endif
 
 	p_render_data->directional_light_count = directional_light_count;
 
@@ -2642,12 +2665,18 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (rb_data.is_valid()) {
 		RENDER_TIMESTAMP("Update Volumetric Fog");
 		bool directional_shadows = RendererRD::LightStorage::get_singleton()->has_directional_shadows(directional_light_count);
+#ifdef RAYTRACING_ENABLED
 		const bool vfog_rt_shadows = run_rt_shadows &&
 				hwrt_scene != nullptr &&
 				hwrt_scene->is_valid() &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/volumetric_fog");
 		const bool vfog_rt_colored = vfog_rt_shadows && GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
 		const uint32_t vfog_rt_bounces = vfog_rt_shadows ? (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32) : 8u;
+#else
+		const bool vfog_rt_shadows = false;
+		const bool vfog_rt_colored = false;
+		const uint32_t vfog_rt_bounces = 8u;
+#endif
 		float vfog_ibl_exposure_normalization = 1.0f;
 		if (p_render_data->camera_attributes.is_valid() && p_render_data->environment.is_valid()) {
 			const RID sky_rid = environment_get_sky(p_render_data->environment);
@@ -2690,11 +2719,16 @@ RenderForwardClustered::Scale3DMode RenderForwardClustered::_resolve_scale_3d_mo
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
 			return SCALE_3D_FSR2;
 		case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
+#ifdef STREAMLINE_ENABLED
 			if (p_render_buffers->get_view_count() > 1) {
 				WARN_PRINT_ONCE("DLSS does not support multiview rendering. Falling back to FSR2.");
 				return SCALE_3D_FSR2;
 			}
 			return SCALE_3D_DLSS;
+#else
+			WARN_PRINT_ONCE("DLSS support is disabled in this build. Falling back to FSR2.");
+			return SCALE_3D_FSR2;
+#endif
 		case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 #ifdef METAL_MFXTEMPORAL_ENABLED
 			return SCALE_3D_MFX;
@@ -2713,6 +2747,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 	ERR_FAIL_COND(rb_data.is_null());
 
 	if (p_scale_type == SCALE_3D_DLSS) {
+#ifdef STREAMLINE_ENABLED
 		// DLSS cannot service every configuration: each quality mode only accepts render
 		// resolutions inside its own range, and the adapter or the installed Streamline
 		// plugins may not support it at all. The viewport has already had temporal jitter
@@ -2722,6 +2757,9 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 		if (!dlss_effect->is_context_valid(rb_data->get_dlss_context())) {
 			p_scale_type = SCALE_3D_FSR2;
 		}
+#else
+		p_scale_type = SCALE_3D_FSR2;
+#endif
 	}
 
 	if (p_scale_type == SCALE_3D_FSR2) {
@@ -2772,6 +2810,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 
 		RD::get_singleton()->draw_command_end_label();
 	} else if (p_scale_type == SCALE_3D_DLSS) {
+#ifdef STREAMLINE_ENABLED
 		rb_data->ensure_dlss(dlss_effect);
 
 		RID exposure;
@@ -2850,6 +2889,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 		}
 
 		RD::get_singleton()->draw_command_end_label();
+#endif
 	} else if (p_scale_type == SCALE_3D_MFX) {
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		bool reset = rb_data->ensure_mfx_temporal(mfx_temporal_effect);
@@ -2930,6 +2970,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Determine early whether RTGI will take over dynamic GI so HDDAGI cascade updates, screen probe
 	// motion vectors, and VoxelGI setup are completely skipped when RTGI is active.
 	bool using_rt_gi = false;
+#ifdef RAYTRACING_ENABLED
 	if (!is_reflection_probe && rb_data.is_valid() && hwrt_scene != nullptr && rt_gi_effect != nullptr && rt_gi_effect->is_initialized() &&
 			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
 			GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
@@ -2940,6 +2981,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			using_rt_gi = true;
 		}
 	}
+#endif
 
 	// obtain cluster builder
 	if (light_storage->owns_reflection_probe_instance(p_render_data->reflection_probe)) {
@@ -3131,6 +3173,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			using_sscs = true;
 		}
 
+#ifdef RAYTRACING_ENABLED
 		if (rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr && rt_shadows_effect->is_initialized() &&
 				get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED &&
 				GLOBAL_GET_CACHED(bool, "rendering/raytracing/enabled") &&
@@ -3175,6 +3218,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			using_ssil = false;
 		}
 
+#ifdef STREAMLINE_ENABLED
 		// Evaluate DLSS Ray Reconstruction denoiser preference with automatic fallback to Built-in SVGF.
 		// Only activates when the viewport explicitly uses DLSS 3D scaling (including 1.0x DLAA).
 		const bool want_dlss_rr_denoiser = GLOBAL_GET_CACHED(int, "rendering/raytracing/denoiser") == 1;
@@ -3199,6 +3243,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		if (!using_dlss_rr && rb.is_valid()) {
 			RendererRD::DLSSRRGuidesEffect::free_buffers(rb);
 		}
+#endif // STREAMLINE_ENABLED
+#endif // RAYTRACING_ENABLED
 
 		if (p_render_data->scene_data->view_count > 1) {
 			color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
@@ -3881,6 +3927,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	if (rb_data.is_valid() && (using_upscaling || using_taa)) {
 		DLSSRRGuideBuffers dlss_rr_guides;
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 		if (scale_type == SCALE_3D_DLSS && using_dlss_rr && dlss_rr_skip_svgf && hwrt_scene != nullptr && hwrt_scene->is_valid() &&
 				dlss_rr_guides_effect != nullptr && dlss_rr_guides_effect->is_initialized() && rb_data->has_normal_roughness()) {
 			RID rt_refl_hit_dist;
@@ -3900,6 +3947,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					p_render_data->scene_data->flip_y,
 					dlss_rr_guides);
 		}
+#endif
 		_render_3d_upscaling(p_render_data, scale_type, using_taa, time_step, dlss_rr_guides);
 	}
 
@@ -3943,6 +3991,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 
 	RID render_target = rb->get_render_target();
 
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 	// Hybrid DLSS Ray Reconstruction guide buffer debug views.
 	if (rb->has_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_DIFFUSE_ALBEDO)) {
 		Size2i rtsize = texture_storage->render_target_get_size(render_target);
@@ -3957,9 +4006,11 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 			copy_effects->copy_to_fb_rect(rb->get_texture(RB_SCOPE_HYBRID_DLSS_RR, RB_DLSS_RR_SPECULAR_HIT_DIST), fb, Rect2(Vector2(), rtsize), false, true);
 		}
 	}
+#endif
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO) {
 		RID final;
+#ifdef RAYTRACING_ENABLED
 		if (rb_data->ss_effects_data.rt_ao_active && rb->has_texture(RB_SCOPE_RT_AO, RB_RT_AO_GRAY)) {
 			if (rb->get_view_count() > 1) {
 				RD::TextureView tv_gray;
@@ -3971,7 +4022,9 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 			} else {
 				final = rb->get_texture(RB_SCOPE_RT_AO, RB_RT_AO_GRAY);
 			}
-		} else if (rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
+		} else
+#endif
+		if (rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
 			final = rb->get_texture_slice(RB_SCOPE_SSAO, RB_FINAL, 0, 0);
 		}
 		if (final.is_valid()) {
@@ -3986,6 +4039,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 		copy_effects->copy_to_fb_rect(final, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false);
 	}
 
+#ifdef RAYTRACING_ENABLED
 	if (is_rt_scene_debug_draw(get_debug_draw_mode()) && hwrt_scene != nullptr && hwrt_scene->is_valid()) {
 		const uint32_t debug_mode = (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE_LOD) ? 1u : 0u;
 		const float max_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
@@ -3995,13 +4049,17 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 			copy_effects->copy_to_fb_rect(debug_tex, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false);
 		}
 	}
+#endif
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_GI_BUFFER) {
 		Size2i rtsize = texture_storage->render_target_get_size(render_target);
+#ifdef RAYTRACING_ENABLED
 		if (rb_data->ss_effects_data.rt_gi_active && rb->has_texture(RB_SCOPE_RT_GI, RB_RT_GI)) {
 			RID gi_tex = (rb->get_view_count() > 1) ? rb->get_texture_slice(RB_SCOPE_RT_GI, RB_RT_GI, 0, 0) : rb->get_texture(RB_SCOPE_RT_GI, RB_RT_GI);
 			copy_effects->copy_to_fb_rect(gi_tex, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false, false, true);
-		} else if (rb->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT)) {
+		} else
+#endif
+		if (rb->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT)) {
 			RID ambient_texture;
 			if (rb->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT)) {
 				ambient_texture = rb->get_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT);
@@ -5295,9 +5353,12 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		RID aot;
 		if (rb.is_valid()) {
+#ifdef RAYTRACING_ENABLED
 			if (rb_data.is_valid() && rb_data->ss_effects_data.rt_ao_active && rb->has_texture(RB_SCOPE_RT_AO, RB_RT_AO)) {
 				aot = rb->get_texture(RB_SCOPE_RT_AO, RB_RT_AO);
-			} else if (rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
+			} else
+#endif
+			if (rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
 				aot = rb->get_texture(RB_SCOPE_SSAO, RB_FINAL);
 			}
 		}
@@ -5311,9 +5372,11 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.binding = 28;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		RID texture;
+#ifdef RAYTRACING_ENABLED
 		if (rb_data.is_valid() && rb_data->ss_effects_data.rt_gi_active && rb->has_texture(RB_SCOPE_RT_GI, RB_RT_GI)) {
 			texture = rb->get_texture(RB_SCOPE_RT_GI, RB_RT_GI);
 		}
+#endif
 		if (!texture.is_valid() && rb_data.is_valid() && rb->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT)) {
 			texture = rb->get_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT);
 		}
@@ -5488,9 +5551,11 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 
 		RID rt_shadows_tex;
+#ifdef RAYTRACING_ENABLED
 		if (rb_data.is_valid() && rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS)) {
 			rt_shadows_tex = rb->get_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS);
 		}
+#endif
 		RID texture = rt_shadows_tex.is_valid() ? rt_shadows_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 		u.append_id(texture);
 		uniforms.push_back(u);
@@ -5500,11 +5565,13 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.binding = 43;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 
-		const StringName rt_refl_scope = (p_render_list == RENDER_LIST_ALPHA) ? RB_SCOPE_RT_REFLECTIONS_TRANSPARENT : RB_SCOPE_RT_REFLECTIONS;
 		RID rt_refl_tex;
+#ifdef RAYTRACING_ENABLED
+		const StringName rt_refl_scope = (p_render_list == RENDER_LIST_ALPHA) ? RB_SCOPE_RT_REFLECTIONS_TRANSPARENT : RB_SCOPE_RT_REFLECTIONS;
 		if (rb_data.is_valid() && rb->has_texture(rt_refl_scope, RB_RT_REFLECTIONS)) {
 			rt_refl_tex = rb->get_texture(rt_refl_scope, RB_RT_REFLECTIONS);
 		}
+#endif
 		RID texture = rt_refl_tex.is_valid() ? rt_refl_tex : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		u.append_id(texture);
 		uniforms.push_back(u);
@@ -5820,7 +5887,11 @@ void RenderForwardClustered::hddagi_update(const Ref<RenderSceneBuffers> &p_rend
 	}
 
 	// HDDAGI is incompatible with path tracing -- disable entirely when PT is active.
+#ifdef PATHTRACING_ENABLED
 	bool rt_active = p_environment.is_valid() && environment_get_pathtracing_enabled(p_environment);
+#else
+	bool rt_active = false;
+#endif
 	bool needs_hddagi = !rt_active && p_environment.is_valid() && environment_get_hddagi_enabled(p_environment);
 	bool needs_reset = hddagi.is_valid() ? hddagi->version != gi.hddagi_current_version : false;
 
@@ -6759,7 +6830,11 @@ void RenderForwardClustered::_geometry_instance_dependency_deleted(const RID &p_
 }
 
 bool RenderForwardClustered::is_raytracing_supported() const {
+#ifdef RAYTRACING_ENABLED
 	return RendererRD::HWRTScene::is_supported();
+#else
+	return false;
+#endif
 }
 
 RenderGeometryInstance *RenderForwardClustered::geometry_instance_create(RID p_base) {
@@ -6839,14 +6914,17 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_lightmap_capt
 	_mark_dirty();
 }
 
+#ifdef PATHTRACING_ENABLED
 RTProceduralState *RenderForwardClustered::GeometryInstanceForwardClustered::_ensure_procedural_state() {
 	if (!rt_procedural) {
 		rt_procedural = memnew(RTProceduralState);
 	}
 	return rt_procedural;
 }
+#endif
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_rt_procedural(bool p_procedural, const AABB &p_aabb) {
+#ifdef PATHTRACING_ENABLED
 	if (p_procedural) {
 		RTProceduralState *s = _ensure_procedural_state();
 		if (s->culling_aabb != p_aabb) {
@@ -6856,17 +6934,21 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_rt_procedural
 	} else if (rt_procedural) {
 		_free_procedural_state();
 	}
+#endif
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_rt_procedural_bounds(const Vector<float> &p_aabb_data, bool p_expose_bounds) {
+#ifdef PATHTRACING_ENABLED
 	RTProceduralState *s = _ensure_procedural_state();
 	if (s->aabb_data != p_aabb_data || s->expose_bounds != p_expose_bounds) {
 		s->dirty = true;
 	}
 	s->aabb_data = p_aabb_data;
 	s->expose_bounds = p_expose_bounds;
+#endif
 }
 
+#ifdef PATHTRACING_ENABLED
 void RenderForwardClustered::GeometryInstanceForwardClustered::_free_procedural_state() {
 	if (!rt_procedural) {
 		return;
@@ -6880,6 +6962,7 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::_free_procedural_
 	memdelete(rt_procedural);
 	rt_procedural = nullptr;
 }
+#endif
 
 void RenderForwardClustered::geometry_instance_free(RenderGeometryInstance *p_geometry_instance) {
 	GeometryInstanceForwardClustered *ginstance = static_cast<GeometryInstanceForwardClustered *>(p_geometry_instance);
@@ -6887,7 +6970,9 @@ void RenderForwardClustered::geometry_instance_free(RenderGeometryInstance *p_ge
 	if (ginstance->lightmap_sh != nullptr) {
 		geometry_instance_lightmap_sh.free(ginstance->lightmap_sh);
 	}
+#ifdef PATHTRACING_ENABLED
 	ginstance->_free_procedural_state();
+#endif
 	GeometryInstanceSurfaceDataCache *surf = ginstance->surface_caches;
 	while (surf) {
 		GeometryInstanceSurfaceDataCache *next = surf->next;
@@ -7178,16 +7263,22 @@ RenderForwardClustered::RenderForwardClustered() {
 
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
+#ifdef STREAMLINE_ENABLED
 	dlss_effect = memnew(RendererRD::DLSSEffect);
+#endif
 	ss_effects = memnew(RendererRD::SSEffects);
+#ifdef RAYTRACING_ENABLED
 	if (RendererRD::HWRTScene::is_supported()) {
 		hwrt_scene = memnew(RendererRD::HWRTScene);
+#ifdef STREAMLINE_ENABLED
 		dlss_rr_guides_effect = memnew(RendererRD::DLSSRRGuidesEffect);
+#endif
 		rt_shadows_effect = memnew(RendererRD::RTShadowsEffect);
 		rt_reflections_effect = memnew(RendererRD::RTReflectionsEffect);
 		rt_ao_effect = memnew(RendererRD::RTAOEffect);
 		rt_gi_effect = memnew(RendererRD::RTGIEffect);
 	}
+#endif
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
@@ -7197,6 +7288,7 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+#ifdef RAYTRACING_ENABLED
 	if (rt_gi_effect != nullptr) {
 		memdelete(rt_gi_effect);
 		rt_gi_effect = nullptr;
@@ -7221,6 +7313,7 @@ RenderForwardClustered::~RenderForwardClustered() {
 		memdelete(hwrt_scene);
 		hwrt_scene = nullptr;
 	}
+#endif
 
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
@@ -7237,15 +7330,19 @@ RenderForwardClustered::~RenderForwardClustered() {
 		fsr2_effect = nullptr;
 	}
 
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 	if (dlss_rr_guides_effect != nullptr) {
 		memdelete(dlss_rr_guides_effect);
 		dlss_rr_guides_effect = nullptr;
 	}
+#endif
 
+#ifdef STREAMLINE_ENABLED
 	if (dlss_effect) {
 		memdelete(dlss_effect);
 		dlss_effect = nullptr;
 	}
+#endif
 
 	if (motion_vectors_store) {
 		memdelete(motion_vectors_store);

@@ -36,7 +36,11 @@
 #include "core/os/os.h"
 #include "drivers/streamline/streamline.h"
 #include "servers/display/display_server.h"
+#ifdef PATHTRACING_ENABLED
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered_pt.h"
+#else
+#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+#endif
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
 
@@ -391,7 +395,11 @@ RendererCompositorRD::RendererCompositorRD() {
 			ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer with renderer type '%s'. Attempting to fallback to the Forward+ renderer.", rendering_method));
 		}
 #ifdef FORWARD_RD_ENABLED
+#ifdef PATHTRACING_ENABLED
 		scene = memnew(RendererSceneRenderImplementation::RenderForwardClusteredPT());
+#else
+		scene = memnew(RendererSceneRenderImplementation::RenderForwardClustered());
+#endif
 #endif // FORWARD_RD_ENABLED
 	}
 

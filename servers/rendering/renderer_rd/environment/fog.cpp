@@ -30,9 +30,13 @@
 
 #include "fog.h"
 
+#ifdef PATHTRACING_ENABLED
 #include "servers/rendering/renderer_rd/bindless_block.h"
+#endif
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
+#endif
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -306,7 +310,9 @@ ALBEDO = vec3(1.0);
 	{
 		String defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(p_max_directional_lights) + "\n";
 		defines += "\n#define MAX_SKY_LOD " + itos(p_roughness_layers - 1) + ".0\n";
+#ifdef RAYTRACING_ENABLED
 		defines += "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
+#endif
 		if (p_is_using_radiance_octmap_array) {
 			defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
 		}
@@ -321,27 +327,38 @@ ALBEDO = vec3(1.0);
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FILTER\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FOG\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_COPY\n", false));
-				// Place ray-query variants in dedicated groups (shader_group + 4) so non-RT devices never compile or load them.
+				// Place ray-query variants in dedicated groups (+4 for HWRT, +8 for PT TLAS) so disabled builds or non-RT devices never compile or load them.
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group + 4, base_define + "\n#define MODE_DENSITY\n#define ENABLE_RT_SHADOWS\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group + 4, base_define + "\n#define MODE_DENSITY\n#define ENABLE_HDDAGI\n#define ENABLE_RT_SHADOWS\n", false));
-				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group + 4, base_define + "\n#define MODE_DENSITY\n#define ENABLE_RT_SHADOWS\n#define ENABLE_PT_RT_SHADOWS\n", false));
+				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group + 8, base_define + "\n#define MODE_DENSITY\n#define ENABLE_RT_SHADOWS\n#define ENABLE_PT_RT_SHADOWS\n", false));
 				shader_group++;
 			}
 		}
 
 		volumetric_fog.process_shader.initialize(volumetric_fog_modes, defines);
 		volumetric_fog.process_shader.enable_group(_get_fog_shader_group());
+#ifdef RAYTRACING_ENABLED
 		volumetric_fog.rt_shadows_supported = HWRTScene::is_supported();
 		if (volumetric_fog.rt_shadows_supported) {
 			volumetric_fog.process_shader.enable_group(_get_fog_shader_group() + 4);
+#ifdef PATHTRACING_ENABLED
+			volumetric_fog.process_shader.enable_group(_get_fog_shader_group() + 8);
+#endif
 		}
+#else
+		volumetric_fog.rt_shadows_supported = false;
+#endif
 
 		volumetric_fog.process_shader_version = volumetric_fog.process_shader.version_create();
 		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
-			if (!volumetric_fog.rt_shadows_supported &&
-					(i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_RT ||
-							i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI_RT ||
-							i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT)) {
+			if ((!volumetric_fog.rt_shadows_supported &&
+						(i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_RT ||
+								i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI_RT ||
+								i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT))
+#ifndef PATHTRACING_ENABLED
+					|| i == VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT
+#endif
+			) {
 				continue;
 			}
 			RID shader_rid = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(i));
@@ -1202,17 +1219,25 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.rt_shadow_flags = (p_settings.rt_colored_translucent ? 1u : 0u) | ((CLAMP(p_settings.rt_max_translucent_bounces, 1u, 32u) & 0xFFu) << 8u);
 	params.sky_energy_multiplier = RendererSceneRenderRD::get_singleton()->environment_get_bg_energy_multiplier(p_settings.env) * p_settings.ibl_exposure_normalization;
 
+#ifdef PATHTRACING_ENABLED
 	const bool using_pt_rt_shadows = volumetric_fog.rt_shadows_supported &&
 			p_settings.use_pt_rt_shadows &&
 			p_settings.pt_rt_tlas.is_valid() &&
 			p_settings.pt_rt_geometry_buffer.is_valid() &&
 			p_settings.pt_rt_material_buffer.is_valid() &&
 			p_settings.pt_rt_bindless != nullptr;
+#else
+	const bool using_pt_rt_shadows = false;
+#endif
+#ifdef RAYTRACING_ENABLED
 	const bool using_rt_shadows = !using_pt_rt_shadows &&
 			volumetric_fog.rt_shadows_supported &&
 			p_settings.use_rt_shadows &&
 			p_settings.hwrt_scene != nullptr &&
 			p_settings.hwrt_scene->is_valid();
+#else
+	const bool using_rt_shadows = false;
+#endif
 	int density_pipeline_idx;
 	if (using_pt_rt_shadows) {
 		density_pipeline_idx = VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT;
@@ -1224,6 +1249,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	RID rt_scene_set;
 	RID pt_rt_bindless_set;
+#ifdef PATHTRACING_ENABLED
 	if (using_pt_rt_shadows) {
 		RID pt_shader_rid = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(density_pipeline_idx));
 		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1250,13 +1276,20 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			pt_rt_bindless_set = RID();
 			density_pipeline_idx = VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
 		}
-	} else if (using_rt_shadows) {
+	} else
+#endif
+#ifdef RAYTRACING_ENABLED
+	if (using_rt_shadows) {
 		RID rt_shader_rid = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(density_pipeline_idx));
 		rt_scene_set = p_settings.hwrt_scene->get_scene_uniform_set(rt_shader_rid, using_hddagi ? 2 : 1);
 		if (!rt_scene_set.is_valid()) {
 			density_pipeline_idx = using_hddagi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
 		}
 	}
+#else
+	{
+	}
+#endif
 
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 

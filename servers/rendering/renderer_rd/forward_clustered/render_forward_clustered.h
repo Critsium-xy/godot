@@ -33,18 +33,26 @@
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#ifdef STREAMLINE_ENABLED
 #include "servers/rendering/renderer_rd/effects/dlss.h"
+#endif
 #include "servers/rendering/renderer_rd/effects/dlss_rr_guides.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
+#endif
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/rt_ao.h"
 #include "servers/rendering/renderer_rd/effects/rt_gi.h"
 #include "servers/rendering/renderer_rd/effects/rt_reflections.h"
 #include "servers/rendering/renderer_rd/effects/rt_shadows.h"
+#endif
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
+#ifdef PATHTRACING_ENABLED
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
+#endif
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
@@ -68,12 +76,17 @@
 #define RB_TEX_RT_REFL_OPAQUE_NORMAL_ROUGHNESS SNAME("rt_refl_opaque_normal_roughness")
 #define RB_TEX_RT_REFL_TRANSPARENT_DEPTH SNAME("rt_refl_transparent_depth")
 #define RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS SNAME("rt_refl_transparent_normal_roughness")
+
+class BindlessBlock;
+
 namespace RendererSceneRenderImplementation {
 
 class RenderForwardClustered : public RendererSceneRenderRD {
 	friend SceneShaderForwardClustered;
+#ifdef PATHTRACING_ENABLED
 	friend SceneShaderRaytracing;
 	friend class RenderRaytracing;
+#endif
 
 protected:
 	enum {
@@ -115,7 +128,9 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
+#ifdef STREAMLINE_ENABLED
 		RendererRD::DLSSContext *dlss_context = nullptr;
+#endif
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
 #endif
@@ -137,6 +152,7 @@ public:
 			RendererRD::SSEffects::SSRRenderBuffers ssr;
 			RendererRD::SSEffects::ScreenSpaceDepthPyramidRenderBuffers depth_pyramid;
 			RendererRD::SSEffects::SSCSRenderBuffers sscs;
+#ifdef RAYTRACING_ENABLED
 			RendererRD::RTShadowsEffect::RenderBuffers rt_shadows;
 			bool rt_shadows_active = false;
 			RendererRD::RTReflectionsEffect::RenderBuffers rt_reflections;
@@ -148,6 +164,7 @@ public:
 			bool rt_ao_active = false;
 			RendererRD::RTGIEffect::RenderBuffers rt_gi;
 			bool rt_gi_active = false;
+#endif
 		} ss_effects_data;
 
 		enum DepthFrameBufferType {
@@ -200,8 +217,10 @@ public:
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
+#ifdef STREAMLINE_ENABLED
 		void ensure_dlss(RendererRD::DLSSEffect *p_effect);
 		RendererRD::DLSSContext *get_dlss_context() const { return dlss_context; }
+#endif
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
@@ -658,8 +677,10 @@ protected:
 
 	class GeometryInstanceForwardClustered : public RenderGeometryInstanceBase {
 	public:
+#ifdef PATHTRACING_ENABLED
 		/// Heap-allocated procedural RT state. Only created when the instance is procedural.
 		RTProceduralState *rt_procedural = nullptr;
+#endif
 
 		// lightmap
 		RID lightmap_instance;
@@ -701,8 +722,10 @@ protected:
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;
 		virtual void set_lightmap_capture(const Color *p_sh9) override;
 
+#ifdef PATHTRACING_ENABLED
 		RTProceduralState *_ensure_procedural_state();
 		void _free_procedural_state();
+#endif
 
 		virtual void set_rt_procedural(bool p_procedural, const AABB &p_aabb) override;
 		virtual void set_rt_procedural_bounds(const Vector<float> &p_aabb_data, bool p_expose_bounds) override;
@@ -859,14 +882,20 @@ protected:
 
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
+#ifdef STREAMLINE_ENABLED
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
+#ifdef RAYTRACING_ENABLED
 	RendererRD::DLSSRRGuidesEffect *dlss_rr_guides_effect = nullptr;
+#endif
+#endif
 	RendererRD::SSEffects *ss_effects = nullptr;
+#ifdef RAYTRACING_ENABLED
 	RendererRD::HWRTScene *hwrt_scene = nullptr;
 	RendererRD::RTShadowsEffect *rt_shadows_effect = nullptr;
 	RendererRD::RTReflectionsEffect *rt_reflections_effect = nullptr;
 	RendererRD::RTAOEffect *rt_ao_effect = nullptr;
 	RendererRD::RTGIEffect *rt_gi_effect = nullptr;
+#endif
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;

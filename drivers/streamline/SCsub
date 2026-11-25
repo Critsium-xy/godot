@@ -21,5 +21,9 @@ if env["d3d12"]:
     env_streamline.Prepend(CPPPATH=["#thirdparty/directx_headers/include/directx"])
     env_streamline.Prepend(CPPDEFINES=["STREAMLINE_ENABLED_D3D12=1"])
 
-env_streamline.add_source_files(driver_obj, "*.cpp")
+streamline_sources = ["streamline.cpp"]
+if env["use_streamline"]:
+    streamline_sources.append("streamline_context.cpp")
+
+env_streamline.add_source_files(driver_obj, streamline_sources)
 env.drivers_sources += driver_obj

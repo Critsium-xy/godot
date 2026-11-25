@@ -3,4 +3,13 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-env.add_source_files(env.servers_sources, "*.cpp")
+excluded_fc = set()
+if not env["pathtracing"]:
+    excluded_fc.update([
+        "render_forward_clustered_pt.cpp",
+        "render_raytracing.cpp",
+        "scene_shader_raytracing.cpp",
+    ])
+
+fc_sources = [str(f) for f in Glob("*.cpp") if str(f) not in excluded_fc]
+env.add_source_files(env.servers_sources, fc_sources)

@@ -3,14 +3,17 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-env.add_source_files(env.servers_sources, "*.cpp")
+renderer_rd_sources = [str(f) for f in Glob("*.cpp")]
+if not env["pathtracing"]:
+    renderer_rd_sources = [f for f in renderer_rd_sources if f != "bindless_block.cpp"]
+env.add_source_files(env.servers_sources, renderer_rd_sources)
 
-SConscript("effects/SCsub")
-SConscript("environment/SCsub")
-SConscript("storage_rd/SCsub")
+SConscript("effects/SCsub", exports={"env": env})
+SConscript("environment/SCsub", exports={"env": env})
+SConscript("storage_rd/SCsub", exports={"env": env})
 if env["forward_plus_renderer"]:
-    SConscript("forward_clustered/SCsub")
+    SConscript("forward_clustered/SCsub", exports={"env": env})
 if env["forward_mobile_renderer"]:
-    SConscript("forward_mobile/SCsub")
-SConscript("shaders/SCsub")
+    SConscript("forward_mobile/SCsub", exports={"env": env})
+SConscript("shaders/SCsub", exports={"env": env})
 SConscript("spirv-reflect/SCsub")

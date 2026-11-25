@@ -30,9 +30,12 @@
 
 #pragma once
 
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #include "servers/rendering/renderer_rd/shaders/effects/dlss_rr_guides.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#endif
 
 #define RB_SCOPE_HYBRID_DLSS_RR SNAME("hybrid_dlss_rr")
 #define RB_DLSS_RR_DIFFUSE_ALBEDO SNAME("diffuse_albedo")
@@ -43,7 +46,7 @@
 namespace RendererRD {
 
 // Guide buffers consumed by DLSS Ray Reconstruction. Shared between the Hybrid RT
-// guide generator below and future Path Tracing (which populates the same buffers directly).
+// guide generator below and Path Tracing (which populates the same buffers directly).
 struct DLSSRRGuideBuffers {
 	bool active = false;
 	bool skip_mvec_decode = false;
@@ -53,6 +56,7 @@ struct DLSSRRGuideBuffers {
 	RID specular_hit_dist;
 };
 
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 class DLSSRRGuidesEffect {
 	struct GuideUBO {
 		float inv_projection[16] = {};
@@ -92,5 +96,6 @@ public:
 
 	static void free_buffers(Ref<RenderSceneBuffersRD> p_render_buffers);
 };
+#endif // STREAMLINE_ENABLED && RAYTRACING_ENABLED
 
 } // namespace RendererRD

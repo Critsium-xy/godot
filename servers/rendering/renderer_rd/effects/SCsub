@@ -72,7 +72,22 @@ env.servers_sources += thirdparty_obj
 
 module_obj = []
 
-env_effects.add_source_files(module_obj, "*.cpp")
+excluded_effects = set()
+if not env["use_streamline"]:
+    excluded_effects.add("dlss.cpp")
+if not (env["use_streamline"] and env["raytracing"]):
+    excluded_effects.add("dlss_rr_guides.cpp")
+if not env["raytracing"]:
+    excluded_effects.update([
+        "hwrt_scene.cpp",
+        "rt_ao.cpp",
+        "rt_gi.cpp",
+        "rt_reflections.cpp",
+        "rt_shadows.cpp",
+    ])
+
+effects_sources = [str(f) for f in Glob("*.cpp") if str(f) not in excluded_effects]
+env_effects.add_source_files(module_obj, effects_sources)
 env.servers_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.

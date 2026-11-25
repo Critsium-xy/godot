@@ -26,4 +26,5 @@ SConscript("effects/SCsub")
 SConscript("environment/SCsub")
 SConscript("forward_clustered/SCsub")
 SConscript("forward_mobile/SCsub")
-SConscript("raytracing/SCsub")
+if env["pathtracing"]:
+    SConscript("raytracing/SCsub")

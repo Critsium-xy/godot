@@ -8,7 +8,25 @@ if "RD_GLSL" in env["BUILDERS"]:
     gl_include_files = [str(f) for f in Glob("*_inc.glsl")] + [str(f) for f in Glob("../*_inc.glsl")]
 
     # find all shader code(all glsl files excluding our include files)
-    glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files]
+    excluded_shaders = set()
+    if not env["use_streamline"]:
+        excluded_shaders.add("motion_vector_decode.glsl")
+    if not (env["use_streamline"] and env["raytracing"]):
+        excluded_shaders.add("dlss_rr_guides.glsl")
+    if not env["raytracing"]:
+        excluded_shaders.update([
+            "hwrt_scene_debug.glsl",
+            "rt_ao.glsl",
+            "rt_ao_denoise.glsl",
+            "rt_gi.glsl",
+            "rt_gi_denoise.glsl",
+            "rt_reflections.glsl",
+            "rt_reflections_denoise.glsl",
+            "rt_shadows.glsl",
+            "rt_shadows_denoise.glsl",
+        ])
+
+    glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files and str(f) not in excluded_shaders]
 
     # make sure we recompile shaders if include files change
     env.Depends([f + ".gen.h" for f in glsl_files], gl_include_files + ["#glsl_builders.py"])

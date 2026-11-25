@@ -3513,8 +3513,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	cull.frustum = Frustum(planes);
 
 	// RT: build wider AABB cull volume for TLAS and light gathering (not used for reflection probes).
+#ifdef PATHTRACING_ENABLED
 	cull.rt_enabled = p_reflection_probe.is_null() && p_environment.is_valid() &&
 			scene_render->environment_get_pathtracing_enabled(p_environment);
+#else
+	cull.rt_enabled = false;
+#endif
 	if (cull.rt_enabled) {
 		float z_far = p_camera_data->main_projection.get_z_far();
 		Vector3 cam_origin = p_camera_data->main_transform.origin;

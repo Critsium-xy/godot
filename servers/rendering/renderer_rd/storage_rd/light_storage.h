@@ -33,7 +33,9 @@
 #include "core/templates/paged_array.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/rt_shadows.h"
+#endif
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/storage_rd/forward_id_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -862,7 +864,11 @@ public:
 		}
 		return false;
 	}
+#ifdef RAYTRACING_ENABLED
 	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_max_rt_shadow_lights = 0, LocalVector<RTShadowsEffect::LightDesc> *r_rt_shadow_lights = nullptr, bool p_rt_default_all_lights = false, bool p_rt_volumetric_shadows_only = false);
+#else
+	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, bool p_rt_volumetric_shadows_only = false);
+#endif
 
 	/* REFLECTION PROBE */
 

@@ -141,7 +141,9 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	rb_data->ss_effects_data.rt_reflections_transparent_active = false;
 	rb_data->ss_effects_data.rt_ao_active = false;
 	rb_data->ss_effects_data.rt_gi_active = false;
+#if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
 	RendererRD::DLSSRRGuidesEffect::free_buffers(rb);
+#endif
 
 	if (p_render_data->scene_data->view_count > 1) {
 		color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
@@ -197,7 +199,11 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		const bool fog_enabled = rt_environment.is_valid() && environment_get_fog_enabled(rt_environment);
 		// Only run the DLSS-RR shader variant and allocate the 4 full-res guide buffers
 		// when DLSS scaling is actually active and the GPU/runtime supports DLSS-RR.
+#ifdef STREAMLINE_ENABLED
 		const bool dlss_rr_available = (scale_type == SCALE_3D_DLSS) && dlss_effect != nullptr && dlss_effect->is_dlss_rr_supported();
+#else
+		const bool dlss_rr_available = false;
+#endif
 		rt_flags = SceneShaderRaytracing::compute_rt_flags(rt_environment, fog_enabled, dlss_rr_available);
 
 		const bool dlss_rr_enabled = (rt_flags & SceneShaderRaytracing::RT_FLAG_DLSS_RR_ENABLED) != 0;
