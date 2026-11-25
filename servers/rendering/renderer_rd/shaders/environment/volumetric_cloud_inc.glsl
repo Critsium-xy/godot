@@ -427,16 +427,18 @@ vec4 vc_march_cloud(
 	int steps = clamp(vc.max_steps, 16, 256);
 	float march_len = t_end - t_start;
 	float base_ds = march_len / float(steps);
-	float coarse_ds = base_ds * 1.35;
-	float fine_ds = max(base_ds * 0.72, 20.0);
+	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
+	float min_ds = clamp(thickness / float(steps) * 0.45, 22.0, 110.0);
+	float max_fine_ds = max(base_ds * 0.85, min_ds);
+	float dist_growth = 2.6 / float(steps);
 
-	float t = t_start + fine_ds * jitter;
+	float init_fine_ds = min(min_ds + t_start * dist_growth, max_fine_ds);
+	float t = t_start + init_fine_ds * jitter;
 	float transmittance = 1.0;
 	vec3 accum_light = vec3(0.0);
 	float weighted_dist = 0.0;
 	float total_weight = 0.0;
 	float cos_theta = dot(rd, vc.sun_direction);
-	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
 	float ext_scale = (3000.0 / thickness) * 0.022;
 
 	bool in_cloud = false;
@@ -447,13 +449,17 @@ vec4 vc_march_cloud(
 		if (t >= t_end || transmittance < 0.01) {
 			break;
 		}
+		// Distance-adaptive step size: fine ~40-100m steps near the camera (prevents slicing when
+		// looking horizontally inside the cloud layer), scaling smoothly for distant horizon rays.
+		float fine_ds = min(min_ds + t * dist_growth, max_fine_ds);
+		float coarse_ds = fine_ds * 1.45;
 		vec3 pos = ro + rd * t;
 
 		if (!in_cloud) {
 			float d_coarse = vc_sample_density(pos, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 			if (d_coarse > 0.0005) {
-				// Rewind one coarse step and switch to fine detail marching.
-				t = max(t_start, t - coarse_ds);
+				// Rewind one coarse step while always preserving per-pixel temporal jitter at t_start.
+				t = max(t_start + init_fine_ds * jitter, t - coarse_ds);
 				in_cloud = true;
 				empty_fine_steps = 0;
 				continue;
