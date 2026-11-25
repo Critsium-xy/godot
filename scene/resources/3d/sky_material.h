@@ -299,6 +299,7 @@ private:
 
 	mutable bool shader_set = false;
 	mutable bool luts_bound = false;
+	mutable bool params_synced = false;
 
 protected:
 	static void _bind_methods();

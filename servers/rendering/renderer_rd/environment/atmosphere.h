@@ -139,6 +139,7 @@ private:
 
 	Parameters params;
 	bool initialized = false;
+	bool active = false;
 	bool composition_dirty = true;
 	bool sky_dirty = true;
 
@@ -160,6 +161,7 @@ public:
 	bool update(const Vector3 &p_sun_direction, float p_camera_altitude_m);
 
 	bool is_initialized() const { return initialized; }
+	bool is_active() const { return initialized && active; }
 
 	RID get_sky_view_lut_rd() const { return sky_view_lut_rd; }
 	RID get_transmittance_lut_rd() const { return transmittance_lut_rd; }

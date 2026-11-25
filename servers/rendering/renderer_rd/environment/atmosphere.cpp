@@ -259,6 +259,7 @@ void AtmosphereRD::cleanup() {
 }
 
 void AtmosphereRD::set_parameters(const Dictionary &p_params) {
+	active = true;
 	Parameters next = params;
 
 	auto read_float = [&](const char *p_key, float &r_val) {

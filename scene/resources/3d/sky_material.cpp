@@ -869,6 +869,7 @@ void AtmosphereSkyMaterial::_sync_atmosphere_params() const {
 	d["overcast_amount"] = overcast_amount;
 	d["overcast_min_brightness"] = overcast_min_brightness;
 	RS::get_singleton()->atmosphere_set_parameters(d);
+	params_synced = true;
 }
 
 void AtmosphereSkyMaterial::_bind_atmosphere_luts() const {
@@ -951,12 +952,14 @@ Color AtmosphereSkyMaterial::get_ground_albedo() const { return ground_albedo; }
 
 void AtmosphereSkyMaterial::set_min_lut_altitude(float p_val) {
 	min_lut_altitude = p_val;
+	RS::get_singleton()->material_set_param(_get_material(), "min_lut_altitude", min_lut_altitude);
 	_sync_atmosphere_params();
 }
 float AtmosphereSkyMaterial::get_min_lut_altitude() const { return min_lut_altitude; }
 
 void AtmosphereSkyMaterial::set_altitude_scale(float p_val) {
 	altitude_scale = p_val;
+	RS::get_singleton()->material_set_param(_get_material(), "altitude_scale", altitude_scale);
 	_sync_atmosphere_params();
 }
 float AtmosphereSkyMaterial::get_altitude_scale() const { return altitude_scale; }
@@ -1122,7 +1125,9 @@ RID AtmosphereSkyMaterial::get_rid() const {
 		shader_set = true;
 	}
 	_bind_atmosphere_luts();
-	_sync_atmosphere_params();
+	if (!params_synced) {
+		_sync_atmosphere_params();
+	}
 	return _get_material();
 }
 
@@ -1304,6 +1309,8 @@ uniform sampler2D atmosphere_sky_lut : filter_linear, repeat_disable, hint_defau
 uniform sampler2D atmosphere_transmittance_lut : filter_linear, repeat_disable, hint_default_white;
 
 uniform vec4 ground_albedo : source_color = vec4(0.3, 0.3, 0.3, 1.0);
+uniform float min_lut_altitude = 200.0;
+uniform float altitude_scale = 1.0;
 uniform float overcast_amount = 0.0;
 uniform float sun_disk_scale = 1.0;
 uniform float sun_glow_intensity = 2.0;
@@ -1337,8 +1344,8 @@ vec3 sample_sky_lut(vec3 dir) {
 	return texture(atmosphere_sky_lut, uv).rgb;
 }
 
-vec3 sample_transmittance(float mu) {
-	float r = EARTH_R + 0.2;
+vec3 sample_transmittance(float mu, float eye_alt_km) {
+	float r = EARTH_R + clamp(eye_alt_km, 0.001, ATMOS_THICK - 0.1);
 	float r_top = EARTH_R + ATMOS_THICK;
 	float H = sqrt(max(0.0, r_top * r_top - EARTH_R * EARTH_R));
 	float rho = sqrt(max(0.0, r * r - EARTH_R * EARTH_R));
@@ -1428,7 +1435,8 @@ void sky() {
 		float sun_angle = max(sun_disk_scale, 0.01) * 0.53 * PI / 180.0;
 		float min_sun_cos = cos(sun_angle);
 		float cos_th = dot(dir, sun_dir);
-		vec3 trans = sample_transmittance(max(sun_dir.y, -0.02));
+		float eye_alt_km = max(min_lut_altitude, POSITION.y * altitude_scale) * 0.001;
+		vec3 trans = sample_transmittance(max(sun_dir.y, -0.02), eye_alt_km);
 		float horizon_mask = smoothstep(-0.01, 0.015, dir.y) * smoothstep(-0.04, 0.02, sun_dir.y);
 		if (cos_th >= min_sun_cos) {
 			col += sun_col * trans * sun_energy * 25.0 * horizon_mask * day_clear;
@@ -1480,6 +1488,8 @@ void sky() {
 AtmosphereSkyMaterial::AtmosphereSkyMaterial() {
 	_set_material(RS::get_singleton()->material_create());
 	set_ground_albedo(ground_albedo);
+	set_min_lut_altitude(min_lut_altitude);
+	set_altitude_scale(altitude_scale);
 	set_overcast_amount(overcast_amount);
 	set_sun_disk_scale(sun_disk_scale);
 	set_sun_glow_intensity(sun_glow_intensity);

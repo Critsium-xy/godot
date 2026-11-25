@@ -1201,8 +1201,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		}
 	}
 
-	// Update physical atmosphere LUTs (dirty-checked; zero GPU work when static).
-	if (atmosphere.is_initialized()) {
+	// Update physical atmosphere LUTs (dirty-checked; skipped when unused or during reflection probes).
+	if (atmosphere.is_active() && p_render_data->reflection_probe.is_null()) {
 		Vector3 sun_dir = Vector3(0.0f, 1.0f, 0.0f);
 		if (sky_scene_state.last_frame_directional_light_count > 0 && sky_scene_state.last_frame_directional_lights[0].enabled) {
 			const float *d = sky_scene_state.last_frame_directional_lights[0].direction;
