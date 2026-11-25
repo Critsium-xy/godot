@@ -91,6 +91,18 @@ RID RendererSceneRenderRD::atmosphere_get_transmittance_lut_texture() const {
 	return sky.atmosphere.get_transmittance_lut_texture();
 }
 
+RID RendererSceneRenderRD::volumetric_cloud_allocate() {
+	return volumetric_clouds.allocate_rid();
+}
+
+void RendererSceneRenderRD::volumetric_cloud_initialize(RID p_rid) {
+	volumetric_clouds.initialize_rid(p_rid);
+}
+
+void RendererSceneRenderRD::volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) {
+	volumetric_clouds.set_parameters(p_cloud, p_params);
+}
+
 void RendererSceneRenderRD::environment_glow_set_use_bicubic_upscale(bool p_enable) {
 	glow_bicubic_upscale = p_enable;
 }
@@ -1615,6 +1627,8 @@ bool RendererSceneRenderRD::free(RID p_rid) {
 		sky.free_sky(p_rid);
 	} else if (RendererRD::Fog::get_singleton()->owns_fog_volume_instance(p_rid)) {
 		RendererRD::Fog::get_singleton()->fog_instance_free(p_rid);
+	} else if (volumetric_clouds.owns_rid(p_rid)) {
+		volumetric_clouds.free_rid(p_rid);
 	} else {
 		return false;
 	}
@@ -1889,6 +1903,7 @@ void RendererSceneRenderRD::init() {
 
 	if (is_volumetric_supported()) {
 		RendererRD::Fog::get_singleton()->init_fog_shader(RendererRD::LightStorage::get_singleton()->get_max_directional_lights(), get_roughness_layers(), is_using_radiance_octmap_array());
+		volumetric_clouds.init();
 	}
 
 	RSG::camera_attributes->camera_attributes_set_dof_blur_bokeh_shape(RSE::DOFBokehShape(int(GLOBAL_GET("rendering/camera/depth_of_field/depth_of_field_bokeh_shape"))));

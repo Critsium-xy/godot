@@ -152,6 +152,13 @@ public:
 	virtual RID atmosphere_get_sky_lut_texture() const { return RID(); }
 	virtual RID atmosphere_get_transmittance_lut_texture() const { return RID(); }
 
+	/* VOLUMETRIC CLOUD API */
+
+	virtual RID volumetric_cloud_allocate() { return RID(); }
+	virtual void volumetric_cloud_initialize(RID p_rid) {}
+	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) {}
+	virtual void environment_set_volumetric_cloud(RID p_env, RID p_cloud) {}
+
 	/* COMPOSITOR EFFECT API */
 
 	virtual RID compositor_effect_allocate() = 0;

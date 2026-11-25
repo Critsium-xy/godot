@@ -88,6 +88,14 @@ public:
 	virtual RID atmosphere_get_sky_lut_texture() const { return RID(); }
 	virtual RID atmosphere_get_transmittance_lut_texture() const { return RID(); }
 
+	/* VOLUMETRIC CLOUD API */
+
+	virtual RID volumetric_cloud_allocate() { return RID(); }
+	virtual void volumetric_cloud_initialize(RID p_rid) {}
+	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) {}
+	void environment_set_volumetric_cloud(RID p_env, RID p_cloud);
+	RID environment_get_volumetric_cloud(RID p_env) const;
+
 	/* COMPOSITOR EFFECT API */
 
 	RID compositor_effect_allocate();

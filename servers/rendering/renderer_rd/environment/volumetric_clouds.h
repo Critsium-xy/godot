@@ -1,0 +1,275 @@
+/**************************************************************************/
+/*  volumetric_clouds.h                                                   */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/math/color.h"
+#include "core/math/projection.h"
+#include "core/math/transform_3d.h"
+#include "core/math/vector2.h"
+#include "core/templates/rid_owner.h"
+#include "core/variant/dictionary.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_composite.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_noise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_raymarch.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_baked.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_temporal.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/rendering_device.h"
+
+#define RB_SCOPE_VOLUMETRIC_CLOUD SNAME("VolumetricCloud")
+
+class RenderDataRD;
+
+namespace RendererRD {
+
+class VolumetricCloudsRD {
+public:
+	struct CloudData {
+		bool enabled = true;
+		int render_mode = 1; // 0 = SKY_BAKED, 1 = VOLUMETRIC
+
+		float coverage = 0.52f;
+		float density = 0.08f;
+		float cloud_floor = 1500.0f;
+		float cloud_ceiling = 4500.0f;
+		float cloud_scale = 1.0f;
+		float vertical_noise_detail = 1.0f;
+
+		float detail_erosion = 0.38f;
+		float detail_inversion_height = 2.0f;
+		float coverage_density_influence = 0.25f;
+		float curl_strength = 0.25f;
+		float cloud_type_influence = 0.0f;
+		float cloud_type_scale = 0.41f;
+		float cloud_type_bias = 0.0f;
+		float cloud_type_contrast = 1.0f;
+
+		float light_absorption = 0.85f;
+		float powder_strength = 0.5f;
+		float anisotropy = 0.55f;
+		float back_anisotropy = -0.2f;
+		int multi_scatter_octaves = 3;
+		Color ambient_color = Color(0.65f, 0.75f, 0.90f, 1.0f);
+		float ambient_sky_affect = 0.85f;
+		float aerial_perspective_distance = 60000.0f;
+
+		Vector2 wind_direction = Vector2(1.0f, 0.3f);
+		float wind_speed = 25.0f;
+		float detail_wind_speed = 8.0f;
+
+		bool cast_shadows = true;
+		int shadow_map_size = 512;
+		float shadow_coverage_radius = 16000.0f;
+		float shadow_strength = 0.85f;
+		bool shadow_affects_volumetric_fog = true;
+
+		int resolution_scale = 0; // 0 = Half, 1 = Quarter
+		int max_steps = 64;
+		int light_steps = 6;
+		float temporal_blend = 0.92f;
+		float spatial_denoise_strength = 0.65f;
+		int sky_baked_resolution = 768;
+		int sky_baked_update_frames = 64;
+
+		RID weather_map;
+		RID shape_noise;
+		RID detail_noise;
+
+		uint64_t version = 1;
+	};
+
+	class VolumetricCloudBuffers : public RenderBufferCustomDataRD {
+		GDCLASS(VolumetricCloudBuffers, RenderBufferCustomDataRD);
+
+	public:
+		// Volumetric mode per-viewport textures.
+		Size2i render_size;
+		RID raw_color;
+		RID raw_depth;
+		RID history_color[2];
+		RID history_depth[2];
+		int history_index = 0;
+		bool history_valid = false;
+
+		// Sky-Baked mode per-viewport triple-buffered octahedral textures.
+		int sky_baked_size = 0;
+		RID sky_baked_tex[3];
+		int sky_baked_write_slot = 0;
+		int sky_baked_from_slot = 1;
+		int sky_baked_to_slot = 2;
+		int sky_baked_tile_idx = 0;
+		bool sky_baked_needs_full_init = true;
+
+		uint32_t frame_index = 0;
+		int last_render_mode = -1;
+		uint64_t last_cloud_version = 0;
+		Vector3 last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+
+		void ensure_volumetric_buffers(const Size2i &p_size);
+		void ensure_sky_baked_buffers(int p_size);
+		void free_buffers();
+
+		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
+		virtual void free_data() override { free_buffers(); }
+
+		~VolumetricCloudBuffers() { free_buffers(); }
+	};
+
+private:
+	static VolumetricCloudsRD *singleton;
+
+	struct VolumetricCloudUBO {
+		float inv_projection[16];
+		float cam_transform[16];
+		float prev_view_proj[16];
+
+		float cam_pos[3];
+		float time;
+
+		float sun_direction[3];
+		float sun_energy;
+
+		float sun_color[3];
+		float coverage;
+
+		float ambient_color[3];
+		float ambient_sky_affect;
+
+		float density;
+		float cloud_floor;
+		float cloud_ceiling;
+		float cloud_scale;
+
+		float vertical_noise_detail;
+		float detail_erosion;
+		float detail_inversion_height;
+		float coverage_density_influence;
+
+		float curl_strength;
+		float cloud_type_influence;
+		float cloud_type_scale;
+		float cloud_type_bias;
+
+		float cloud_type_contrast;
+		float light_absorption;
+		float powder_strength;
+		float anisotropy;
+
+		float back_anisotropy;
+		int32_t multi_scatter_octaves;
+		float aerial_perspective_distance;
+		float temporal_blend;
+
+		float wind_offset[2];
+		float detail_wind_offset[2];
+
+		int32_t render_size[2];
+		int32_t full_size[2];
+
+		int32_t max_steps;
+		int32_t light_steps;
+		uint32_t frame_index;
+		float spatial_denoise_strength;
+
+		float sky_lut_active;
+		float sky_baked_blend;
+		int32_t tile_offset[2];
+
+		int32_t tile_size[2];
+		int32_t sky_baked_size[2];
+
+		float history_valid;
+		float z_near;
+		float z_far;
+		float earth_radius_m;
+	};
+
+	mutable RID_Owner<CloudData, true> cloud_owner;
+
+	// Shaders & pipelines.
+	VolumetricCloudNoiseShaderRD noise_shader;
+	RID noise_shader_version;
+	RID noise_pipelines[3]; // 0 = shape 3D, 1 = detail 3D, 2 = weather 2D
+
+	VolumetricCloudSkyBakedShaderRD sky_baked_shader;
+	RID sky_baked_shader_version;
+	RID sky_baked_pipeline;
+
+	VolumetricCloudRaymarchShaderRD raymarch_shader;
+	RID raymarch_shader_version;
+	RID raymarch_pipeline;
+
+	VolumetricCloudTemporalShaderRD temporal_shader;
+	RID temporal_shader_version;
+	RID temporal_pipeline;
+
+	VolumetricCloudCompositeShaderRD composite_shader;
+	RID composite_shader_version;
+	RID composite_pipelines[2]; // 0 = SKY_BAKED, 1 = VOLUMETRIC
+
+	RID ubo;
+	RID linear_repeat_sampler;
+	RID linear_clamp_sampler;
+
+	// Lazy procedural noise textures (generated once on first cloud render).
+	RID default_shape_3d;
+	RID default_detail_3d;
+	RID default_weather_2d;
+	bool noises_generated = false;
+	bool initialized = false;
+
+	void _ensure_default_noises();
+	static void _store_matrix(const Projection &p_mat, float *r_out);
+	static void _store_transform(const Transform3D &p_xform, float *r_out);
+
+public:
+	static VolumetricCloudsRD *get_singleton() { return singleton; }
+
+	void init();
+	void cleanup();
+
+	RID allocate_rid();
+	void initialize_rid(RID p_rid);
+	bool owns_rid(RID p_rid) const { return cloud_owner.owns(p_rid); }
+	void free_rid(RID p_rid);
+	void set_parameters(RID p_rid, const Dictionary &p_params);
+	const CloudData *get_cloud_data(RID p_rid) const { return cloud_owner.get_or_null(p_rid); }
+
+	bool is_cloud_active(RID p_cloud_rid) const;
+
+	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time);
+
+	VolumetricCloudsRD();
+	~VolumetricCloudsRD();
+};
+
+} // namespace RendererRD

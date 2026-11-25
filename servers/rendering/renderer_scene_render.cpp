@@ -154,6 +154,14 @@ void RendererSceneRender::environment_set_sky(RID p_env, RID p_sky) {
 	environment_storage.environment_set_sky(p_env, p_sky);
 }
 
+void RendererSceneRender::environment_set_volumetric_cloud(RID p_env, RID p_cloud) {
+	environment_storage.environment_set_volumetric_cloud(p_env, p_cloud);
+}
+
+RID RendererSceneRender::environment_get_volumetric_cloud(RID p_env) const {
+	return environment_storage.environment_get_volumetric_cloud(p_env);
+}
+
 void RendererSceneRender::environment_set_sky_custom_fov(RID p_env, float p_scale) {
 	environment_storage.environment_set_sky_custom_fov(p_env, p_scale);
 }

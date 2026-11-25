@@ -3925,6 +3925,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
+	if (p_render_data->environment.is_valid() && !is_reflection_probe) {
+		RID vc_rid = environment_get_volumetric_cloud(p_render_data->environment);
+		if (volumetric_clouds.is_cloud_active(vc_rid)) {
+			RENDER_TIMESTAMP("Volumetric Clouds");
+			volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
+		}
+	}
+
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");

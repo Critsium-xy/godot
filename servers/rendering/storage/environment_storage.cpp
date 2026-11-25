@@ -76,6 +76,18 @@ void RendererEnvironmentStorage::environment_set_sky(RID p_env, RID p_sky) {
 	env->sky = p_sky;
 }
 
+void RendererEnvironmentStorage::environment_set_volumetric_cloud(RID p_env, RID p_cloud) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->volumetric_cloud = p_cloud;
+}
+
+RID RendererEnvironmentStorage::environment_get_volumetric_cloud(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, RID());
+	return env->volumetric_cloud;
+}
+
 void RendererEnvironmentStorage::environment_set_sky_custom_fov(RID p_env, float p_scale) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

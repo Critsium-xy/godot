@@ -861,6 +861,12 @@ public:
 	FUNC0RC(RID, atmosphere_get_sky_lut_texture)
 	FUNC0RC(RID, atmosphere_get_transmittance_lut_texture)
 
+	/* VOLUMETRIC CLOUD API */
+
+	FUNCRIDSPLIT(volumetric_cloud)
+	FUNC2(volumetric_cloud_set_parameters, RID, const Dictionary &)
+	FUNC2(environment_set_volumetric_cloud, RID, RID)
+
 	/* ENVIRONMENT */
 
 	FUNCRIDSPLIT(environment)

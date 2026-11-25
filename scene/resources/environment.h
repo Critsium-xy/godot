@@ -35,6 +35,7 @@
 #include "servers/rendering/rendering_server_enums.h"
 
 class Sky;
+class VolumetricCloud;
 
 class Environment : public Resource {
 	GDCLASS(Environment, Resource);
@@ -138,6 +139,7 @@ private:
 	// Background
 	BGMode bg_mode = BG_CLEAR_COLOR;
 	Ref<Sky> bg_sky;
+	Ref<VolumetricCloud> volumetric_cloud;
 	float bg_sky_custom_fov = 0.0;
 	Vector3 bg_sky_rotation;
 	Color bg_color;
@@ -297,6 +299,9 @@ public:
 	BGMode get_background() const;
 	void set_sky(const Ref<Sky> &p_sky);
 	Ref<Sky> get_sky() const;
+
+	void set_volumetric_cloud(const Ref<VolumetricCloud> &p_cloud);
+	Ref<VolumetricCloud> get_volumetric_cloud() const;
 	void set_sky_custom_fov(float p_scale);
 	float get_sky_custom_fov() const;
 	void set_sky_rotation(const Vector3 &p_rotation);

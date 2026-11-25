@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
+#include "servers/rendering/renderer_rd/environment/volumetric_clouds.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -123,6 +124,7 @@ protected:
 	PagedArray<RenderGeometryInstance *> cull_argument; //need this to exist
 
 	RendererRD::SkyRD sky;
+	RendererRD::VolumetricCloudsRD volumetric_clouds;
 	RendererRD::GI gi;
 
 	virtual void _update_shader_quality_settings() {}
@@ -205,6 +207,12 @@ public:
 	virtual void atmosphere_set_parameters(const Dictionary &p_params) override;
 	virtual RID atmosphere_get_sky_lut_texture() const override;
 	virtual RID atmosphere_get_transmittance_lut_texture() const override;
+
+	/* VOLUMETRIC CLOUD API */
+
+	virtual RID volumetric_cloud_allocate() override;
+	virtual void volumetric_cloud_initialize(RID p_rid) override;
+	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) override;
 
 	/* ENVIRONMENT API */
 

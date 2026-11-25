@@ -69,6 +69,7 @@ private:
 		// Background
 		RSE::EnvironmentBG background = RSE::ENV_BG_CLEAR_COLOR;
 		RID sky;
+		RID volumetric_cloud;
 		float sky_custom_fov = 0.0;
 		Basis sky_orientation;
 		Color bg_color;
@@ -218,6 +219,8 @@ public:
 	// Background
 	void environment_set_background(RID p_env, RSE::EnvironmentBG p_bg);
 	void environment_set_sky(RID p_env, RID p_sky);
+	void environment_set_volumetric_cloud(RID p_env, RID p_cloud);
+	RID environment_get_volumetric_cloud(RID p_env) const;
 	void environment_set_sky_custom_fov(RID p_env, float p_scale);
 	void environment_set_sky_orientation(RID p_env, const Basis &p_orientation);
 	void environment_set_bg_color(RID p_env, const Color &p_color);

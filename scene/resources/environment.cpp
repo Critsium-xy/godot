@@ -36,6 +36,7 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "scene/resources/gradient_texture.h"
+#include "scene/resources/3d/volumetric_cloud.h"
 #include "scene/resources/sky.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -69,6 +70,19 @@ void Environment::set_sky(const Ref<Sky> &p_sky) {
 
 Ref<Sky> Environment::get_sky() const {
 	return bg_sky;
+}
+
+void Environment::set_volumetric_cloud(const Ref<VolumetricCloud> &p_cloud) {
+	volumetric_cloud = p_cloud;
+	RID vc_rid;
+	if (volumetric_cloud.is_valid()) {
+		vc_rid = volumetric_cloud->get_rid();
+	}
+	RS::get_singleton()->environment_set_volumetric_cloud(environment, vc_rid);
+}
+
+Ref<VolumetricCloud> Environment::get_volumetric_cloud() const {
+	return volumetric_cloud;
 }
 
 void Environment::set_sky_custom_fov(float p_scale) {
@@ -1483,6 +1497,8 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_background"), &Environment::get_background);
 	ClassDB::bind_method(D_METHOD("set_sky", "sky"), &Environment::set_sky);
 	ClassDB::bind_method(D_METHOD("get_sky"), &Environment::get_sky);
+	ClassDB::bind_method(D_METHOD("set_volumetric_cloud", "volumetric_cloud"), &Environment::set_volumetric_cloud);
+	ClassDB::bind_method(D_METHOD("get_volumetric_cloud"), &Environment::get_volumetric_cloud);
 	ClassDB::bind_method(D_METHOD("set_sky_custom_fov", "scale"), &Environment::set_sky_custom_fov);
 	ClassDB::bind_method(D_METHOD("get_sky_custom_fov"), &Environment::get_sky_custom_fov);
 	ClassDB::bind_method(D_METHOD("set_sky_rotation", "euler_radians"), &Environment::set_sky_rotation);
@@ -1511,6 +1527,9 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "sky", PROPERTY_HINT_RESOURCE_TYPE, Sky::get_class_static()), "set_sky", "get_sky");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sky_custom_fov", PROPERTY_HINT_RANGE, "0,180,0.1,degrees"), "set_sky_custom_fov", "get_sky_custom_fov");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "sky_rotation", PROPERTY_HINT_RANGE, "-360,360,0.1,or_less,or_greater,radians_as_degrees"), "set_sky_rotation", "get_sky_rotation");
+
+	ADD_GROUP("Volumetric Cloud", "");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "volumetric_cloud", PROPERTY_HINT_RESOURCE_TYPE, VolumetricCloud::get_class_static()), "set_volumetric_cloud", "get_volumetric_cloud");
 
 	// Ambient light
 

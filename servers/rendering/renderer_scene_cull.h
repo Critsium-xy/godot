@@ -1229,6 +1229,13 @@ public:
 	PASS0RC(RID, atmosphere_get_sky_lut_texture)
 	PASS0RC(RID, atmosphere_get_transmittance_lut_texture)
 
+	/* VOLUMETRIC CLOUD API */
+
+	PASS0R(RID, volumetric_cloud_allocate)
+	PASS1(volumetric_cloud_initialize, RID)
+	PASS2(volumetric_cloud_set_parameters, RID, const Dictionary &)
+	PASS2(environment_set_volumetric_cloud, RID, RID)
+
 	// Compositor effect
 
 	PASS0R(RID, compositor_effect_allocate)

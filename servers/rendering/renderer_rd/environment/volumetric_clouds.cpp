@@ -1,0 +1,836 @@
+/**************************************************************************/
+/*  volumetric_clouds.cpp                                                 */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "volumetric_clouds.h"
+
+#include "servers/rendering/renderer_rd/environment/atmosphere.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+
+using namespace RendererRD;
+
+VolumetricCloudsRD *VolumetricCloudsRD::singleton = nullptr;
+
+// --- Per-viewport buffer management ---
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_volumetric_buffers(const Size2i &p_size) {
+	if (render_size == p_size && raw_color.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	auto free_tex = [&](RID &r) {
+		if (r.is_valid()) {
+			rd->free_rid(r);
+			r = RID();
+		}
+	};
+	free_tex(raw_color);
+	free_tex(raw_depth);
+	for (int i = 0; i < 2; i++) {
+		free_tex(history_color[i]);
+		free_tex(history_depth[i]);
+	}
+
+	render_size = p_size;
+	history_valid = false;
+	history_index = 0;
+
+	RD::TextureFormat tf_col;
+	tf_col.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf_col.texture_type = RD::TEXTURE_TYPE_2D;
+	tf_col.width = p_size.x;
+	tf_col.height = p_size.y;
+	tf_col.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+
+	RD::TextureFormat tf_depth;
+	tf_depth.format = RD::DATA_FORMAT_R32G32_SFLOAT;
+	tf_depth.texture_type = RD::TEXTURE_TYPE_2D;
+	tf_depth.width = p_size.x;
+	tf_depth.height = p_size.y;
+	tf_depth.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+
+	raw_color = rd->texture_create(tf_col, RD::TextureView());
+	raw_depth = rd->texture_create(tf_depth, RD::TextureView());
+	for (int i = 0; i < 2; i++) {
+		history_color[i] = rd->texture_create(tf_col, RD::TextureView());
+		history_depth[i] = rd->texture_create(tf_depth, RD::TextureView());
+	}
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_sky_baked_buffers(int p_size) {
+	if (sky_baked_size == p_size && sky_baked_tex[0].is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	for (int i = 0; i < 3; i++) {
+		if (sky_baked_tex[i].is_valid()) {
+			rd->free_rid(sky_baked_tex[i]);
+			sky_baked_tex[i] = RID();
+		}
+	}
+
+	sky_baked_size = p_size;
+	sky_baked_write_slot = 0;
+	sky_baked_from_slot = 1;
+	sky_baked_to_slot = 2;
+	sky_baked_tile_idx = 0;
+	sky_baked_needs_full_init = true;
+
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+
+	for (int i = 0; i < 3; i++) {
+		sky_baked_tex[i] = rd->texture_create(tf, RD::TextureView());
+	}
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
+	RD *rd = RD::get_singleton();
+	if (!rd) {
+		return;
+	}
+	auto free_tex = [&](RID &r) {
+		if (r.is_valid()) {
+			rd->free_rid(r);
+			r = RID();
+		}
+	};
+	free_tex(raw_color);
+	free_tex(raw_depth);
+	for (int i = 0; i < 2; i++) {
+		free_tex(history_color[i]);
+		free_tex(history_depth[i]);
+	}
+	for (int i = 0; i < 3; i++) {
+		free_tex(sky_baked_tex[i]);
+	}
+	render_size = Size2i();
+	sky_baked_size = 0;
+	history_valid = false;
+	sky_baked_needs_full_init = true;
+}
+
+// --- VolumetricCloudsRD lifecycle ---
+
+VolumetricCloudsRD::VolumetricCloudsRD() {
+	singleton = this;
+}
+
+VolumetricCloudsRD::~VolumetricCloudsRD() {
+	cleanup();
+	if (singleton == this) {
+		singleton = nullptr;
+	}
+}
+
+void VolumetricCloudsRD::init() {
+	if (initialized) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_NULL(rd);
+
+	{
+		Vector<String> noise_modes;
+		noise_modes.push_back("\n#define MODE_SHAPE_3D\n");
+		noise_modes.push_back("\n#define MODE_DETAIL_3D\n");
+		noise_modes.push_back("\n#define MODE_WEATHER_2D\n");
+		noise_shader.initialize(noise_modes);
+		noise_shader_version = noise_shader.version_create();
+		for (int i = 0; i < 3; i++) {
+			noise_pipelines[i] = rd->compute_pipeline_create(noise_shader.version_get_shader(noise_shader_version, i));
+		}
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("");
+
+		sky_baked_shader.initialize(modes);
+		sky_baked_shader_version = sky_baked_shader.version_create();
+		sky_baked_pipeline = rd->compute_pipeline_create(sky_baked_shader.version_get_shader(sky_baked_shader_version, 0));
+
+		raymarch_shader.initialize(modes);
+		raymarch_shader_version = raymarch_shader.version_create();
+		raymarch_pipeline = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
+
+		temporal_shader.initialize(modes);
+		temporal_shader_version = temporal_shader.version_create();
+		temporal_pipeline = rd->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
+	}
+
+	{
+		Vector<String> comp_modes;
+		comp_modes.push_back("\n#define MODE_SKY_BAKED\n");
+		comp_modes.push_back("\n#define MODE_VOLUMETRIC\n");
+		composite_shader.initialize(comp_modes);
+		composite_shader_version = composite_shader.version_create();
+		for (int i = 0; i < 2; i++) {
+			composite_pipelines[i] = rd->compute_pipeline_create(composite_shader.version_get_shader(composite_shader_version, i));
+		}
+	}
+
+	ubo = rd->uniform_buffer_create(sizeof(VolumetricCloudUBO));
+
+	RD::SamplerState ss_rep;
+	ss_rep.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_rep.min_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_rep.mip_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_rep.repeat_u = RD::SAMPLER_REPEAT_MODE_REPEAT;
+	ss_rep.repeat_v = RD::SAMPLER_REPEAT_MODE_REPEAT;
+	ss_rep.repeat_w = RD::SAMPLER_REPEAT_MODE_REPEAT;
+	linear_repeat_sampler = rd->sampler_create(ss_rep);
+
+	RD::SamplerState ss_clamp;
+	ss_clamp.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_clamp.min_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_clamp.mip_filter = RD::SAMPLER_FILTER_LINEAR;
+	ss_clamp.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+	ss_clamp.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+	ss_clamp.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+	linear_clamp_sampler = rd->sampler_create(ss_clamp);
+
+	initialized = true;
+}
+
+void VolumetricCloudsRD::cleanup() {
+	if (!initialized) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	if (rd) {
+		auto free_if = [&](RID &r) {
+			if (r.is_valid()) {
+				rd->free_rid(r);
+				r = RID();
+			}
+		};
+		for (int i = 0; i < 3; i++) {
+			free_if(noise_pipelines[i]);
+		}
+		free_if(sky_baked_pipeline);
+		free_if(raymarch_pipeline);
+		free_if(temporal_pipeline);
+		for (int i = 0; i < 2; i++) {
+			free_if(composite_pipelines[i]);
+		}
+		free_if(ubo);
+		free_if(linear_repeat_sampler);
+		free_if(linear_clamp_sampler);
+		free_if(default_shape_3d);
+		free_if(default_detail_3d);
+		free_if(default_weather_2d);
+	}
+
+	if (noise_shader_version.is_valid()) {
+		noise_shader.version_free(noise_shader_version);
+		noise_shader_version = RID();
+	}
+	if (sky_baked_shader_version.is_valid()) {
+		sky_baked_shader.version_free(sky_baked_shader_version);
+		sky_baked_shader_version = RID();
+	}
+	if (raymarch_shader_version.is_valid()) {
+		raymarch_shader.version_free(raymarch_shader_version);
+		raymarch_shader_version = RID();
+	}
+	if (temporal_shader_version.is_valid()) {
+		temporal_shader.version_free(temporal_shader_version);
+		temporal_shader_version = RID();
+	}
+	if (composite_shader_version.is_valid()) {
+		composite_shader.version_free(composite_shader_version);
+		composite_shader_version = RID();
+	}
+
+	noises_generated = false;
+	initialized = false;
+}
+
+void VolumetricCloudsRD::_ensure_default_noises() {
+	if (noises_generated) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+
+	rd->draw_command_begin_label("VolumetricCloud: Generate Procedural Noises");
+
+	// 1. Shape 3D (128^3 RGBA8)
+	{
+		constexpr int S = 128;
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.texture_type = RD::TEXTURE_TYPE_3D;
+		tf.width = S;
+		tf.height = S;
+		tf.depth = S;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		default_shape_3d = rd->texture_create(tf, RD::TextureView());
+
+		RD::Uniform u(RD::UNIFORM_TYPE_IMAGE, 0, default_shape_3d);
+		RID sh = noise_shader.version_get_shader(noise_shader_version, 0);
+		int32_t pc[4] = { S, 0, 0, 0 };
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, noise_pipelines[0]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u), 0);
+		rd->compute_list_set_push_constant(cl, pc, sizeof(pc));
+		rd->compute_list_dispatch(cl, S / 4, S / 4, S / 4);
+		rd->compute_list_end();
+	}
+
+	// 2. Detail 3D (32^3 RGBA8)
+	{
+		constexpr int S = 32;
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.texture_type = RD::TEXTURE_TYPE_3D;
+		tf.width = S;
+		tf.height = S;
+		tf.depth = S;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		default_detail_3d = rd->texture_create(tf, RD::TextureView());
+
+		RD::Uniform u(RD::UNIFORM_TYPE_IMAGE, 0, default_detail_3d);
+		RID sh = noise_shader.version_get_shader(noise_shader_version, 1);
+		int32_t pc[4] = { S, 0, 0, 0 };
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, noise_pipelines[1]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u), 0);
+		rd->compute_list_set_push_constant(cl, pc, sizeof(pc));
+		rd->compute_list_dispatch(cl, S / 4, S / 4, S / 4);
+		rd->compute_list_end();
+	}
+
+	// 3. Weather 2D (512^2 RGBA8)
+	{
+		constexpr int S = 512;
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.width = S;
+		tf.height = S;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		default_weather_2d = rd->texture_create(tf, RD::TextureView());
+
+		RD::Uniform u(RD::UNIFORM_TYPE_IMAGE, 0, default_weather_2d);
+		RID sh = noise_shader.version_get_shader(noise_shader_version, 2);
+		int32_t pc[4] = { S, 0, 0, 0 };
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, noise_pipelines[2]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u), 0);
+		rd->compute_list_set_push_constant(cl, pc, sizeof(pc));
+		rd->compute_list_dispatch(cl, S / 8, S / 8, 1);
+		rd->compute_list_end();
+	}
+
+	rd->draw_command_end_label();
+	noises_generated = true;
+}
+
+RID VolumetricCloudsRD::allocate_rid() {
+	return cloud_owner.allocate_rid();
+}
+
+void VolumetricCloudsRD::initialize_rid(RID p_rid) {
+	cloud_owner.initialize_rid(p_rid, CloudData());
+}
+
+void VolumetricCloudsRD::free_rid(RID p_rid) {
+	if (cloud_owner.owns(p_rid)) {
+		cloud_owner.free(p_rid);
+	}
+}
+
+void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
+	CloudData *cd = cloud_owner.get_or_null(p_rid);
+	ERR_FAIL_NULL(cd);
+
+	auto rf = [&](const char *k, float &v) {
+		if (p_params.has(k)) {
+			v = float(p_params[k]);
+		}
+	};
+	auto ri = [&](const char *k, int &v) {
+		if (p_params.has(k)) {
+			v = int(p_params[k]);
+		}
+	};
+	auto rb = [&](const char *k, bool &v) {
+		if (p_params.has(k)) {
+			v = bool(p_params[k]);
+		}
+	};
+	auto rc = [&](const char *k, Color &v) {
+		if (p_params.has(k)) {
+			v = Color(p_params[k]);
+		}
+	};
+	auto rv2 = [&](const char *k, Vector2 &v) {
+		if (p_params.has(k)) {
+			v = Vector2(p_params[k]);
+		}
+	};
+	auto rrid = [&](const char *k, RID &v) {
+		if (p_params.has(k)) {
+			v = p_params[k];
+		}
+	};
+
+	rb("enabled", cd->enabled);
+	ri("render_mode", cd->render_mode);
+	rf("coverage", cd->coverage);
+	rf("density", cd->density);
+	rf("cloud_floor", cd->cloud_floor);
+	rf("cloud_ceiling", cd->cloud_ceiling);
+	rf("cloud_scale", cd->cloud_scale);
+	rf("vertical_noise_detail", cd->vertical_noise_detail);
+
+	rf("detail_erosion", cd->detail_erosion);
+	rf("detail_inversion_height", cd->detail_inversion_height);
+	rf("coverage_density_influence", cd->coverage_density_influence);
+	rf("curl_strength", cd->curl_strength);
+	rf("cloud_type_influence", cd->cloud_type_influence);
+	rf("cloud_type_scale", cd->cloud_type_scale);
+	rf("cloud_type_bias", cd->cloud_type_bias);
+	rf("cloud_type_contrast", cd->cloud_type_contrast);
+
+	rf("light_absorption", cd->light_absorption);
+	rf("powder_strength", cd->powder_strength);
+	rf("anisotropy", cd->anisotropy);
+	rf("back_anisotropy", cd->back_anisotropy);
+	ri("multi_scatter_octaves", cd->multi_scatter_octaves);
+	rc("ambient_color", cd->ambient_color);
+	rf("ambient_sky_affect", cd->ambient_sky_affect);
+	rf("aerial_perspective_distance", cd->aerial_perspective_distance);
+
+	rv2("wind_direction", cd->wind_direction);
+	rf("wind_speed", cd->wind_speed);
+	rf("detail_wind_speed", cd->detail_wind_speed);
+
+	rb("cast_shadows", cd->cast_shadows);
+	ri("shadow_map_size", cd->shadow_map_size);
+	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
+	rf("shadow_strength", cd->shadow_strength);
+	rb("shadow_affects_volumetric_fog", cd->shadow_affects_volumetric_fog);
+
+	ri("resolution_scale", cd->resolution_scale);
+	ri("max_steps", cd->max_steps);
+	ri("light_steps", cd->light_steps);
+	rf("temporal_blend", cd->temporal_blend);
+	rf("spatial_denoise_strength", cd->spatial_denoise_strength);
+	ri("sky_baked_resolution", cd->sky_baked_resolution);
+	ri("sky_baked_update_frames", cd->sky_baked_update_frames);
+
+	rrid("weather_map", cd->weather_map);
+	rrid("shape_noise", cd->shape_noise);
+	rrid("detail_noise", cd->detail_noise);
+
+	cd->version++;
+}
+
+bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
+	if (!initialized || !p_cloud_rid.is_valid()) {
+		return false;
+	}
+	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	return cd != nullptr && cd->enabled && cd->density > 0.0001f && cd->coverage > 0.0001f;
+}
+
+void VolumetricCloudsRD::_store_matrix(const Projection &p_mat, float *r_out) {
+	for (int i = 0; i < 4; i++) {
+		for (int j = 0; j < 4; j++) {
+			r_out[i * 4 + j] = p_mat.columns[i][j];
+		}
+	}
+}
+
+void VolumetricCloudsRD::_store_transform(const Transform3D &p_xform, float *r_out) {
+	Projection p(p_xform);
+	_store_matrix(p, r_out);
+}
+
+void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time) {
+	if (!is_cloud_active(p_cloud_rid) || !p_render_data || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
+		return;
+	}
+
+	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	if (!rb->has_internal_texture() || !rb->has_depth_texture()) {
+		return;
+	}
+
+	_ensure_default_noises();
+
+	Ref<VolumetricCloudBuffers> cb;
+	if (rb->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		cb = rb->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	} else {
+		cb.instantiate();
+		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
+	}
+
+	// Resolve primary directional light (sun) automatically from LightStorage.
+	Vector3 sun_dir = Vector3(0.0f, 0.707f, 0.707f);
+	Color sun_col = Color(1.0f, 0.96f, 0.90f);
+	float sun_energy = 1.0f;
+
+	LightStorage *light_storage = LightStorage::get_singleton();
+	if (light_storage && p_render_data->lights) {
+		const PagedArray<RID> &lights = *p_render_data->lights;
+		for (uint32_t i = 0; i < lights.size(); i++) {
+			if (!light_storage->owns_light_instance(lights[i])) {
+				continue;
+			}
+			RID base = light_storage->light_instance_get_base_light(lights[i]);
+			if (base.is_valid() && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
+				sun_dir = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
+				sun_col = light_storage->light_get_color(base).srgb_to_linear();
+				sun_energy = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+				break;
+			}
+		}
+	}
+
+	// Resolve optional custom noise textures (fallback to built-in procedural noises).
+	TextureStorage *tex_storage = TextureStorage::get_singleton();
+	RID weather_rd = default_weather_2d;
+	RID shape_rd = default_shape_3d;
+	RID detail_rd = default_detail_3d;
+	if (tex_storage) {
+		if (cd->weather_map.is_valid() && tex_storage->owns_texture(cd->weather_map)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->weather_map);
+			if (t.is_valid()) {
+				weather_rd = t;
+			}
+		}
+		if (cd->shape_noise.is_valid() && tex_storage->owns_texture(cd->shape_noise)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->shape_noise);
+			if (t.is_valid()) {
+				shape_rd = t;
+			}
+		}
+		if (cd->detail_noise.is_valid() && tex_storage->owns_texture(cd->detail_noise)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->detail_noise);
+			if (t.is_valid()) {
+				detail_rd = t;
+			}
+		}
+	}
+
+	// Resolve AtmosphereRD sky-view LUT (if active).
+	AtmosphereRD *atmos = AtmosphereRD::get_singleton();
+	bool use_sky_lut = atmos != nullptr && atmos->is_active() && atmos->get_sky_view_lut_rd().is_valid();
+	RID sky_lut_rd = use_sky_lut ? atmos->get_sky_view_lut_rd() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+
+	Size2i full_size = rb->get_internal_size();
+	int scale_div = (cd->resolution_scale == 1) ? 4 : 2;
+	Size2i low_size(MAX(full_size.x / scale_div, 1), MAX(full_size.y / scale_div, 1));
+
+	// Camera & reprojection matrices (with Vulkan Y-flip & reverse-Z depth correction).
+	Projection correction;
+	correction.set_depth_correction(p_flip_y);
+
+	Projection curr_proj = correction * p_render_data->scene_data->view_projection[0];
+	Projection inv_proj = curr_proj.inverse();
+	Transform3D cam_xform = p_render_data->scene_data->cam_transform;
+
+	Projection prev_proj = correction * p_render_data->scene_data->prev_view_projection[0];
+	Projection prev_view_proj = prev_proj * Projection(p_render_data->scene_data->prev_cam_transform.affine_inverse());
+
+	Vector2 wind_dir = cd->wind_direction.length_squared() > 1e-6f ? cd->wind_direction.normalized() : Vector2(1.0f, 0.0f);
+	float t_sec = float(p_time);
+	float sc = MAX(cd->cloud_scale, 0.005f);
+
+	VolumetricCloudUBO u;
+	_store_matrix(inv_proj, u.inv_projection);
+	_store_transform(cam_xform, u.cam_transform);
+	_store_matrix(prev_view_proj, u.prev_view_proj);
+
+	u.cam_pos[0] = cam_xform.origin.x;
+	u.cam_pos[1] = cam_xform.origin.y;
+	u.cam_pos[2] = cam_xform.origin.z;
+	u.time = t_sec;
+
+	u.sun_direction[0] = sun_dir.x;
+	u.sun_direction[1] = sun_dir.y;
+	u.sun_direction[2] = sun_dir.z;
+	u.sun_energy = sun_energy;
+
+	u.sun_color[0] = sun_col.r;
+	u.sun_color[1] = sun_col.g;
+	u.sun_color[2] = sun_col.b;
+	u.coverage = CLAMP(cd->coverage, 0.0f, 1.0f);
+
+	Color amb_lin = cd->ambient_color.srgb_to_linear();
+	u.ambient_color[0] = amb_lin.r;
+	u.ambient_color[1] = amb_lin.g;
+	u.ambient_color[2] = amb_lin.b;
+	u.ambient_sky_affect = CLAMP(cd->ambient_sky_affect, 0.0f, 1.0f);
+
+	u.density = MAX(cd->density, 0.0f);
+	u.cloud_floor = cd->cloud_floor;
+	u.cloud_ceiling = MAX(cd->cloud_ceiling, cd->cloud_floor + 50.0f);
+	u.cloud_scale = sc;
+
+	u.vertical_noise_detail = MAX(cd->vertical_noise_detail, 0.05f);
+	u.detail_erosion = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
+	u.detail_inversion_height = MAX(cd->detail_inversion_height, 0.0f);
+	u.coverage_density_influence = CLAMP(cd->coverage_density_influence, 0.0f, 1.0f);
+
+	u.curl_strength = MAX(cd->curl_strength, 0.0f);
+	u.cloud_type_influence = CLAMP(cd->cloud_type_influence, 0.0f, 1.0f);
+	u.cloud_type_scale = MAX(cd->cloud_type_scale, 0.02f);
+	u.cloud_type_bias = cd->cloud_type_bias;
+
+	u.cloud_type_contrast = MAX(cd->cloud_type_contrast, 0.1f);
+	u.light_absorption = MAX(cd->light_absorption, 0.01f);
+	u.powder_strength = CLAMP(cd->powder_strength, 0.0f, 1.0f);
+	u.anisotropy = CLAMP(cd->anisotropy, 0.0f, 0.95f);
+
+	u.back_anisotropy = CLAMP(cd->back_anisotropy, -0.9f, 0.0f);
+	u.multi_scatter_octaves = CLAMP(cd->multi_scatter_octaves, 1, 4);
+	u.aerial_perspective_distance = MAX(cd->aerial_perspective_distance, 100.0f);
+	u.temporal_blend = CLAMP(cd->temporal_blend, 0.0f, 0.98f);
+
+	u.wind_offset[0] = wind_dir.x * cd->wind_speed * sc * t_sec;
+	u.wind_offset[1] = wind_dir.y * cd->wind_speed * sc * t_sec;
+	u.detail_wind_offset[0] = wind_dir.x * cd->detail_wind_speed * sc * t_sec;
+	u.detail_wind_offset[1] = wind_dir.y * cd->detail_wind_speed * sc * t_sec;
+
+	u.render_size[0] = low_size.x;
+	u.render_size[1] = low_size.y;
+	u.full_size[0] = full_size.x;
+	u.full_size[1] = full_size.y;
+
+	u.max_steps = CLAMP(cd->max_steps, 16, 256);
+	u.light_steps = CLAMP(cd->light_steps, 2, 16);
+	u.frame_index = cb->frame_index;
+	u.spatial_denoise_strength = CLAMP(cd->spatial_denoise_strength, 0.0f, 1.0f);
+
+	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
+	u.sky_baked_blend = 0.0f;
+	u.tile_offset[0] = 0;
+	u.tile_offset[1] = 0;
+	u.tile_size[0] = 0;
+	u.tile_size[1] = 0;
+	u.sky_baked_size[0] = cd->sky_baked_resolution;
+	u.sky_baked_size[1] = cd->sky_baked_resolution;
+
+	u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode) ? 1.0f : 0.0f;
+	u.z_near = p_render_data->scene_data->z_near;
+	u.z_far = p_render_data->scene_data->z_far;
+	u.earth_radius_m = 6371000.0f;
+
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	RID full_color = rb->get_internal_texture(0);
+	RID full_depth = rb->get_depth_texture(0);
+
+	rd->draw_command_begin_label("VolumetricClouds");
+
+	if (cd->render_mode == 0) {
+		// === RENDER_MODE_SKY_BAKED (Ultra-low-cost tiled octahedral mode) ===
+		int baked_res = CLAMP(cd->sky_baked_resolution, 256, 2048);
+		cb->ensure_sky_baked_buffers(baked_res);
+
+		// Force immediate full refresh if params or sun changed significantly.
+		if (cb->last_cloud_version != cd->version || (1.0f - cb->last_sun_dir.dot(sun_dir)) > 1e-4f) {
+			cb->sky_baked_needs_full_init = true;
+			cb->last_cloud_version = cd->version;
+			cb->last_sun_dir = sun_dir;
+		}
+
+		int update_frames = CLAMP(cd->sky_baked_update_frames, 1, 64);
+		int grid_dim = (update_frames >= 64) ? 8 : ((update_frames >= 16) ? 4 : 1);
+		int total_tiles = grid_dim * grid_dim;
+		int tile_w = (baked_res + grid_dim - 1) / grid_dim;
+
+		RID baked_sh = sky_baked_shader.version_get_shader(sky_baked_shader_version, 0);
+
+		if (cb->sky_baked_needs_full_init) {
+			// Full single-frame prime into both blend slots so clouds appear instantaneously.
+			u.tile_offset[0] = 0;
+			u.tile_offset[1] = 0;
+			u.tile_size[0] = baked_res;
+			u.tile_size[1] = baked_res;
+			u.sky_baked_size[0] = baked_res;
+			u.sky_baked_size[1] = baked_res;
+			u.sky_baked_blend = 1.0f;
+			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+
+			for (int slot = 0; slot < 3; slot++) {
+				RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+				RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[slot]);
+				RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
+				RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+				RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+				RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
+				rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5), 0);
+				rd->compute_list_dispatch(cl, (baked_res + 7) / 8, (baked_res + 7) / 8, 1);
+				rd->compute_list_end();
+			}
+			cb->sky_baked_needs_full_init = false;
+			cb->sky_baked_tile_idx = 0;
+		} else {
+			// Incremental 1-tile-per-frame update (~0.08 ms!).
+			int tx = cb->sky_baked_tile_idx % grid_dim;
+			int ty = cb->sky_baked_tile_idx / grid_dim;
+			u.tile_offset[0] = tx * tile_w;
+			u.tile_offset[1] = ty * tile_w;
+			u.tile_size[0] = MIN(tile_w, baked_res - u.tile_offset[0]);
+			u.tile_size[1] = MIN(tile_w, baked_res - u.tile_offset[1]);
+			u.sky_baked_size[0] = baked_res;
+			u.sky_baked_size[1] = baked_res;
+			u.sky_baked_blend = float(cb->sky_baked_tile_idx) / float(total_tiles);
+			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+
+			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[cb->sky_baked_write_slot]);
+			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5), 0);
+			rd->compute_list_dispatch(cl, (u.tile_size[0] + 7) / 8, (u.tile_size[1] + 7) / 8, 1);
+			rd->compute_list_end();
+
+			cb->sky_baked_tile_idx++;
+			if (cb->sky_baked_tile_idx >= total_tiles) {
+				cb->sky_baked_tile_idx = 0;
+				int prev_write = cb->sky_baked_write_slot;
+				cb->sky_baked_write_slot = cb->sky_baked_from_slot;
+				cb->sky_baked_from_slot = cb->sky_baked_to_slot;
+				cb->sky_baked_to_slot = prev_write;
+			}
+		}
+
+		// Composite Sky-Baked clouds onto sky pixels.
+		RID comp_sh = composite_shader.version_get_shader(composite_shader_version, 0);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, full_color);
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_from_slot] }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_to_slot] }));
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4), 0);
+		rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+	} else {
+		// === RENDER_MODE_VOLUMETRIC (Real-time 3D + Upgraded Sub-Pixel Temporal Denoiser) ===
+		cb->ensure_volumetric_buffers(low_size);
+		u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode) ? 1.0f : 0.0f;
+		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+
+		// Pass 1: Physical Beer-Lambert Raymarch (low-res).
+		{
+			RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, 0);
+			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->raw_color);
+			RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, cb->raw_depth);
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, full_depth }));
+			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
+			rd->compute_list_end();
+		}
+
+		// Pass 2: Sub-pixel Catmull-Rom Temporal Resolve + Variance Clipping.
+		int prev_idx = cb->history_index;
+		int curr_idx = 1 - prev_idx;
+		{
+			RID sh = temporal_shader.version_get_shader(temporal_shader_version, 0);
+			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+			RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, cb->raw_color }));
+			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, cb->raw_depth }));
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->history_color[prev_idx] }));
+			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->history_depth[prev_idx] }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_IMAGE, 5, cb->history_color[curr_idx]);
+			RD::Uniform u6(RD::UNIFORM_TYPE_IMAGE, 6, cb->history_depth[curr_idx]);
+
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, temporal_pipeline);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6), 0);
+			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
+			rd->compute_list_end();
+		}
+
+		// Pass 3: Depth-Aware Bilateral Upsample + Energy-Conserving Composite.
+		{
+			RID sh = composite_shader.version_get_shader(composite_shader_version, 1);
+			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, full_color);
+			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->history_color[curr_idx] }));
+			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->history_depth[curr_idx] }));
+
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[1]);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4), 0);
+			rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
+			rd->compute_list_end();
+		}
+
+		cb->history_index = curr_idx;
+		cb->history_valid = true;
+	}
+
+	rd->draw_command_end_label();
+
+	cb->last_render_mode = cd->render_mode;
+	cb->frame_index++;
+}
