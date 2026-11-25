@@ -266,6 +266,11 @@ private:
 
 		float point_light_pos_range[16][4];
 		float point_light_color_energy[16][4];
+
+		float volumetric_fog_enabled;
+		float volumetric_fog_inv_length;
+		float volumetric_fog_inv_detail_spread;
+		float volumetric_fog_sky_affect;
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;

@@ -95,6 +95,11 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 
 	vec4 point_light_pos_range[16]; // xyz = world pos, w = range
 	vec4 point_light_color_energy[16]; // rgb = linear color * energy, w = attenuation
+
+	float volumetric_fog_enabled;
+	float volumetric_fog_inv_length;
+	float volumetric_fog_inv_detail_spread;
+	float volumetric_fog_sky_affect;
 }
 vc;
 

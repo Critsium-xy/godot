@@ -31,6 +31,8 @@
 #include "volumetric_clouds.h"
 
 #include "servers/rendering/renderer_rd/environment/atmosphere.h"
+#include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -897,6 +899,25 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		}
 	}
 
+	// Resolve optional VolumetricFog 3D map for energy-conserving Cloud <-> VolumetricFog compositing.
+	RID vfog_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE) : RID();
+	bool vfog_active = false;
+	float vfog_inv_length = 0.0f;
+	float vfog_inv_detail_spread = 1.0f;
+	float vfog_sky_affect = 1.0f;
+	if (rb->has_custom_data(RB_SCOPE_FOG)) {
+		Ref<Fog::VolumetricFog> vfog = rb->get_custom_data(RB_SCOPE_FOG);
+		if (vfog.is_valid() && vfog->fog_map.is_valid() && vfog->length > 0.0f) {
+			vfog_rd = vfog->fog_map;
+			vfog_active = true;
+			vfog_inv_length = 1.0f / vfog->length;
+			vfog_inv_detail_spread = (vfog->spread > 0.0f) ? (1.0f / vfog->spread) : 1.0f;
+			if (RendererSceneRenderRD::get_singleton() && p_render_data->environment.is_valid() && RendererSceneRenderRD::get_singleton()->is_environment(p_render_data->environment)) {
+				vfog_sky_affect = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_sky_affect(p_render_data->environment);
+			}
+		}
+	}
+
 	// Resolve AtmosphereRD sky-view & transmittance LUTs (if active).
 	AtmosphereRD *atmos = AtmosphereRD::get_singleton();
 	bool use_sky_lut = atmos != nullptr && atmos->is_active() && atmos->get_sky_view_lut_rd().is_valid();
@@ -1053,6 +1074,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		u.point_light_color_energy[i][3] = point_lights[i].attenuation;
 	}
 
+	u.volumetric_fog_enabled = vfog_active ? 1.0f : 0.0f;
+	u.volumetric_fog_inv_length = vfog_inv_length;
+	u.volumetric_fog_inv_detail_spread = vfog_inv_detail_spread;
+	u.volumetric_fog_sky_affect = vfog_sky_affect;
+
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID full_color = rb->get_internal_texture(0);
@@ -1155,10 +1181,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
 		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_from_slot] }));
 		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_to_slot] }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, vfog_rd }));
 
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4), 0);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5), 0);
 		rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
 		rd->compute_list_end();
 	} else {
@@ -1217,10 +1244,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
 			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->history_color[curr_idx] }));
 			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->history_depth[curr_idx] }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, vfog_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[1]);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
 			rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}

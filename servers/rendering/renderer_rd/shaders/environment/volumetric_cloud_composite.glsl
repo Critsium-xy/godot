@@ -17,6 +17,25 @@ layout(set = 0, binding = 4) uniform sampler2D sky_baked_to_tex;
 layout(set = 0, binding = 3) uniform sampler2D cloud_color_tex;
 layout(set = 0, binding = 4) uniform sampler2D cloud_depth_tex;
 #endif
+layout(set = 0, binding = 5) uniform sampler3D volumetric_fog_tex;
+
+// Energy-conserving Cloud <-> VolumetricFog compositing:
+// scene already contains (bg * T_fog_bg + L_fog_bg), so placing a cloud at view-depth cloud_view_z
+// yields: final = scene * T_cloud + C_cloud * T_fog_cloud + L_fog_cloud * (1 - T_cloud).
+vec3 vc_composite_with_vfog(vec3 scene_rgb, vec4 cloud, vec2 uv, float cloud_view_z, bool is_sky_pixel) {
+	if (vc.volumetric_fog_enabled < 0.5) {
+		return scene_rgb * cloud.a + cloud.rgb;
+	}
+	float fog_z = clamp(cloud_view_z * vc.volumetric_fog_inv_length, 0.0, 1.0);
+	if (fog_z < 1.0) {
+		fog_z = pow(fog_z, vc.volumetric_fog_inv_detail_spread);
+	}
+	vec4 vfog = textureLod(volumetric_fog_tex, vec3(uv, fog_z), 0.0);
+	float affect = is_sky_pixel ? vc.volumetric_fog_sky_affect : 1.0;
+	float t_fog = mix(1.0, vfog.a, affect);
+	vec3 l_fog = vfog.rgb * affect;
+	return scene_rgb * cloud.a + cloud.rgb * t_fog + l_fog * (1.0 - cloud.a);
+}
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -48,7 +67,12 @@ void main() {
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	scene.rgb = scene.rgb * cloud.a + cloud.rgb;
+	float t_start, t_end;
+	float cloud_view_z = 200000.0;
+	if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
+		cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
+	}
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, true);
 	imageStore(scene_color_io, px, scene);
 
 #else
@@ -74,13 +98,15 @@ void main() {
 			frac_uv.x * frac_uv.y);
 
 	vec4 accum = vec4(0.0);
+	float accum_cloud_dist = 0.0;
 	float wsum = 0.0;
 	bool full_is_sky = full_dist > 150000.0;
 
 	for (int k = 0; k < 4; ++k) {
 		ivec2 lp = clamp(base_px + OFF2[k], ivec2(0), vc.render_size - ivec2(1));
 		vec4 c = texelFetch(cloud_color_tex, lp, 0);
-		float low_scene_dist = texelFetch(cloud_depth_tex, lp, 0).g;
+		vec2 d_info = texelFetch(cloud_depth_tex, lp, 0).rg;
+		float low_scene_dist = d_info.g;
 		bool low_is_sky = low_scene_dist > 150000.0;
 
 		float depth_w = 1.0;
@@ -93,10 +119,12 @@ void main() {
 
 		float w = bil_w[k] * depth_w;
 		accum += c * w;
+		accum_cloud_dist += d_info.r * w;
 		wsum += w;
 	}
 
 	vec4 cloud = (wsum > 1e-5) ? (accum / wsum) : textureLod(cloud_color_tex, uv, 0.0);
+	float cloud_dist = (wsum > 1e-5) ? (accum_cloud_dist / wsum) : textureLod(cloud_depth_tex, uv, 0.0).r;
 
 	// Optional gentle depth-aware cross filter (uses depth + transmittance, avoiding noisy-luma self-lock).
 	if (vc.spatial_denoise_strength > 0.001) {
@@ -126,7 +154,10 @@ void main() {
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	scene.rgb = scene.rgb * cloud.a + cloud.rgb;
+	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+	view_far.xyz /= view_far.w;
+	float cloud_view_z = cloud_dist * abs(normalize(view_far.xyz).z);
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_is_sky);
 	imageStore(scene_color_io, px, scene);
 #endif
 }
