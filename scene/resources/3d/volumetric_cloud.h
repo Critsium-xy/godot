@@ -101,6 +101,8 @@ private:
 	float god_rays_intensity = 0.35f;
 	float god_rays_density = 0.40f;
 	float god_rays_max_distance = 16000.0f;
+	float god_rays_threshold = 0.08f;
+	float god_rays_shadow_darkening = 0.35f;
 
 	// Quality & denoising.
 	ResolutionScale resolution_scale = RESOLUTION_HALF;
@@ -246,6 +248,12 @@ public:
 
 	void set_god_rays_max_distance(float p_val);
 	float get_god_rays_max_distance() const;
+
+	void set_god_rays_threshold(float p_val);
+	float get_god_rays_threshold() const;
+
+	void set_god_rays_shadow_darkening(float p_val);
+	float get_god_rays_shadow_darkening() const;
 
 	void set_resolution_scale(ResolutionScale p_scale);
 	ResolutionScale get_resolution_scale() const;

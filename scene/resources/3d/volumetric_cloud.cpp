@@ -82,6 +82,8 @@ void VolumetricCloud::_sync_params() {
 	d["god_rays_intensity"] = god_rays_intensity;
 	d["god_rays_density"] = god_rays_density;
 	d["god_rays_max_distance"] = god_rays_max_distance;
+	d["god_rays_threshold"] = god_rays_threshold;
+	d["god_rays_shadow_darkening"] = god_rays_shadow_darkening;
 
 	d["resolution_scale"] = int(resolution_scale);
 	d["max_steps"] = max_steps;
@@ -335,6 +337,18 @@ void VolumetricCloud::set_god_rays_max_distance(float p_val) {
 }
 float VolumetricCloud::get_god_rays_max_distance() const { return god_rays_max_distance; }
 
+void VolumetricCloud::set_god_rays_threshold(float p_val) {
+	god_rays_threshold = CLAMP(p_val, 0.0f, 0.85f);
+	_sync_params();
+}
+float VolumetricCloud::get_god_rays_threshold() const { return god_rays_threshold; }
+
+void VolumetricCloud::set_god_rays_shadow_darkening(float p_val) {
+	god_rays_shadow_darkening = CLAMP(p_val, 0.0f, 1.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_god_rays_shadow_darkening() const { return god_rays_shadow_darkening; }
+
 void VolumetricCloud::set_resolution_scale(ResolutionScale p_scale) {
 	resolution_scale = p_scale;
 	_sync_params();
@@ -516,6 +530,10 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_god_rays_density"), &VolumetricCloud::get_god_rays_density);
 	ClassDB::bind_method(D_METHOD("set_god_rays_max_distance", "distance_m"), &VolumetricCloud::set_god_rays_max_distance);
 	ClassDB::bind_method(D_METHOD("get_god_rays_max_distance"), &VolumetricCloud::get_god_rays_max_distance);
+	ClassDB::bind_method(D_METHOD("set_god_rays_threshold", "threshold"), &VolumetricCloud::set_god_rays_threshold);
+	ClassDB::bind_method(D_METHOD("get_god_rays_threshold"), &VolumetricCloud::get_god_rays_threshold);
+	ClassDB::bind_method(D_METHOD("set_god_rays_shadow_darkening", "darkening"), &VolumetricCloud::set_god_rays_shadow_darkening);
+	ClassDB::bind_method(D_METHOD("get_god_rays_shadow_darkening"), &VolumetricCloud::get_god_rays_shadow_darkening);
 
 	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &VolumetricCloud::set_resolution_scale);
 	ClassDB::bind_method(D_METHOD("get_resolution_scale"), &VolumetricCloud::get_resolution_scale);
@@ -595,6 +613,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_intensity", PROPERTY_HINT_RANGE, "0,3,0.02,or_greater"), "set_god_rays_intensity", "get_god_rays_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_density", PROPERTY_HINT_RANGE, "0,2,0.02,or_greater"), "set_god_rays_density", "get_god_rays_density");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_max_distance", PROPERTY_HINT_RANGE, "500,40000,250,or_greater,suffix:m"), "set_god_rays_max_distance", "get_god_rays_max_distance");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_threshold", PROPERTY_HINT_RANGE, "0,0.85,0.01"), "set_god_rays_threshold", "get_god_rays_threshold");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_shadow_darkening", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_god_rays_shadow_darkening", "get_god_rays_shadow_darkening");
 
 	ADD_GROUP("Quality & Denoising", "");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter"), "set_resolution_scale", "get_resolution_scale");

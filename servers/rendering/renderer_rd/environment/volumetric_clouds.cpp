@@ -493,6 +493,8 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rf("god_rays_intensity", cd->god_rays_intensity);
 	rf("god_rays_density", cd->god_rays_density);
 	rf("god_rays_max_distance", cd->god_rays_max_distance);
+	rf("god_rays_threshold", cd->god_rays_threshold);
+	rf("god_rays_shadow_darkening", cd->god_rays_shadow_darkening);
 
 	ri("resolution_scale", cd->resolution_scale);
 	ri("max_steps", cd->max_steps);
@@ -559,7 +561,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 
 	const CloudData *cd = is_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
 	bool need_ground_shadows = cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
-	bool need_god_rays = cd != nullptr && cd->god_rays_intensity > 0.001f && cd->god_rays_density > 0.001f;
+	bool need_god_rays = cd != nullptr && (cd->god_rays_intensity > 0.001f || cd->god_rays_shadow_darkening > 0.001f) && cd->god_rays_density > 0.001f;
 	if (!cd || (!need_ground_shadows && !need_god_rays) || p_render_data->reflection_probe.is_valid()) {
 		if (cb.is_valid()) {
 			cb->shadow_params.active = false;
@@ -1092,7 +1094,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.god_rays_intensity = MAX(cd->god_rays_intensity, 0.0f);
 	u.god_rays_density = CLAMP(cd->god_rays_density, 0.0f, 4.0f);
 	u.god_rays_max_distance = MAX(cd->god_rays_max_distance, 500.0f);
-	u._pad_god_rays = 0.0f;
+	u.god_rays_threshold = CLAMP(cd->god_rays_threshold, 0.0f, 0.85f);
+	u.god_rays_shadow_darkening = CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f);
+	u._pad_god_rays[0] = 0.0f;
+	u._pad_god_rays[1] = 0.0f;
+	u._pad_god_rays[2] = 0.0f;
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();

@@ -76,14 +76,14 @@ void main() {
 	}
 
 	float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
-	vec3 shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+	vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
 
-	if (cloud.a >= 0.999 && dot(shafts, vec3(1.0)) <= 1e-4) {
+	if (cloud.a >= 0.999 && shafts.a >= 0.999 && dot(shafts.rgb, vec3(1.0)) <= 1e-4) {
 		return;
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_z <= 1e-6) + shafts;
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_z <= 1e-6) * shafts.a + shafts.rgb;
 	imageStore(scene_color_io, px, scene);
 
 #else

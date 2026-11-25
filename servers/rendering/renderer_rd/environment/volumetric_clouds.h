@@ -100,6 +100,8 @@ public:
 		float god_rays_intensity = 0.35f;
 		float god_rays_density = 0.40f;
 		float god_rays_max_distance = 16000.0f;
+		float god_rays_threshold = 0.08f;
+		float god_rays_shadow_darkening = 0.35f;
 
 		int resolution_scale = 0; // 0 = Half, 1 = Quarter
 		int max_steps = 64;
@@ -277,7 +279,10 @@ private:
 		float god_rays_intensity;
 		float god_rays_density;
 		float god_rays_max_distance;
-		float _pad_god_rays;
+		float god_rays_threshold;
+
+		float god_rays_shadow_darkening;
+		float _pad_god_rays[3];
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;

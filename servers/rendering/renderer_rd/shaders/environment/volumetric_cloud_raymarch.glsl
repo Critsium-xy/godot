@@ -46,7 +46,9 @@ void main() {
 	float jitter = vc_temporal_jitter(px, vc.frame_index);
 	float cloud_dist = scene_dist;
 	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
-	cloud.rgb += vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
+	vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
+	cloud.rgb = cloud.rgb * shafts.a + shafts.rgb;
+	cloud.a *= shafts.a;
 
 	imageStore(raw_color_out, px, cloud);
 	imageStore(raw_depth_out, px, vec4(cloud_dist, scene_dist, 0.0, 0.0));

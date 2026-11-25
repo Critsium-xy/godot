@@ -105,7 +105,12 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float god_rays_intensity;
 	float god_rays_density;
 	float god_rays_max_distance;
-	float _pad_god_rays;
+	float god_rays_threshold;
+
+	float god_rays_shadow_darkening;
+	float _pad_god_rays0;
+	float _pad_god_rays1;
+	float _pad_god_rays2;
 }
 vc;
 
@@ -627,42 +632,47 @@ vec4 vc_march_cloud(
 }
 
 // World-space 3D cloud-gap crepuscular rays (God Rays) using the 2D cloud shadow map.
-// Works at any sun angle (including off-screen side light), respects foreground scene occlusion,
-// and inherits physical AtmosphereRD sunset transmittance & temporal denoising.
-vec3 vc_march_god_rays(
+// Returns vec4(additive_shaft_radiance.rgb, outside_shaft_darkening_factor).
+// Extends smoothly into the translucent cloud base (no gap at cloud edges) and supports
+// outside-shaft atmospheric darkening for dramatic contrast.
+vec4 vc_march_god_rays(
 		vec3 ro,
 		vec3 rd,
 		float max_dist,
 		float jitter,
 		sampler2D trans_lut,
 		sampler2D cloud_shadow_tex) {
-	if (vc.god_rays_intensity <= 0.001 || vc.god_rays_density <= 0.001 || vc.shadow_map_bounds.z <= 0.0) {
-		return vec3(0.0);
+	if ((vc.god_rays_intensity <= 0.001 && vc.god_rays_shadow_darkening <= 0.001) || vc.god_rays_density <= 0.001 || vc.shadow_map_bounds.z <= 0.0) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	float sun_up = smoothstep(0.01, 0.14, vc.sun_direction.y);
 	if (sun_up <= 0.001) {
-		return vec3(0.0);
+		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
+	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
+	// Extend shaft ceiling smoothly into the lower 15% of the cloud deck so beams connect flush with cloud bases.
+	float shaft_top = vc.cloud_floor + thickness * 0.15;
 	float t_max = min(max_dist, vc.god_rays_max_distance);
-	if (ro.y >= vc.cloud_floor && rd.y >= 0.0) {
-		return vec3(0.0);
+	if (ro.y >= shaft_top && rd.y >= 0.0) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
-	// Smooth analytical clamp to cloud_floor (below the cloud base) so ray march length
-	// never jumps discontinuously at cloud silhouette edges.
-	if (rd.y > 0.005 && ro.y < vc.cloud_floor) {
-		t_max = min(t_max, (vc.cloud_floor - ro.y) / rd.y);
+	if (rd.y > 0.005 && ro.y < shaft_top) {
+		t_max = min(t_max, (shaft_top - ro.y) / rd.y);
 	}
 	if (t_max <= 10.0) {
-		return vec3(0.0);
+		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
 	const int SHAFT_STEPS = 24;
 	float inv_steps = 1.0 / float(SHAFT_STEPS);
 	float dy = max(vc.sun_direction.y, 0.12);
-	float h_scale = max(vc.cloud_floor * 1.25, 800.0);
+	float h_scale = max(vc.cloud_floor * 1.35, 900.0);
+	float thr_lo = clamp(vc.god_rays_threshold, 0.0, 0.85);
+	float thr_hi = min(thr_lo + 0.58, 0.98);
 
-	float accum = 0.0;
+	float lit_accum = 0.0;
+	float shadow_accum = 0.0;
 	float prev_t = 0.0;
 	for (int i = 0; i < SHAFT_STEPS; ++i) {
 		float u0 = (float(i) + jitter) * inv_steps;
@@ -673,7 +683,7 @@ vec3 vc_march_god_rays(
 		prev_t = t_next;
 
 		vec3 pos = ro + rd * t;
-		if (pos.y >= vc.cloud_floor) {
+		if (pos.y >= shaft_top) {
 			continue;
 		}
 
@@ -685,10 +695,12 @@ vec3 vc_march_god_rays(
 		}
 
 		float raw_s = textureLod(cloud_shadow_tex, uv, 0.0).r;
-		float lit = pow(smoothstep(0.15, 0.85, raw_s), 1.35);
-		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(vc.cloud_floor, vc.cloud_floor * 0.72, pos.y);
+		float lit = smoothstep(thr_lo, thr_hi, raw_s);
+		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(shaft_top, vc.cloud_floor * 0.90, pos.y);
 		float dist_atten = exp(-t * 0.000055);
-		accum += lit * h_atten * dist_atten * ds;
+		float w = h_atten * dist_atten * ds;
+		lit_accum += lit * w;
+		shadow_accum += (1.0 - lit) * w;
 	}
 
 	float cos_theta = dot(rd, vc.sun_direction);
@@ -697,7 +709,16 @@ vec3 vc_march_god_rays(
 
 	float mid_alt_m = 0.35 * vc.cloud_floor;
 	vec3 sun_trans = vc_sample_transmittance(trans_lut, mid_alt_m, vc.sun_direction.y);
-	float scatter = accum * (0.00065 * vc.god_rays_density) * vc.god_rays_intensity;
-	vec3 shafts = vc.sun_color * sun_trans * vc.sun_energy * sun_up * phase * scatter * 3.5;
-	return shafts / (1.0 + shafts * 0.65);
+	float scatter = lit_accum * (0.00072 * vc.god_rays_density) * vc.god_rays_intensity;
+	vec3 shafts = vc.sun_color * sun_trans * vc.sun_energy * sun_up * phase * scatter * 3.8;
+	shafts = shafts / (1.0 + shafts * 0.65);
+
+	// Outside-shaft atmospheric darkening: subtly darkens shadowed air columns between sunbeams to boost contrast.
+	float total_accum = lit_accum + shadow_accum;
+	float shadow_ratio = (total_accum > 1e-4) ? clamp(shadow_accum / total_accum, 0.0, 1.0) : 0.0;
+	float shaft_depth = 1.0 - exp(-total_accum * 0.00028 * vc.god_rays_density);
+	float dir_weight = mix(0.25, 1.0, smoothstep(-0.2, 0.85, cos_theta));
+	float darkening = clamp(1.0 - vc.god_rays_shadow_darkening * shadow_ratio * shaft_depth * sun_up * dir_weight * 0.65, 0.38, 1.0);
+
+	return vec4(shafts, darkening);
 }
