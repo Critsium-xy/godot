@@ -624,10 +624,11 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	}
 
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
+	ERR_FAIL_NULL(tex_storage);
 	RID weather_rd = default_weather_2d;
 	RID shape_rd = default_shape_3d;
 	RID detail_rd = default_detail_3d;
-	RID default_white_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : RID();
+	RID default_white_rd = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	RID hp1_rd = default_white_rd;
 	RID hp2_rd = default_white_rd;
 	bool has_hp1 = false;
@@ -793,10 +794,11 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	_ensure_default_noises();
 
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
+	ERR_FAIL_NULL(tex_storage);
 	RID weather_rd = default_weather_2d;
 	RID shape_rd = default_shape_3d;
 	RID detail_rd = default_detail_3d;
-	RID default_white_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : RID();
+	RID default_white_rd = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	RID hp1_rd = default_white_rd;
 	RID hp2_rd = default_white_rd;
 	bool has_hp1 = false;
@@ -1076,10 +1078,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 
 	// Resolve optional custom noise & height-profile textures (fallback to built-in procedural noises / analytical profiles).
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
+	ERR_FAIL_NULL(tex_storage);
 	RID weather_rd = default_weather_2d;
 	RID shape_rd = default_shape_3d;
 	RID detail_rd = default_detail_3d;
-	RID default_white_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : RID();
+	RID default_white_rd = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	RID hp1_rd = default_white_rd;
 	RID hp2_rd = default_white_rd;
 	bool has_hp1 = false;
@@ -1325,9 +1328,10 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		int baked_res = CLAMP(cd->sky_baked_resolution, 256, 2048);
 		cb->ensure_sky_baked_buffers(baked_res);
 
-		// Force immediate full refresh if params or sun changed significantly.
-		if (cb->last_cloud_version != cd->version || (1.0f - cb->last_sun_dir.dot(sun_dir)) > 1e-4f) {
+		// Force immediate full refresh if cloud resource, params, or sun changed significantly.
+		if (cb->last_cloud_rid != p_cloud_rid || cb->last_cloud_version != cd->version || (1.0f - cb->last_sun_dir.dot(sun_dir)) > 1e-4f) {
 			cb->sky_baked_needs_full_init = true;
+			cb->last_cloud_rid = p_cloud_rid;
 			cb->last_cloud_version = cd->version;
 			cb->last_sun_dir = sun_dir;
 		}
@@ -1427,7 +1431,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	} else {
 		// === RENDER_MODE_VOLUMETRIC (Real-time 3D + Upgraded Sub-Pixel Temporal Denoiser) ===
 		cb->ensure_volumetric_buffers(low_size);
-		u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode) ? 1.0f : 0.0f;
+		u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode && cb->last_cloud_rid == p_cloud_rid) ? 1.0f : 0.0f;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
 		// Pass 1: Physical Beer-Lambert Raymarch (low-res).
@@ -1497,5 +1501,6 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	rd->draw_command_end_label();
 
 	cb->last_render_mode = cd->render_mode;
+	cb->last_cloud_rid = p_cloud_rid;
 	cb->frame_index++;
 }

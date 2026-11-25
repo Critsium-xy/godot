@@ -162,6 +162,7 @@ public:
 
 		uint32_t frame_index = 0;
 		int last_render_mode = -1;
+		RID last_cloud_rid;
 		uint64_t last_cloud_version = 0;
 		Vector3 last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
 

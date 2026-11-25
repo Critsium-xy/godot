@@ -1227,7 +1227,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 				cloud_moving = cd->wind_speed > 0.01f;
 			}
 		}
-		if (cloud_ver != sky->last_cloud_version) {
+		if (cloud_rid != sky->last_cloud_rid || cloud_ver != sky->last_cloud_version) {
+			sky->last_cloud_rid = cloud_rid;
 			sky->last_cloud_version = cloud_ver;
 			sky->cloud_refresh_counter = 0;
 			sky->reflection.dirty = true;
@@ -1407,7 +1408,8 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 		// Inject volumetric clouds into the sky radiance octmap before mipmap/roughness filtering
 		// so IBL, water/SSR, RT Reflections, and RTGI automatically reflect the clouds.
-		if (texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && VolumetricCloudsRD::get_singleton()) {
+		bool octmap_has_storage = !RendererRD::CopyEffects::get_singleton()->get_raster_effects().has_flag(RendererRD::CopyEffects::RASTER_EFFECT_OCTMAP);
+		if (octmap_has_storage && texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && VolumetricCloudsRD::get_singleton()) {
 			RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_env);
 			if (VolumetricCloudsRD::get_singleton()->is_cloud_active(cloud_rid) && sky->reflection.layers.size() > 0 && sky->reflection.layers[0].mipmaps.size() > 0) {
 				Vector3 p_dir = Vector3(0.0f, 0.707f, 0.707f);
