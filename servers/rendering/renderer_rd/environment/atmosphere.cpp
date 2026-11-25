@@ -291,9 +291,6 @@ void AtmosphereRD::set_parameters(const Dictionary &p_params) {
 	read_float("multi_scatter_factor", next.multi_scatter_factor);
 	read_color("ground_albedo", next.ground_albedo);
 
-	read_float("overcast_amount", next.overcast_amount);
-	read_float("overcast_min_brightness", next.overcast_min_brightness);
-
 	read_float("sun_intensity", next.sun_intensity);
 
 	// Composition parameters require rebuilding transmittance + multiscatter LUTs.
@@ -315,8 +312,6 @@ void AtmosphereRD::set_parameters(const Dictionary &p_params) {
 			!Math::is_equal_approx(next.altitude_scale, params.altitude_scale) ||
 			!Math::is_equal_approx(next.mie_anisotropy, params.mie_anisotropy) ||
 			!Math::is_equal_approx(next.multi_scatter_factor, params.multi_scatter_factor) ||
-			!Math::is_equal_approx(next.overcast_amount, params.overcast_amount) ||
-			!Math::is_equal_approx(next.overcast_min_brightness, params.overcast_min_brightness) ||
 			!Math::is_equal_approx(next.sun_intensity, params.sun_intensity);
 
 	params = next;
@@ -364,13 +359,13 @@ void AtmosphereRD::_fill_ubo(AtmosphereUBO &r_ubo, const Vector3 &p_sun_dir, flo
 	r_ubo.ozone_absorption[0] = 0.650e-3f * r_ubo.ozone_density;
 	r_ubo.ozone_absorption[1] = 1.881e-3f * r_ubo.ozone_density;
 	r_ubo.ozone_absorption[2] = 0.085e-3f * r_ubo.ozone_density;
-	r_ubo.overcast_amount = CLAMP(params.overcast_amount, 0.0f, 1.0f);
+	r_ubo.pad1 = 0.0f;
 
 	Color ground_lin = params.ground_albedo.srgb_to_linear();
 	r_ubo.ground_albedo[0] = ground_lin.r;
 	r_ubo.ground_albedo[1] = ground_lin.g;
 	r_ubo.ground_albedo[2] = ground_lin.b;
-	r_ubo.overcast_brightness = Math::lerp(1.0f, CLAMP(params.overcast_min_brightness, 0.0f, 1.0f), r_ubo.overcast_amount);
+	r_ubo.pad2 = 0.0f;
 
 	r_ubo.lut_size[0] = float(p_width);
 	r_ubo.lut_size[1] = float(p_height);

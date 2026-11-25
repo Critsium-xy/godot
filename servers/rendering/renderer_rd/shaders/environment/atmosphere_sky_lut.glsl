@@ -87,12 +87,5 @@ void main() {
 		throughput *= step_trans;
 	}
 
-	// Overcast desaturation & dimming baked into the LUT so sky, clouds, and aerial haze stay unified.
-	if (atmos.overcast_amount > 0.0001) {
-		float luma = dot(L_inscatter, vec3(0.2126, 0.7152, 0.0722));
-		L_inscatter = mix(L_inscatter, vec3(luma), clamp(atmos.overcast_amount, 0.0, 1.0));
-		L_inscatter *= atmos.overcast_brightness;
-	}
-
 	imageStore(sky_view_lut_out, pos, vec4(max(L_inscatter, vec3(0.0)), 1.0));
 }

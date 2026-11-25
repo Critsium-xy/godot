@@ -266,10 +266,6 @@ private:
 	float min_lut_altitude = 200.0f;
 	float altitude_scale = 1.0f;
 
-	// Overcast controls.
-	float overcast_amount = 0.0f;
-	float overcast_min_brightness = 0.45f;
-
 	// Sun & exposure controls.
 	float sun_disk_scale = 1.0f;
 	float sun_glow_intensity = 2.0f;
@@ -336,12 +332,6 @@ public:
 
 	void set_altitude_scale(float p_val);
 	float get_altitude_scale() const;
-
-	void set_overcast_amount(float p_val);
-	float get_overcast_amount() const;
-
-	void set_overcast_min_brightness(float p_val);
-	float get_overcast_min_brightness() const;
 
 	void set_sun_disk_scale(float p_val);
 	float get_sun_disk_scale() const;

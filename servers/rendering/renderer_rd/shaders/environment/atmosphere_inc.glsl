@@ -26,10 +26,10 @@ layout(set = 0, binding = 1, std140) uniform AtmosphereParams {
 	float ozone_density;
 
 	vec3 ozone_absorption; // km^-1 at 25 km peak (RGB)
-	float overcast_amount;
+	float pad1;
 
 	vec3 ground_albedo;
-	float overcast_brightness;
+	float pad2;
 
 	vec2 lut_size;
 	float sun_intensity;

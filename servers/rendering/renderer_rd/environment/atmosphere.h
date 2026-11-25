@@ -67,9 +67,6 @@ public:
 		float multi_scatter_factor = 1.0f;
 		Color ground_albedo = Color(0.3f, 0.3f, 0.3f, 1.0f);
 
-		float overcast_amount = 0.0f;
-		float overcast_min_brightness = 0.45f;
-
 		float sun_intensity = 10.0f;
 	};
 
@@ -95,10 +92,10 @@ private:
 		float ozone_density;
 
 		float ozone_absorption[3];
-		float overcast_amount;
+		float pad1;
 
 		float ground_albedo[3];
-		float overcast_brightness;
+		float pad2;
 
 		float lut_size[2];
 		float sun_intensity;

@@ -864,8 +864,6 @@ void AtmosphereSkyMaterial::_sync_atmosphere_params() const {
 	d["ground_albedo"] = ground_albedo;
 	d["min_lut_altitude_m"] = min_lut_altitude;
 	d["altitude_scale"] = altitude_scale;
-	d["overcast_amount"] = overcast_amount;
-	d["overcast_min_brightness"] = overcast_min_brightness;
 	RS::get_singleton()->atmosphere_set_parameters(d);
 	params_synced = true;
 }
@@ -961,19 +959,6 @@ void AtmosphereSkyMaterial::set_altitude_scale(float p_val) {
 	_sync_atmosphere_params();
 }
 float AtmosphereSkyMaterial::get_altitude_scale() const { return altitude_scale; }
-
-void AtmosphereSkyMaterial::set_overcast_amount(float p_val) {
-	overcast_amount = p_val;
-	RS::get_singleton()->material_set_param(_get_material(), "overcast_amount", overcast_amount);
-	_sync_atmosphere_params();
-}
-float AtmosphereSkyMaterial::get_overcast_amount() const { return overcast_amount; }
-
-void AtmosphereSkyMaterial::set_overcast_min_brightness(float p_val) {
-	overcast_min_brightness = p_val;
-	_sync_atmosphere_params();
-}
-float AtmosphereSkyMaterial::get_overcast_min_brightness() const { return overcast_min_brightness; }
 
 void AtmosphereSkyMaterial::set_sun_disk_scale(float p_val) {
 	sun_disk_scale = p_val;
@@ -1159,11 +1144,6 @@ void AtmosphereSkyMaterial::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_altitude_scale", "scale"), &AtmosphereSkyMaterial::set_altitude_scale);
 	ClassDB::bind_method(D_METHOD("get_altitude_scale"), &AtmosphereSkyMaterial::get_altitude_scale);
 
-	ClassDB::bind_method(D_METHOD("set_overcast_amount", "amount"), &AtmosphereSkyMaterial::set_overcast_amount);
-	ClassDB::bind_method(D_METHOD("get_overcast_amount"), &AtmosphereSkyMaterial::get_overcast_amount);
-	ClassDB::bind_method(D_METHOD("set_overcast_min_brightness", "brightness"), &AtmosphereSkyMaterial::set_overcast_min_brightness);
-	ClassDB::bind_method(D_METHOD("get_overcast_min_brightness"), &AtmosphereSkyMaterial::get_overcast_min_brightness);
-
 	ClassDB::bind_method(D_METHOD("set_sun_disk_scale", "scale"), &AtmosphereSkyMaterial::set_sun_disk_scale);
 	ClassDB::bind_method(D_METHOD("get_sun_disk_scale"), &AtmosphereSkyMaterial::get_sun_disk_scale);
 	ClassDB::bind_method(D_METHOD("set_sun_glow_intensity", "intensity"), &AtmosphereSkyMaterial::set_sun_glow_intensity);
@@ -1215,10 +1195,6 @@ void AtmosphereSkyMaterial::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ground_albedo", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ground_albedo", "get_ground_albedo");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "min_lut_altitude", PROPERTY_HINT_RANGE, "1,5000,1,or_greater,suffix:m"), "set_min_lut_altitude", "get_min_lut_altitude");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "altitude_scale", PROPERTY_HINT_RANGE, "0.01,1000,0.01"), "set_altitude_scale", "get_altitude_scale");
-
-	ADD_GROUP("Overcast", "overcast_");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overcast_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_overcast_amount", "get_overcast_amount");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overcast_min_brightness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_overcast_min_brightness", "get_overcast_min_brightness");
 
 	ADD_GROUP("Sun", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sun_disk_scale", PROPERTY_HINT_RANGE, "0,10,0.05,or_greater"), "set_sun_disk_scale", "get_sun_disk_scale");
@@ -1288,7 +1264,6 @@ uniform sampler2D atmosphere_transmittance_lut : filter_linear, repeat_disable, 
 uniform vec4 ground_albedo : source_color = vec4(0.3, 0.3, 0.3, 1.0);
 uniform float min_lut_altitude = 200.0;
 uniform float altitude_scale = 1.0;
-uniform float overcast_amount = 0.0;
 uniform float sun_disk_scale = 1.0;
 uniform float sun_glow_intensity = 2.0;
 uniform float energy_multiplier = 1.0;
@@ -1406,8 +1381,7 @@ void sky() {
 	// 1. Physical atmosphere from precomputed Hillaire 3-LUT Sky-View texture.
 	vec3 col = sample_sky_lut(dir);
 
-	// 2. Solar disk + Mie bloom halo (attenuated by transmittance LUT & overcast).
-	float day_clear = 1.0 - clamp(overcast_amount, 0.0, 1.0);
+	// 2. Solar disk + Mie bloom halo (attenuated by transmittance LUT).
 	if (LIGHT0_ENABLED && sun_disk_scale > 0.001 && dir.y > -0.02 && sun_dir.y > -0.05) {
 		float sun_angle = max(sun_disk_scale, 0.01) * 0.53 * PI / 180.0;
 		float min_sun_cos = cos(sun_angle);
@@ -1416,11 +1390,11 @@ void sky() {
 		vec3 trans = sample_transmittance(max(sun_dir.y, -0.02), eye_alt_km);
 		float horizon_mask = smoothstep(-0.01, 0.015, dir.y) * smoothstep(-0.04, 0.02, sun_dir.y);
 		if (cos_th >= min_sun_cos) {
-			col += sun_col * trans * sun_energy * 25.0 * horizon_mask * day_clear;
+			col += sun_col * trans * sun_energy * 25.0 * horizon_mask;
 		} else if (sun_glow_intensity > 0.001) {
 			float offset = min_sun_cos - cos_th;
 			float glow = exp(-offset * 45000.0) * 0.5 + 0.008 / (0.015 + offset * 280.0);
-			col += sun_col * trans * glow * sun_glow_intensity * horizon_mask * day_clear;
+			col += sun_col * trans * glow * sun_glow_intensity * horizon_mask;
 		}
 	}
 
@@ -1431,7 +1405,7 @@ void sky() {
 		vec3 night_bg = mix(night_zenith_color.rgb, night_horizon_color.rgb, horizon_t) * night_energy;
 		col += night_bg * night_blend;
 
-		float upper_mask = smoothstep(0.0, 0.12, dir.y) * day_clear;
+		float upper_mask = smoothstep(0.0, 0.12, dir.y);
 		if (upper_mask > 0.001 && star_brightness > 0.001) {
 %s
 			col += star_col * upper_mask * night_blend;
@@ -1439,7 +1413,7 @@ void sky() {
 
 		vec3 moon_dir = LIGHT1_ENABLED ? normalize(LIGHT1_DIRECTION) : normalize(-sun_dir);
 		if (moon_dir.y > -0.05 && (moon_luminance_intensity > 0.001 || moon_glow_intensity > 0.001)) {
-			col += render_moon(dir, moon_dir, sun_dir) * night_blend * day_clear;
+			col += render_moon(dir, moon_dir, sun_dir) * night_blend;
 		}
 	}
 
@@ -1467,7 +1441,6 @@ AtmosphereSkyMaterial::AtmosphereSkyMaterial() {
 	set_ground_albedo(ground_albedo);
 	set_min_lut_altitude(min_lut_altitude);
 	set_altitude_scale(altitude_scale);
-	set_overcast_amount(overcast_amount);
 	set_sun_disk_scale(sun_disk_scale);
 	set_sun_glow_intensity(sun_glow_intensity);
 	set_energy_multiplier(energy_multiplier);
