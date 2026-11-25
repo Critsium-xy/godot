@@ -87,17 +87,6 @@ void main() {
 		throughput *= step_trans;
 	}
 
-	// Blue Hour / Twilight exposure & artistic tint control.
-	// Peaks smoothly when sun is near/just below the horizon (+5 deg to -12 deg),
-	// then fades cleanly back to 1.0 as night falls so deep night stays dark.
-	float sun_y = sun_dir.y;
-	float twilight_weight = smoothstep(-0.22, -0.04, sun_y) * (1.0 - smoothstep(0.02, 0.16, sun_y));
-	if (twilight_weight > 0.0001) {
-		float boost = mix(1.0, 1.0 + atmos.twilight_exposure_boost * 6.0, twilight_weight);
-		vec3 tint = mix(vec3(1.0), atmos.twilight_tint, twilight_weight);
-		L_inscatter *= boost * tint;
-	}
-
 	// Overcast desaturation & dimming baked into the LUT so sky, clouds, and aerial haze stay unified.
 	if (atmos.overcast_amount > 0.0001) {
 		float luma = dot(L_inscatter, vec3(0.2126, 0.7152, 0.0722));

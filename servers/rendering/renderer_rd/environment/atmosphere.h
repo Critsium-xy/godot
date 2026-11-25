@@ -63,16 +63,14 @@ public:
 		Color mie_tint = Color(1.0f, 1.0f, 1.0f, 1.0f);
 		float mie_height_scale_km = 1.2f;
 
-		float ozone_density = 1.35f;
+		float ozone_density = 1.0f;
 		float multi_scatter_factor = 1.0f;
 		Color ground_albedo = Color(0.3f, 0.3f, 0.3f, 1.0f);
 
 		float overcast_amount = 0.0f;
 		float overcast_min_brightness = 0.45f;
 
-		Color twilight_tint = Color(1.0f, 0.92f, 1.08f, 1.0f);
-		float twilight_exposure_boost = 1.0f;
-		float sun_intensity = 20.0f;
+		float sun_intensity = 10.0f;
 	};
 
 private:
@@ -101,9 +99,6 @@ private:
 
 		float ground_albedo[3];
 		float overcast_brightness;
-
-		float twilight_tint[3];
-		float twilight_exposure_boost;
 
 		float lut_size[2];
 		float sun_intensity;

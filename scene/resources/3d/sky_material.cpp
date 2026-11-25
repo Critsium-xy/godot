@@ -864,8 +864,6 @@ void AtmosphereSkyMaterial::_sync_atmosphere_params() const {
 	d["ground_albedo"] = ground_albedo;
 	d["min_lut_altitude_m"] = min_lut_altitude;
 	d["altitude_scale"] = altitude_scale;
-	d["twilight_exposure_boost"] = twilight_exposure_boost;
-	d["twilight_tint"] = twilight_tint;
 	d["overcast_amount"] = overcast_amount;
 	d["overcast_min_brightness"] = overcast_min_brightness;
 	RS::get_singleton()->atmosphere_set_parameters(d);
@@ -963,18 +961,6 @@ void AtmosphereSkyMaterial::set_altitude_scale(float p_val) {
 	_sync_atmosphere_params();
 }
 float AtmosphereSkyMaterial::get_altitude_scale() const { return altitude_scale; }
-
-void AtmosphereSkyMaterial::set_twilight_exposure_boost(float p_val) {
-	twilight_exposure_boost = p_val;
-	_sync_atmosphere_params();
-}
-float AtmosphereSkyMaterial::get_twilight_exposure_boost() const { return twilight_exposure_boost; }
-
-void AtmosphereSkyMaterial::set_twilight_tint(Color p_color) {
-	twilight_tint = p_color;
-	_sync_atmosphere_params();
-}
-Color AtmosphereSkyMaterial::get_twilight_tint() const { return twilight_tint; }
 
 void AtmosphereSkyMaterial::set_overcast_amount(float p_val) {
 	overcast_amount = p_val;
@@ -1173,11 +1159,6 @@ void AtmosphereSkyMaterial::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_altitude_scale", "scale"), &AtmosphereSkyMaterial::set_altitude_scale);
 	ClassDB::bind_method(D_METHOD("get_altitude_scale"), &AtmosphereSkyMaterial::get_altitude_scale);
 
-	ClassDB::bind_method(D_METHOD("set_twilight_exposure_boost", "boost"), &AtmosphereSkyMaterial::set_twilight_exposure_boost);
-	ClassDB::bind_method(D_METHOD("get_twilight_exposure_boost"), &AtmosphereSkyMaterial::get_twilight_exposure_boost);
-	ClassDB::bind_method(D_METHOD("set_twilight_tint", "tint"), &AtmosphereSkyMaterial::set_twilight_tint);
-	ClassDB::bind_method(D_METHOD("get_twilight_tint"), &AtmosphereSkyMaterial::get_twilight_tint);
-
 	ClassDB::bind_method(D_METHOD("set_overcast_amount", "amount"), &AtmosphereSkyMaterial::set_overcast_amount);
 	ClassDB::bind_method(D_METHOD("get_overcast_amount"), &AtmosphereSkyMaterial::get_overcast_amount);
 	ClassDB::bind_method(D_METHOD("set_overcast_min_brightness", "brightness"), &AtmosphereSkyMaterial::set_overcast_min_brightness);
@@ -1234,10 +1215,6 @@ void AtmosphereSkyMaterial::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ground_albedo", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ground_albedo", "get_ground_albedo");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "min_lut_altitude", PROPERTY_HINT_RANGE, "1,5000,1,or_greater,suffix:m"), "set_min_lut_altitude", "get_min_lut_altitude");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "altitude_scale", PROPERTY_HINT_RANGE, "0.01,1000,0.01"), "set_altitude_scale", "get_altitude_scale");
-
-	ADD_GROUP("Twilight / Blue Hour", "twilight_");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "twilight_exposure_boost", PROPERTY_HINT_RANGE, "0,5,0.05,or_greater"), "set_twilight_exposure_boost", "get_twilight_exposure_boost");
-	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "twilight_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_twilight_tint", "get_twilight_tint");
 
 	ADD_GROUP("Overcast", "overcast_");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "overcast_amount", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_overcast_amount", "get_overcast_amount");

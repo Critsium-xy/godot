@@ -260,15 +260,11 @@ private:
 	Color mie_tint = Color(1.0f, 1.0f, 1.0f, 1.0f);
 	float mie_height_scale_km = 1.2f;
 
-	float ozone_density = 1.35f;
+	float ozone_density = 1.0f;
 	float multi_scatter_factor = 1.0f;
 	Color ground_albedo = Color(0.3f, 0.3f, 0.3f, 1.0f);
 	float min_lut_altitude = 200.0f;
 	float altitude_scale = 1.0f;
-
-	// Blue Hour / Twilight controls.
-	float twilight_exposure_boost = 1.0f;
-	Color twilight_tint = Color(1.0f, 0.92f, 1.08f, 1.0f);
 
 	// Overcast controls.
 	float overcast_amount = 0.0f;
@@ -340,12 +336,6 @@ public:
 
 	void set_altitude_scale(float p_val);
 	float get_altitude_scale() const;
-
-	void set_twilight_exposure_boost(float p_val);
-	float get_twilight_exposure_boost() const;
-
-	void set_twilight_tint(Color p_color);
-	Color get_twilight_tint() const;
 
 	void set_overcast_amount(float p_val);
 	float get_overcast_amount() const;

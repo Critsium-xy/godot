@@ -294,8 +294,6 @@ void AtmosphereRD::set_parameters(const Dictionary &p_params) {
 	read_float("overcast_amount", next.overcast_amount);
 	read_float("overcast_min_brightness", next.overcast_min_brightness);
 
-	read_color("twilight_tint", next.twilight_tint);
-	read_float("twilight_exposure_boost", next.twilight_exposure_boost);
 	read_float("sun_intensity", next.sun_intensity);
 
 	// Composition parameters require rebuilding transmittance + multiscatter LUTs.
@@ -319,8 +317,6 @@ void AtmosphereRD::set_parameters(const Dictionary &p_params) {
 			!Math::is_equal_approx(next.multi_scatter_factor, params.multi_scatter_factor) ||
 			!Math::is_equal_approx(next.overcast_amount, params.overcast_amount) ||
 			!Math::is_equal_approx(next.overcast_min_brightness, params.overcast_min_brightness) ||
-			!next.twilight_tint.is_equal_approx(params.twilight_tint) ||
-			!Math::is_equal_approx(next.twilight_exposure_boost, params.twilight_exposure_boost) ||
 			!Math::is_equal_approx(next.sun_intensity, params.sun_intensity);
 
 	params = next;
@@ -375,12 +371,6 @@ void AtmosphereRD::_fill_ubo(AtmosphereUBO &r_ubo, const Vector3 &p_sun_dir, flo
 	r_ubo.ground_albedo[1] = ground_lin.g;
 	r_ubo.ground_albedo[2] = ground_lin.b;
 	r_ubo.overcast_brightness = Math::lerp(1.0f, CLAMP(params.overcast_min_brightness, 0.0f, 1.0f), r_ubo.overcast_amount);
-
-	Color tw_tint = params.twilight_tint.srgb_to_linear();
-	r_ubo.twilight_tint[0] = tw_tint.r;
-	r_ubo.twilight_tint[1] = tw_tint.g;
-	r_ubo.twilight_tint[2] = tw_tint.b;
-	r_ubo.twilight_exposure_boost = MAX(params.twilight_exposure_boost, 0.0f);
 
 	r_ubo.lut_size[0] = float(p_width);
 	r_ubo.lut_size[1] = float(p_height);

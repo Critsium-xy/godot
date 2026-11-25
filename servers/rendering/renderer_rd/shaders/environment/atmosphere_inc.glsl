@@ -31,9 +31,6 @@ layout(set = 0, binding = 1, std140) uniform AtmosphereParams {
 	vec3 ground_albedo;
 	float overcast_brightness;
 
-	vec3 twilight_tint;
-	float twilight_exposure_boost;
-
 	vec2 lut_size;
 	float sun_intensity;
 	float pad0;
