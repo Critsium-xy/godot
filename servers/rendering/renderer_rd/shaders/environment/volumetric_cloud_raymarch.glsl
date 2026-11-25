@@ -15,6 +15,8 @@ layout(set = 0, binding = 4) uniform sampler2D sky_lut;
 layout(set = 0, binding = 5) uniform sampler2D weather_tex;
 layout(set = 0, binding = 6) uniform sampler3D shape_tex;
 layout(set = 0, binding = 7) uniform sampler3D detail_tex;
+layout(set = 0, binding = 8) uniform sampler2D height_profile_1_tex;
+layout(set = 0, binding = 9) uniform sampler2D height_profile_2_tex;
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -41,7 +43,7 @@ void main() {
 
 	float jitter = vc_temporal_jitter(px, vc.frame_index);
 	float cloud_dist = scene_dist;
-	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, cloud_dist);
+	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, cloud_dist);
 
 	imageStore(raw_color_out, px, cloud);
 	imageStore(raw_depth_out, px, vec4(cloud_dist, scene_dist, 0.0, 0.0));

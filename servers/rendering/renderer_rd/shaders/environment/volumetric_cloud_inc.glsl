@@ -68,6 +68,19 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float z_near;
 	float z_far;
 	float earth_radius_m; // 6371000.0
+
+	float sharpness;
+	float weather_map_as_mask;
+	float weather_map_world_size;
+	float ambient_occlusion_strength;
+
+	float silver_lining_intensity;
+	float has_height_profile_1;
+	float has_height_profile_2;
+	int effector_count;
+
+	vec4 effector_pos_rad[16]; // xyz = world pos, w = radius
+	vec4 effector_params[16]; // x = strength (+add / -carve), y = falloff, zw = unused
 }
 vc;
 
@@ -165,13 +178,16 @@ float vc_dual_lobe_phase(float cos_theta) {
 	return mix(bwd, fwd, 0.72);
 }
 
-// Analytical Nubis cumulus/stratus vertical profile (blended by cloud_type).
-float vc_height_gradient(float h, float cloud_type) {
-	// Cumulus profile: flat base, billowing rounded top.
-	float cumulus = smoothstep(0.0, 0.12, h) * smoothstep(1.0, 0.58, h);
-	// Stratus profile: flatter, lower, thinner deck.
-	float stratus = smoothstep(0.0, 0.08, h) * smoothstep(0.55, 0.18, h);
-	return mix(cumulus, stratus, clamp(cloud_type * vc.cloud_type_influence, 0.0, 1.0));
+// Vertical height density profile (custom CurveTexture/GradientTexture1D or analytical Nubis cumulus/stratus).
+float vc_height_gradient(float h, float cloud_type, sampler2D hp1_tex, sampler2D hp2_tex) {
+	float hc = clamp(h, 0.0, 1.0);
+	float p1 = (vc.has_height_profile_1 > 0.5)
+			? textureLod(hp1_tex, vec2(hc, 0.5), 0.0).r
+			: (smoothstep(0.0, 0.10, hc) * smoothstep(1.0, 0.52, hc));
+	float p2 = (vc.has_height_profile_2 > 0.5)
+			? textureLod(hp2_tex, vec2(hc, 0.5), 0.0).r
+			: (smoothstep(0.0, 0.08, hc) * smoothstep(0.55, 0.18, hc));
+	return mix(p1, p2, clamp(cloud_type * vc.cloud_type_influence, 0.0, 1.0));
 }
 
 float vc_sample_density(
@@ -179,7 +195,9 @@ float vc_sample_density(
 		bool high_detail,
 		sampler2D weather_tex,
 		sampler3D shape_tex,
-		sampler3D detail_tex) {
+		sampler3D detail_tex,
+		sampler2D hp1_tex,
+		sampler2D hp2_tex) {
 	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
 	float alt = length(world_pos - vec3(0.0, -vc.earth_radius_m, 0.0)) - vc.earth_radius_m;
 	float h = (alt - vc.cloud_floor) / thickness;
@@ -188,13 +206,52 @@ float vc_sample_density(
 	}
 
 	float scale = max(vc.cloud_scale, 0.005);
-	float weather_scale = 32000.0 * scale;
-	float shape_scale = 5200.0 * scale;
-	float detail_scale = 950.0 * scale;
+	float weather_scale = 34000.0 * scale;
+	float shape_scale = 5800.0 * scale;
+	float detail_scale = 1050.0 * scale;
 
 	vec2 wind_xz = world_pos.xz - vc.wind_offset;
-	vec2 weather_uv = wind_xz / weather_scale;
-	vec4 weather = textureLod(weather_tex, weather_uv, 0.0);
+	vec4 weather;
+	float local_cov;
+	if (vc.weather_map_as_mask > 0.5) {
+		vec2 mask_uv = (wind_xz / max(vc.weather_map_world_size, 100.0)) + 0.5;
+		vec2 edge = smoothstep(vec2(0.0), vec2(0.04), mask_uv) * smoothstep(vec2(1.0), vec2(0.96), mask_uv);
+		float mask_bounds = edge.x * edge.y;
+		weather = textureLod(weather_tex, clamp(mask_uv, 0.0, 1.0), 0.0);
+		local_cov = clamp(vc.coverage * weather.r * mask_bounds * 1.45, 0.0, 1.0);
+	} else {
+		vec2 weather_uv = wind_xz / weather_scale;
+		weather = textureLod(weather_tex, weather_uv, 0.0);
+		local_cov = clamp(mix(vc.coverage, vc.coverage * (0.35 + 1.05 * weather.r), 0.80), 0.0, 1.0);
+	}
+
+	// Evaluate optional local 3D spherical effectors (positive = add hero cloud, negative = carve hole).
+	float effector_add = 0.0;
+	float effector_sub = 0.0;
+	int eff_count = min(vc.effector_count, 16);
+	for (int e = 0; e < eff_count; ++e) {
+		vec4 pr = vc.effector_pos_rad[e];
+		vec3 delta = world_pos - pr.xyz;
+		float rad = max(pr.w, 1.0);
+		float dist2 = dot(delta, delta);
+		if (dist2 < rad * rad) {
+			float t_eff = 1.0 - sqrt(dist2) / rad;
+			float w = pow(clamp(t_eff, 0.0, 1.0), max(vc.effector_params[e].y, 0.05));
+			float strength = vc.effector_params[e].x;
+			if (strength > 0.0) {
+				effector_add += strength * w;
+			} else {
+				effector_sub += (-strength) * w;
+			}
+		}
+	}
+
+	if (effector_add > 0.0) {
+		local_cov = clamp(local_cov + effector_add * 0.85, 0.0, 1.0);
+	}
+	if (local_cov <= 0.001) {
+		return 0.0;
+	}
 
 	// Cloud type from decorrelated swapped-axis weather lookup.
 	float cloud_type = 0.0;
@@ -204,22 +261,34 @@ float vc_sample_density(
 		cloud_type = clamp((raw_type - 0.5) * vc.cloud_type_contrast + 0.5 + vc.cloud_type_bias, 0.0, 1.0);
 	}
 
-	float height_grad = vc_height_gradient(h, cloud_type);
+	float height_grad = vc_height_gradient(h, cloud_type, hp1_tex, hp2_tex);
 	if (height_grad <= 0.001) {
 		return 0.0;
 	}
 
-	// Base 3D Perlin-Worley shape.
+	// Base 3D Perlin-Worley shape with 3D vector curl billowing displacement.
 	vec3 shape_pos = vec3(wind_xz.x, (alt - vc.cloud_floor) * vc.vertical_noise_detail, wind_xz.y) / shape_scale;
+	if (vc.curl_strength > 0.001) {
+		vec3 curl_v = textureLod(detail_tex, shape_pos * 1.35, 0.0).rgb * 2.0 - 1.0;
+		shape_pos += curl_v * (vc.curl_strength * 0.08 * (0.3 + 0.7 * h));
+	}
 	vec4 shape_s = textureLod(shape_tex, shape_pos, 0.0);
 	float low_freq_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
 	float base_cloud = vc_remap(shape_s.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
+	if (effector_add > 0.0) {
+		// Modulate positive effectors by 3D Perlin-Worley noise so hero clouds look like organic cumulus towers, not spheres.
+		float noise_sculpt = smoothstep(0.18, 0.82, clamp(base_cloud * 0.55 + low_freq_fbm * 0.65, 0.0, 1.0));
+		base_cloud = clamp(base_cloud + effector_add * noise_sculpt * 0.95, 0.0, 1.0);
+	}
 	base_cloud *= height_grad;
 
 	// Weather coverage modulation + Nubis coverage-density coupling.
-	float local_cov = clamp(mix(vc.coverage, vc.coverage * (0.45 + 0.85 * weather.r), 0.75), 0.0, 1.0);
 	float cloud_with_cov = clamp(vc_remap(base_cloud, 1.0 - local_cov, 1.0, 0.0, 1.0), 0.0, 1.0);
 	cloud_with_cov *= mix(1.0, local_cov, vc.coverage_density_influence);
+
+	if (effector_sub > 0.0) {
+		cloud_with_cov = max(cloud_with_cov - effector_sub, 0.0);
+	}
 
 	if (cloud_with_cov <= 0.001) {
 		return 0.0;
@@ -228,22 +297,29 @@ float vc_sample_density(
 	if (high_detail && vc.detail_erosion > 0.001) {
 		vec3 det_pos = vec3(world_pos.x - vc.detail_wind_offset.x, (alt - vc.cloud_floor) * vc.vertical_noise_detail, world_pos.z - vc.detail_wind_offset.y) / detail_scale;
 		if (vc.curl_strength > 0.001) {
-			float curl_n = textureLod(detail_tex, det_pos * 0.5, 0.0).a * 2.0 - 1.0;
-			det_pos.xz += vec2(curl_n, -curl_n) * vc.curl_strength * (1.0 - h) * 0.35;
+			vec3 curl_v = textureLod(detail_tex, det_pos * 0.45, 0.0).rgb * 2.0 - 1.0;
+			det_pos += curl_v * (vc.curl_strength * 0.28 * (1.0 - 0.45 * h));
 		}
 		vec3 det_s = textureLod(detail_tex, det_pos, 0.0).rgb;
 		float det_fbm = det_s.r * 0.625 + det_s.g * 0.25 + det_s.b * 0.125;
 		// Nubis height transition: wispy cloud bases, billowy cauliflower tops.
 		float billow_blend = clamp(h * max(vc.detail_inversion_height, 0.001), 0.0, 1.0);
 		float detail_mod = mix(det_fbm, 1.0 - det_fbm, billow_blend);
-		float erosion = detail_mod * vc.detail_erosion * mix(0.35, 0.85, 1.0 - cloud_with_cov);
+		float erosion = detail_mod * vc.detail_erosion * mix(0.32, 0.88, 1.0 - cloud_with_cov);
 		cloud_with_cov = clamp(vc_remap(cloud_with_cov, erosion, 1.0, 0.0, 1.0), 0.0, 1.0);
+	}
+
+	// Crisp cumulus sharpness shaping (smoothstep toward solid cauliflower cores).
+	if (vc.sharpness > 0.001 && cloud_with_cov > 0.0) {
+		float sharp_edge = max(1.0 - vc.sharpness * 0.82, 0.08);
+		float sharp_val = smoothstep(0.0, sharp_edge, cloud_with_cov);
+		cloud_with_cov = mix(cloud_with_cov, sharp_val, vc.sharpness * 0.85);
 	}
 
 	return cloud_with_cov * vc.density;
 }
 
-// Energy-conserving light march toward sun with multi-scattering octave approximation.
+// Energy-conserving light march toward sun with multi-scattering octaves, upward-probe AO, and silver lining.
 vec3 vc_evaluate_lighting(
 		vec3 pos,
 		float cos_theta,
@@ -252,7 +328,9 @@ vec3 vc_evaluate_lighting(
 		vec3 sky_ambient,
 		sampler2D weather_tex,
 		sampler3D shape_tex,
-		sampler3D detail_tex) {
+		sampler3D detail_tex,
+		sampler2D hp1_tex,
+		sampler2D hp2_tex) {
 	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
 	float light_dist = thickness * 0.85;
 	int lsteps = clamp(vc.light_steps, 2, 16);
@@ -267,16 +345,16 @@ vec3 vc_evaluate_lighting(
 		prev_t = t;
 
 		vec3 lpos = pos + vc.sun_direction * t;
-		float ld = vc_sample_density(lpos, i < 2, weather_tex, shape_tex, detail_tex);
+		float ld = vc_sample_density(lpos, i < 2, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 		optical_depth += ld * ds;
 	}
 
 	// Scale-invariant absorption normalized to standard 3 km cloud thickness.
-	float sigma_t = vc.light_absorption * (3000.0 / thickness) * 0.0065;
+	float sigma_t = vc.light_absorption * (3000.0 / thickness) * 0.014;
 	float od = optical_depth * sigma_t;
 
 	// Beer-Powder sugar effect (adds crisp rim brightening on thin edges).
-	float powder = 1.0 - vc.powder_strength * exp(-local_density * thickness * 0.004);
+	float powder = 1.0 - vc.powder_strength * exp(-local_density * thickness * 0.005);
 
 	// Multi-scattering octave approximation (Wrenninge / Hillaire):
 	// sums diminishing optical depth & eccentricity octaves so cloud undersides stay luminous.
@@ -293,17 +371,31 @@ vec3 vc_evaluate_lighting(
 		ecc_c *= 0.5;
 	}
 
+	// Firefly-free backlit silver lining on thin cloud edges facing the sun.
+	if (vc.silver_lining_intensity > 0.001 && cos_theta > 0.0) {
+		float silver_phase = min(vc_hg_phase(cos_theta, clamp(vc.anisotropy + 0.18, 0.0, 0.90)), 1.25);
+		float edge_mask = exp(-od * 0.55) * (1.0 - exp(-local_density * 8.0));
+		direct_scatter += vec3(vc.silver_lining_intensity * silver_phase * edge_mask * 0.65);
+	}
+
 	float sun_up = smoothstep(-0.08, 0.12, vc.sun_direction.y);
 	vec3 sun_lit = vc.sun_color * vc.sun_energy * sun_up * direct_scatter * powder * 4.5;
 
-	// Vertical ambient occlusion: cloud tops receive full sky dome, bottoms receive darker ground/cloud bounce.
-	float vertical_ao = mix(0.32, 1.0, smoothstep(0.0, 0.75, height_frac));
-	vec3 ambient_lit = sky_ambient * vertical_ao;
+	// Upward-probe cloud-bottom ambient occlusion: darkens crevices & dense cumulus undersides.
+	float vertical_ao = mix(0.24, 1.0, smoothstep(0.0, 0.72, height_frac));
+	float up_occlusion = 1.0;
+	if (vc.ambient_occlusion_strength > 0.001) {
+		vec3 up_pos = pos + vec3(0.0, thickness * 0.15, 0.0);
+		float up_d = vc_sample_density(up_pos, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+		up_occlusion = mix(1.0, exp(-up_d * 4.2), 0.65);
+	}
+	float ao = mix(1.0, vertical_ao * up_occlusion, vc.ambient_occlusion_strength);
+	vec3 ambient_lit = sky_ambient * ao;
 
 	return sun_lit + ambient_lit;
 }
 
-// Main energy-conserving Beer-Lambert volumetric cloud raymarcher.
+// Main energy-conserving Beer-Lambert volumetric cloud raymarcher with 2-tier empty-space skipping.
 // Returns vec4(in_scattered_radiance.rgb, transmittance) and outputs effective cloud distance.
 vec4 vc_march_cloud(
 		vec3 ro,
@@ -314,6 +406,8 @@ vec4 vc_march_cloud(
 		sampler2D weather_tex,
 		sampler3D shape_tex,
 		sampler3D detail_tex,
+		sampler2D hp1_tex,
+		sampler2D hp2_tex,
 		out float out_cloud_dist) {
 	out_cloud_dist = max_scene_dist;
 
@@ -333,44 +427,67 @@ vec4 vc_march_cloud(
 	int steps = clamp(vc.max_steps, 16, 256);
 	float march_len = t_end - t_start;
 	float base_ds = march_len / float(steps);
+	float coarse_ds = base_ds * 1.35;
+	float fine_ds = max(base_ds * 0.72, 20.0);
 
-	float t = t_start + base_ds * jitter;
+	float t = t_start + fine_ds * jitter;
 	float transmittance = 1.0;
 	vec3 accum_light = vec3(0.0);
 	float weighted_dist = 0.0;
 	float total_weight = 0.0;
 	float cos_theta = dot(rd, vc.sun_direction);
 	float thickness = max(vc.cloud_ceiling - vc.cloud_floor, 10.0);
-	float ext_scale = (3000.0 / thickness) * 0.008;
+	float ext_scale = (3000.0 / thickness) * 0.022;
 
-	for (int i = 0; i < steps; ++i) {
+	bool in_cloud = false;
+	int empty_fine_steps = 0;
+	int max_iters = steps + steps / 2;
+
+	for (int i = 0; i < max_iters; ++i) {
 		if (t >= t_end || transmittance < 0.01) {
 			break;
 		}
 		vec3 pos = ro + rd * t;
-		float d = vc_sample_density(pos, true, weather_tex, shape_tex, detail_tex);
 
-		if (d > 0.0005) {
-			float alt = length(pos - vec3(0.0, -vc.earth_radius_m, 0.0)) - vc.earth_radius_m;
-			float h = clamp((alt - vc.cloud_floor) / thickness, 0.0, 1.0);
+		if (!in_cloud) {
+			float d_coarse = vc_sample_density(pos, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+			if (d_coarse > 0.0005) {
+				// Rewind one coarse step and switch to fine detail marching.
+				t = max(t_start, t - coarse_ds);
+				in_cloud = true;
+				empty_fine_steps = 0;
+				continue;
+			}
+			t += coarse_ds;
+		} else {
+			float d = vc_sample_density(pos, true, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+			if (d > 0.0005) {
+				empty_fine_steps = 0;
+				float alt = length(pos - vec3(0.0, -vc.earth_radius_m, 0.0)) - vc.earth_radius_m;
+				float h = clamp((alt - vc.cloud_floor) / thickness, 0.0, 1.0);
 
-			vec3 lit = vc_evaluate_lighting(pos, cos_theta, d, h, sky_ambient, weather_tex, shape_tex, detail_tex);
+				vec3 lit = vc_evaluate_lighting(pos, cos_theta, d, h, sky_ambient, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 
-			// Energy-conserving analytical Beer-Lambert step integration (Frostbite / Hillaire).
-			float sigma = d * ext_scale;
-			float step_trans = exp(-sigma * base_ds);
-			vec3 S_int = lit * (1.0 - step_trans);
+				// Energy-conserving analytical Beer-Lambert step integration (Frostbite / Hillaire).
+				float sigma = d * ext_scale;
+				float step_trans = exp(-sigma * fine_ds);
+				vec3 S_int = lit * (1.0 - step_trans);
 
-			accum_light += transmittance * S_int;
+				accum_light += transmittance * S_int;
 
-			float w = transmittance * (1.0 - step_trans);
-			weighted_dist += t * w;
-			total_weight += w;
+				float w = transmittance * (1.0 - step_trans);
+				weighted_dist += t * w;
+				total_weight += w;
 
-			transmittance *= step_trans;
+				transmittance *= step_trans;
+			} else {
+				empty_fine_steps++;
+				if (empty_fine_steps >= 6) {
+					in_cloud = false;
+				}
+			}
+			t += fine_ds;
 		}
-
-		t += base_ds;
 	}
 
 	if (total_weight > 1e-5) {

@@ -42,6 +42,7 @@ void VolumetricCloud::_sync_params() {
 	d["render_mode"] = int(render_mode);
 	d["coverage"] = coverage;
 	d["density"] = density;
+	d["sharpness"] = sharpness;
 	d["cloud_floor"] = cloud_floor;
 	d["cloud_ceiling"] = cloud_ceiling;
 	d["cloud_scale"] = cloud_scale;
@@ -56,11 +57,16 @@ void VolumetricCloud::_sync_params() {
 	d["cloud_type_bias"] = cloud_type_bias;
 	d["cloud_type_contrast"] = cloud_type_contrast;
 
+	d["weather_map_as_mask"] = weather_map_as_mask;
+	d["weather_map_world_size"] = weather_map_world_size;
+
 	d["light_absorption"] = light_absorption;
 	d["powder_strength"] = powder_strength;
 	d["anisotropy"] = anisotropy;
 	d["back_anisotropy"] = back_anisotropy;
 	d["multi_scatter_octaves"] = multi_scatter_octaves;
+	d["ambient_occlusion_strength"] = ambient_occlusion_strength;
+	d["silver_lining_intensity"] = silver_lining_intensity;
 	d["ambient_color"] = ambient_color;
 	d["ambient_sky_affect"] = ambient_sky_affect;
 	d["aerial_perspective_distance"] = aerial_perspective_distance;
@@ -84,8 +90,11 @@ void VolumetricCloud::_sync_params() {
 	d["sky_baked_update_frames"] = sky_baked_update_frames;
 
 	d["weather_map"] = weather_map.is_valid() ? weather_map->get_rid() : RID();
+	d["height_profile_1"] = height_profile_1.is_valid() ? height_profile_1->get_rid() : RID();
+	d["height_profile_2"] = height_profile_2.is_valid() ? height_profile_2->get_rid() : RID();
 	d["shape_noise"] = shape_noise.is_valid() ? shape_noise->get_rid() : RID();
 	d["detail_noise"] = detail_noise.is_valid() ? detail_noise->get_rid() : RID();
+	d["effectors"] = effectors;
 
 	RS::get_singleton()->volumetric_cloud_set_parameters(cloud_rid, d);
 }
@@ -113,6 +122,12 @@ void VolumetricCloud::set_density(float p_val) {
 	_sync_params();
 }
 float VolumetricCloud::get_density() const { return density; }
+
+void VolumetricCloud::set_sharpness(float p_val) {
+	sharpness = CLAMP(p_val, 0.0f, 1.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_sharpness() const { return sharpness; }
 
 void VolumetricCloud::set_cloud_floor(float p_val) {
 	cloud_floor = p_val;
@@ -186,6 +201,18 @@ void VolumetricCloud::set_cloud_type_contrast(float p_val) {
 }
 float VolumetricCloud::get_cloud_type_contrast() const { return cloud_type_contrast; }
 
+void VolumetricCloud::set_weather_map_as_mask(bool p_enabled) {
+	weather_map_as_mask = p_enabled;
+	_sync_params();
+}
+bool VolumetricCloud::is_weather_map_as_mask() const { return weather_map_as_mask; }
+
+void VolumetricCloud::set_weather_map_world_size(float p_val) {
+	weather_map_world_size = MAX(p_val, 100.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_weather_map_world_size() const { return weather_map_world_size; }
+
 void VolumetricCloud::set_light_absorption(float p_val) {
 	light_absorption = p_val;
 	_sync_params();
@@ -215,6 +242,18 @@ void VolumetricCloud::set_multi_scatter_octaves(int p_val) {
 	_sync_params();
 }
 int VolumetricCloud::get_multi_scatter_octaves() const { return multi_scatter_octaves; }
+
+void VolumetricCloud::set_ambient_occlusion_strength(float p_val) {
+	ambient_occlusion_strength = CLAMP(p_val, 0.0f, 1.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_ambient_occlusion_strength() const { return ambient_occlusion_strength; }
+
+void VolumetricCloud::set_silver_lining_intensity(float p_val) {
+	silver_lining_intensity = CLAMP(p_val, 0.0f, 2.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_silver_lining_intensity() const { return silver_lining_intensity; }
 
 void VolumetricCloud::set_ambient_color(Color p_color) {
 	ambient_color = p_color;
@@ -330,6 +369,18 @@ void VolumetricCloud::set_weather_map(const Ref<Texture2D> &p_tex) {
 }
 Ref<Texture2D> VolumetricCloud::get_weather_map() const { return weather_map; }
 
+void VolumetricCloud::set_height_profile_1(const Ref<Texture2D> &p_tex) {
+	height_profile_1 = p_tex;
+	_sync_params();
+}
+Ref<Texture2D> VolumetricCloud::get_height_profile_1() const { return height_profile_1; }
+
+void VolumetricCloud::set_height_profile_2(const Ref<Texture2D> &p_tex) {
+	height_profile_2 = p_tex;
+	_sync_params();
+}
+Ref<Texture2D> VolumetricCloud::get_height_profile_2() const { return height_profile_2; }
+
 void VolumetricCloud::set_shape_noise(const Ref<Texture3D> &p_tex) {
 	shape_noise = p_tex;
 	_sync_params();
@@ -342,6 +393,30 @@ void VolumetricCloud::set_detail_noise(const Ref<Texture3D> &p_tex) {
 }
 Ref<Texture3D> VolumetricCloud::get_detail_noise() const { return detail_noise; }
 
+void VolumetricCloud::set_effectors(const PackedVector4Array &p_effectors) {
+	effectors = p_effectors;
+	if (effectors.size() > 32) {
+		effectors.resize(32);
+	}
+	_sync_params();
+}
+PackedVector4Array VolumetricCloud::get_effectors() const { return effectors; }
+
+void VolumetricCloud::clear_effectors() {
+	effectors.clear();
+	_sync_params();
+}
+
+void VolumetricCloud::add_effector(const Vector3 &p_position, float p_radius, float p_strength, float p_falloff) {
+	if (effectors.size() >= 32) {
+		WARN_PRINT("VolumetricCloud: Maximum of 16 effectors reached.");
+		return;
+	}
+	effectors.push_back(Vector4(p_position.x, p_position.y, p_position.z, MAX(p_radius, 1.0f)));
+	effectors.push_back(Vector4(p_strength, MAX(p_falloff, 0.05f), 0.0f, 0.0f));
+	_sync_params();
+}
+
 void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_enabled", "enabled"), &VolumetricCloud::set_enabled);
 	ClassDB::bind_method(D_METHOD("is_enabled"), &VolumetricCloud::is_enabled);
@@ -352,6 +427,8 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_coverage"), &VolumetricCloud::get_coverage);
 	ClassDB::bind_method(D_METHOD("set_density", "density"), &VolumetricCloud::set_density);
 	ClassDB::bind_method(D_METHOD("get_density"), &VolumetricCloud::get_density);
+	ClassDB::bind_method(D_METHOD("set_sharpness", "sharpness"), &VolumetricCloud::set_sharpness);
+	ClassDB::bind_method(D_METHOD("get_sharpness"), &VolumetricCloud::get_sharpness);
 	ClassDB::bind_method(D_METHOD("set_cloud_floor", "floor_m"), &VolumetricCloud::set_cloud_floor);
 	ClassDB::bind_method(D_METHOD("get_cloud_floor"), &VolumetricCloud::get_cloud_floor);
 	ClassDB::bind_method(D_METHOD("set_cloud_ceiling", "ceiling_m"), &VolumetricCloud::set_cloud_ceiling);
@@ -378,6 +455,11 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_cloud_type_contrast", "contrast"), &VolumetricCloud::set_cloud_type_contrast);
 	ClassDB::bind_method(D_METHOD("get_cloud_type_contrast"), &VolumetricCloud::get_cloud_type_contrast);
 
+	ClassDB::bind_method(D_METHOD("set_weather_map_as_mask", "enabled"), &VolumetricCloud::set_weather_map_as_mask);
+	ClassDB::bind_method(D_METHOD("is_weather_map_as_mask"), &VolumetricCloud::is_weather_map_as_mask);
+	ClassDB::bind_method(D_METHOD("set_weather_map_world_size", "size_m"), &VolumetricCloud::set_weather_map_world_size);
+	ClassDB::bind_method(D_METHOD("get_weather_map_world_size"), &VolumetricCloud::get_weather_map_world_size);
+
 	ClassDB::bind_method(D_METHOD("set_light_absorption", "absorption"), &VolumetricCloud::set_light_absorption);
 	ClassDB::bind_method(D_METHOD("get_light_absorption"), &VolumetricCloud::get_light_absorption);
 	ClassDB::bind_method(D_METHOD("set_powder_strength", "strength"), &VolumetricCloud::set_powder_strength);
@@ -388,6 +470,10 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_back_anisotropy"), &VolumetricCloud::get_back_anisotropy);
 	ClassDB::bind_method(D_METHOD("set_multi_scatter_octaves", "octaves"), &VolumetricCloud::set_multi_scatter_octaves);
 	ClassDB::bind_method(D_METHOD("get_multi_scatter_octaves"), &VolumetricCloud::get_multi_scatter_octaves);
+	ClassDB::bind_method(D_METHOD("set_ambient_occlusion_strength", "strength"), &VolumetricCloud::set_ambient_occlusion_strength);
+	ClassDB::bind_method(D_METHOD("get_ambient_occlusion_strength"), &VolumetricCloud::get_ambient_occlusion_strength);
+	ClassDB::bind_method(D_METHOD("set_silver_lining_intensity", "intensity"), &VolumetricCloud::set_silver_lining_intensity);
+	ClassDB::bind_method(D_METHOD("get_silver_lining_intensity"), &VolumetricCloud::get_silver_lining_intensity);
 	ClassDB::bind_method(D_METHOD("set_ambient_color", "color"), &VolumetricCloud::set_ambient_color);
 	ClassDB::bind_method(D_METHOD("get_ambient_color"), &VolumetricCloud::get_ambient_color);
 	ClassDB::bind_method(D_METHOD("set_ambient_sky_affect", "affect"), &VolumetricCloud::set_ambient_sky_affect);
@@ -430,10 +516,19 @@ void VolumetricCloud::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_weather_map", "texture"), &VolumetricCloud::set_weather_map);
 	ClassDB::bind_method(D_METHOD("get_weather_map"), &VolumetricCloud::get_weather_map);
+	ClassDB::bind_method(D_METHOD("set_height_profile_1", "texture"), &VolumetricCloud::set_height_profile_1);
+	ClassDB::bind_method(D_METHOD("get_height_profile_1"), &VolumetricCloud::get_height_profile_1);
+	ClassDB::bind_method(D_METHOD("set_height_profile_2", "texture"), &VolumetricCloud::set_height_profile_2);
+	ClassDB::bind_method(D_METHOD("get_height_profile_2"), &VolumetricCloud::get_height_profile_2);
 	ClassDB::bind_method(D_METHOD("set_shape_noise", "texture"), &VolumetricCloud::set_shape_noise);
 	ClassDB::bind_method(D_METHOD("get_shape_noise"), &VolumetricCloud::get_shape_noise);
 	ClassDB::bind_method(D_METHOD("set_detail_noise", "texture"), &VolumetricCloud::set_detail_noise);
 	ClassDB::bind_method(D_METHOD("get_detail_noise"), &VolumetricCloud::get_detail_noise);
+
+	ClassDB::bind_method(D_METHOD("set_effectors", "effectors"), &VolumetricCloud::set_effectors);
+	ClassDB::bind_method(D_METHOD("get_effectors"), &VolumetricCloud::get_effectors);
+	ClassDB::bind_method(D_METHOD("clear_effectors"), &VolumetricCloud::clear_effectors);
+	ClassDB::bind_method(D_METHOD("add_effector", "position", "radius", "strength", "falloff"), &VolumetricCloud::add_effector, DEFVAL(1.0f));
 
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "render_mode", PROPERTY_HINT_ENUM, "Sky-Baked (Low Cost),Volumetric (Real-Time 3D)"), "set_render_mode", "get_render_mode");
@@ -441,6 +536,7 @@ void VolumetricCloud::_bind_methods() {
 	ADD_GROUP("Shape & Layer", "");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "coverage", PROPERTY_HINT_RANGE, "0,1,0.005"), "set_coverage", "get_coverage");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "density", PROPERTY_HINT_RANGE, "0,1,0.002,or_greater"), "set_density", "get_density");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sharpness", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sharpness", "get_sharpness");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_floor", PROPERTY_HINT_RANGE, "-500,15000,10,or_greater,suffix:m"), "set_cloud_floor", "get_cloud_floor");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_ceiling", PROPERTY_HINT_RANGE, "100,30000,10,or_greater,suffix:m"), "set_cloud_ceiling", "get_cloud_ceiling");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_scale", PROPERTY_HINT_RANGE, "0.01,4,0.01,or_greater"), "set_cloud_scale", "get_cloud_scale");
@@ -462,6 +558,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "anisotropy", PROPERTY_HINT_RANGE, "0,0.95,0.01"), "set_anisotropy", "get_anisotropy");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "back_anisotropy", PROPERTY_HINT_RANGE, "-0.9,0,0.01"), "set_back_anisotropy", "get_back_anisotropy");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "multi_scatter_octaves", PROPERTY_HINT_RANGE, "1,4,1"), "set_multi_scatter_octaves", "get_multi_scatter_octaves");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ambient_occlusion_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ambient_occlusion_strength", "get_ambient_occlusion_strength");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "silver_lining_intensity", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_silver_lining_intensity", "get_silver_lining_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ambient_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ambient_color", "get_ambient_color");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ambient_sky_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ambient_sky_affect", "get_ambient_sky_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "aerial_perspective_distance", PROPERTY_HINT_RANGE, "1000,300000,500,or_greater,suffix:m"), "set_aerial_perspective_distance", "get_aerial_perspective_distance");
@@ -487,10 +585,15 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_baked_resolution", PROPERTY_HINT_ENUM, "512:512,768:768,1024:1024"), "set_sky_baked_resolution", "get_sky_baked_resolution");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "sky_baked_update_frames", PROPERTY_HINT_ENUM, "16:16,32:32,64:64"), "set_sky_baked_update_frames", "get_sky_baked_update_frames");
 
-	ADD_GROUP("Custom Textures", "");
+	ADD_GROUP("Custom Shaping & Textures", "");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "weather_map", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_weather_map", "get_weather_map");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "weather_map_as_mask"), "set_weather_map_as_mask", "is_weather_map_as_mask");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "weather_map_world_size", PROPERTY_HINT_RANGE, "500,200000,500,or_greater,suffix:m"), "set_weather_map_world_size", "get_weather_map_world_size");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "height_profile_1", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_height_profile_1", "get_height_profile_1");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "height_profile_2", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_height_profile_2", "get_height_profile_2");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "shape_noise", PROPERTY_HINT_RESOURCE_TYPE, Texture3D::get_class_static()), "set_shape_noise", "get_shape_noise");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "detail_noise", PROPERTY_HINT_RESOURCE_TYPE, Texture3D::get_class_static()), "set_detail_noise", "get_detail_noise");
+	ADD_PROPERTY(PropertyInfo(Variant::PACKED_VECTOR4_ARRAY, "effectors"), "set_effectors", "get_effectors");
 
 	BIND_ENUM_CONSTANT(RENDER_MODE_SKY_BAKED);
 	BIND_ENUM_CONSTANT(RENDER_MODE_VOLUMETRIC);

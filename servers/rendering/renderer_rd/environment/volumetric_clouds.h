@@ -57,30 +57,36 @@ public:
 		bool enabled = true;
 		int render_mode = 1; // 0 = SKY_BAKED, 1 = VOLUMETRIC
 
-		float coverage = 0.52f;
-		float density = 0.08f;
+		float coverage = 0.54f;
+		float density = 0.22f;
+		float sharpness = 0.72f;
 		float cloud_floor = 1500.0f;
-		float cloud_ceiling = 4500.0f;
+		float cloud_ceiling = 7500.0f;
 		float cloud_scale = 1.0f;
 		float vertical_noise_detail = 1.0f;
 
-		float detail_erosion = 0.38f;
+		float detail_erosion = 0.42f;
 		float detail_inversion_height = 2.0f;
 		float coverage_density_influence = 0.25f;
-		float curl_strength = 0.25f;
-		float cloud_type_influence = 0.0f;
+		float curl_strength = 0.45f;
+		float cloud_type_influence = 0.25f;
 		float cloud_type_scale = 0.41f;
 		float cloud_type_bias = 0.0f;
-		float cloud_type_contrast = 1.0f;
+		float cloud_type_contrast = 1.5f;
 
-		float light_absorption = 0.85f;
-		float powder_strength = 0.5f;
-		float anisotropy = 0.55f;
-		float back_anisotropy = -0.2f;
+		bool weather_map_as_mask = false;
+		float weather_map_world_size = 32000.0f;
+
+		float light_absorption = 1.15f;
+		float powder_strength = 0.65f;
+		float anisotropy = 0.60f;
+		float back_anisotropy = -0.25f;
 		int multi_scatter_octaves = 3;
-		Color ambient_color = Color(0.65f, 0.75f, 0.90f, 1.0f);
+		float ambient_occlusion_strength = 0.65f;
+		float silver_lining_intensity = 0.85f;
+		Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
 		float ambient_sky_affect = 0.85f;
-		float aerial_perspective_distance = 60000.0f;
+		float aerial_perspective_distance = 65000.0f;
 
 		Vector2 wind_direction = Vector2(1.0f, 0.3f);
 		float wind_speed = 25.0f;
@@ -101,8 +107,12 @@ public:
 		int sky_baked_update_frames = 64;
 
 		RID weather_map;
+		RID height_profile_1;
+		RID height_profile_2;
 		RID shape_noise;
 		RID detail_noise;
+
+		PackedVector4Array effectors;
 
 		uint64_t version = 1;
 	};
@@ -211,6 +221,19 @@ private:
 		float z_near;
 		float z_far;
 		float earth_radius_m;
+
+		float sharpness;
+		float weather_map_as_mask;
+		float weather_map_world_size;
+		float ambient_occlusion_strength;
+
+		float silver_lining_intensity;
+		float has_height_profile_1;
+		float has_height_profile_2;
+		int32_t effector_count;
+
+		float effector_pos_rad[16][4];
+		float effector_params[16][4];
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;

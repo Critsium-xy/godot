@@ -54,32 +54,39 @@ private:
 	RenderMode render_mode = RENDER_MODE_VOLUMETRIC;
 
 	// Shape & layer geometry.
-	float coverage = 0.52f;
-	float density = 0.08f;
+	float coverage = 0.54f;
+	float density = 0.22f;
+	float sharpness = 0.72f;
 	float cloud_floor = 1500.0f;
-	float cloud_ceiling = 4500.0f;
+	float cloud_ceiling = 7500.0f;
 	float cloud_scale = 1.0f;
 	float vertical_noise_detail = 1.0f;
 
 	// Nubis shaping & cloud type.
-	float detail_erosion = 0.38f;
+	float detail_erosion = 0.42f;
 	float detail_inversion_height = 2.0f;
 	float coverage_density_influence = 0.25f;
-	float curl_strength = 0.25f;
-	float cloud_type_influence = 0.0f;
+	float curl_strength = 0.45f;
+	float cloud_type_influence = 0.25f;
 	float cloud_type_scale = 0.41f;
 	float cloud_type_bias = 0.0f;
-	float cloud_type_contrast = 1.0f;
+	float cloud_type_contrast = 1.5f;
+
+	// Weather map world-mask mode.
+	bool weather_map_as_mask = false;
+	float weather_map_world_size = 32000.0f;
 
 	// Lighting & scattering.
-	float light_absorption = 0.85f;
-	float powder_strength = 0.5f;
-	float anisotropy = 0.55f;
-	float back_anisotropy = -0.2f;
+	float light_absorption = 1.15f;
+	float powder_strength = 0.65f;
+	float anisotropy = 0.60f;
+	float back_anisotropy = -0.25f;
 	int multi_scatter_octaves = 3;
-	Color ambient_color = Color(0.65f, 0.75f, 0.90f, 1.0f);
+	float ambient_occlusion_strength = 0.65f;
+	float silver_lining_intensity = 0.85f;
+	Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
 	float ambient_sky_affect = 0.85f;
-	float aerial_perspective_distance = 60000.0f;
+	float aerial_perspective_distance = 65000.0f;
 
 	// Wind.
 	Vector2 wind_direction = Vector2(1.0f, 0.3f);
@@ -102,10 +109,16 @@ private:
 	int sky_baked_resolution = 768;
 	int sky_baked_update_frames = 64;
 
-	// Optional custom texture overrides (null = built-in procedural GPU noise).
+	// Optional custom texture overrides (null = built-in procedural GPU noise / analytical profiles).
 	Ref<Texture2D> weather_map;
+	Ref<Texture2D> height_profile_1;
+	Ref<Texture2D> height_profile_2;
 	Ref<Texture3D> shape_noise;
 	Ref<Texture3D> detail_noise;
+
+	// Optional local 3D spherical cloud effectors (max 16).
+	// Each entry is a pair of Vector4: [pos.xyz, radius], [strength (+add / -carve), falloff, 0, 0].
+	PackedVector4Array effectors;
 
 	void _sync_params();
 
@@ -126,6 +139,9 @@ public:
 
 	void set_density(float p_val);
 	float get_density() const;
+
+	void set_sharpness(float p_val);
+	float get_sharpness() const;
 
 	void set_cloud_floor(float p_val);
 	float get_cloud_floor() const;
@@ -163,6 +179,12 @@ public:
 	void set_cloud_type_contrast(float p_val);
 	float get_cloud_type_contrast() const;
 
+	void set_weather_map_as_mask(bool p_enabled);
+	bool is_weather_map_as_mask() const;
+
+	void set_weather_map_world_size(float p_val);
+	float get_weather_map_world_size() const;
+
 	void set_light_absorption(float p_val);
 	float get_light_absorption() const;
 
@@ -177,6 +199,12 @@ public:
 
 	void set_multi_scatter_octaves(int p_val);
 	int get_multi_scatter_octaves() const;
+
+	void set_ambient_occlusion_strength(float p_val);
+	float get_ambient_occlusion_strength() const;
+
+	void set_silver_lining_intensity(float p_val);
+	float get_silver_lining_intensity() const;
 
 	void set_ambient_color(Color p_color);
 	Color get_ambient_color() const;
@@ -235,11 +263,22 @@ public:
 	void set_weather_map(const Ref<Texture2D> &p_tex);
 	Ref<Texture2D> get_weather_map() const;
 
+	void set_height_profile_1(const Ref<Texture2D> &p_tex);
+	Ref<Texture2D> get_height_profile_1() const;
+
+	void set_height_profile_2(const Ref<Texture2D> &p_tex);
+	Ref<Texture2D> get_height_profile_2() const;
+
 	void set_shape_noise(const Ref<Texture3D> &p_tex);
 	Ref<Texture3D> get_shape_noise() const;
 
 	void set_detail_noise(const Ref<Texture3D> &p_tex);
 	Ref<Texture3D> get_detail_noise() const;
+
+	void set_effectors(const PackedVector4Array &p_effectors);
+	PackedVector4Array get_effectors() const;
+	void clear_effectors();
+	void add_effector(const Vector3 &p_position, float p_radius, float p_strength, float p_falloff = 1.0f);
 
 	VolumetricCloud();
 	~VolumetricCloud();

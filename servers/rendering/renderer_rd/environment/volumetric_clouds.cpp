@@ -419,6 +419,7 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	ri("render_mode", cd->render_mode);
 	rf("coverage", cd->coverage);
 	rf("density", cd->density);
+	rf("sharpness", cd->sharpness);
 	rf("cloud_floor", cd->cloud_floor);
 	rf("cloud_ceiling", cd->cloud_ceiling);
 	rf("cloud_scale", cd->cloud_scale);
@@ -433,11 +434,16 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rf("cloud_type_bias", cd->cloud_type_bias);
 	rf("cloud_type_contrast", cd->cloud_type_contrast);
 
+	rb("weather_map_as_mask", cd->weather_map_as_mask);
+	rf("weather_map_world_size", cd->weather_map_world_size);
+
 	rf("light_absorption", cd->light_absorption);
 	rf("powder_strength", cd->powder_strength);
 	rf("anisotropy", cd->anisotropy);
 	rf("back_anisotropy", cd->back_anisotropy);
 	ri("multi_scatter_octaves", cd->multi_scatter_octaves);
+	rf("ambient_occlusion_strength", cd->ambient_occlusion_strength);
+	rf("silver_lining_intensity", cd->silver_lining_intensity);
 	rc("ambient_color", cd->ambient_color);
 	rf("ambient_sky_affect", cd->ambient_sky_affect);
 	rf("aerial_perspective_distance", cd->aerial_perspective_distance);
@@ -461,8 +467,14 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	ri("sky_baked_update_frames", cd->sky_baked_update_frames);
 
 	rrid("weather_map", cd->weather_map);
+	rrid("height_profile_1", cd->height_profile_1);
+	rrid("height_profile_2", cd->height_profile_2);
 	rrid("shape_noise", cd->shape_noise);
 	rrid("detail_noise", cd->detail_noise);
+
+	if (p_params.has("effectors")) {
+		cd->effectors = p_params["effectors"];
+	}
 
 	cd->version++;
 }
@@ -532,16 +544,35 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		}
 	}
 
-	// Resolve optional custom noise textures (fallback to built-in procedural noises).
+	// Resolve optional custom noise & height-profile textures (fallback to built-in procedural noises / analytical profiles).
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
 	RID weather_rd = default_weather_2d;
 	RID shape_rd = default_shape_3d;
 	RID detail_rd = default_detail_3d;
+	RID default_white_rd = tex_storage ? tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : RID();
+	RID hp1_rd = default_white_rd;
+	RID hp2_rd = default_white_rd;
+	bool has_hp1 = false;
+	bool has_hp2 = false;
 	if (tex_storage) {
 		if (cd->weather_map.is_valid() && tex_storage->owns_texture(cd->weather_map)) {
 			RID t = tex_storage->texture_get_rd_texture(cd->weather_map);
 			if (t.is_valid()) {
 				weather_rd = t;
+			}
+		}
+		if (cd->height_profile_1.is_valid() && tex_storage->owns_texture(cd->height_profile_1)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_1);
+			if (t.is_valid()) {
+				hp1_rd = t;
+				has_hp1 = true;
+			}
+		}
+		if (cd->height_profile_2.is_valid() && tex_storage->owns_texture(cd->height_profile_2)) {
+			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_2);
+			if (t.is_valid()) {
+				hp2_rd = t;
+				has_hp2 = true;
 			}
 		}
 		if (cd->shape_noise.is_valid() && tex_storage->owns_texture(cd->shape_noise)) {
@@ -582,7 +613,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	float t_sec = float(p_time);
 	float sc = MAX(cd->cloud_scale, 0.005f);
 
-	VolumetricCloudUBO u;
+	VolumetricCloudUBO u = {};
 	_store_matrix(inv_proj, u.inv_projection);
 	_store_transform(cam_xform, u.cam_transform);
 	_store_matrix(prev_view_proj, u.prev_view_proj);
@@ -662,6 +693,30 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.z_far = p_render_data->scene_data->z_far;
 	u.earth_radius_m = 6371000.0f;
 
+	u.sharpness = CLAMP(cd->sharpness, 0.0f, 1.0f);
+	u.weather_map_as_mask = cd->weather_map_as_mask ? 1.0f : 0.0f;
+	u.weather_map_world_size = MAX(cd->weather_map_world_size, 100.0f);
+	u.ambient_occlusion_strength = CLAMP(cd->ambient_occlusion_strength, 0.0f, 1.0f);
+
+	u.silver_lining_intensity = CLAMP(cd->silver_lining_intensity, 0.0f, 2.0f);
+	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
+	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
+
+	int eff_count = MIN(int(cd->effectors.size() / 2), 16);
+	u.effector_count = eff_count;
+	for (int i = 0; i < eff_count; i++) {
+		Vector4 pr = cd->effectors[i * 2];
+		Vector4 ep = cd->effectors[i * 2 + 1];
+		u.effector_pos_rad[i][0] = pr.x;
+		u.effector_pos_rad[i][1] = pr.y;
+		u.effector_pos_rad[i][2] = pr.z;
+		u.effector_pos_rad[i][3] = MAX(pr.w, 1.0f);
+		u.effector_params[i][0] = ep.x;
+		u.effector_params[i][1] = MAX(ep.y, 0.05f);
+		u.effector_params[i][2] = 0.0f;
+		u.effector_params[i][3] = 0.0f;
+	}
+
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID full_color = rb->get_internal_texture(0);
@@ -703,13 +758,15 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 				RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[slot]);
 				RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
-				RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+				RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
 				RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
 				RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+				RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+				RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
 
 				RD::ComputeListID cl = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
-				rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5), 0);
+				rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
 				rd->compute_list_dispatch(cl, (baked_res + 7) / 8, (baked_res + 7) / 8, 1);
 				rd->compute_list_end();
 			}
@@ -731,13 +788,15 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[cb->sky_baked_write_slot]);
 			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
-			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
 			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
 			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
 			rd->compute_list_dispatch(cl, (u.tile_size[0] + 7) / 8, (u.tile_size[1] + 7) / 8, 1);
 			rd->compute_list_end();
 
@@ -778,13 +837,15 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, cb->raw_depth);
 			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, full_depth }));
 			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
-			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, weather_rd }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
 			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, shape_rd }));
 			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+			RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9), 0);
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}
