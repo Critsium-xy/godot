@@ -146,6 +146,12 @@ public:
 	virtual void sky_set_material(RID p_sky, RID p_material) = 0;
 	virtual Ref<Image> sky_bake_panorama(RID p_sky, float p_energy, bool p_bake_irradiance, const Size2i &p_size) = 0;
 
+	/* ATMOSPHERE API */
+
+	virtual void atmosphere_set_parameters(const Dictionary &p_params) {}
+	virtual RID atmosphere_get_sky_lut_texture() const { return RID(); }
+	virtual RID atmosphere_get_transmittance_lut_texture() const { return RID(); }
+
 	/* COMPOSITOR EFFECT API */
 
 	virtual RID compositor_effect_allocate() = 0;

@@ -79,6 +79,18 @@ Ref<Image> RendererSceneRenderRD::sky_bake_panorama(RID p_sky, float p_energy, b
 	return sky.sky_bake_panorama(p_sky, p_energy, p_bake_irradiance, p_size);
 }
 
+void RendererSceneRenderRD::atmosphere_set_parameters(const Dictionary &p_params) {
+	sky.atmosphere.set_parameters(p_params);
+}
+
+RID RendererSceneRenderRD::atmosphere_get_sky_lut_texture() const {
+	return sky.atmosphere.get_sky_lut_texture();
+}
+
+RID RendererSceneRenderRD::atmosphere_get_transmittance_lut_texture() const {
+	return sky.atmosphere.get_transmittance_lut_texture();
+}
+
 void RendererSceneRenderRD::environment_glow_set_use_bicubic_upscale(bool p_enable) {
 	glow_bicubic_upscale = p_enable;
 }

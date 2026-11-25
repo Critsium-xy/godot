@@ -855,6 +855,12 @@ public:
 	FUNC2(sky_set_material, RID, RID)
 	FUNC4R(Ref<Image>, sky_bake_panorama, RID, float, bool, const Size2i &)
 
+	/* ATMOSPHERE API */
+
+	FUNC1(atmosphere_set_parameters, const Dictionary &)
+	FUNC0RC(RID, atmosphere_get_sky_lut_texture)
+	FUNC0RC(RID, atmosphere_get_transmittance_lut_texture)
+
 	/* ENVIRONMENT */
 
 	FUNCRIDSPLIT(environment)

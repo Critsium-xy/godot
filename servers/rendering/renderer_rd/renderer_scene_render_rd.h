@@ -200,6 +200,12 @@ public:
 	virtual void sky_set_material(RID p_sky, RID p_material) override;
 	virtual Ref<Image> sky_bake_panorama(RID p_sky, float p_energy, bool p_bake_irradiance, const Size2i &p_size) override;
 
+	/* ATMOSPHERE API */
+
+	virtual void atmosphere_set_parameters(const Dictionary &p_params) override;
+	virtual RID atmosphere_get_sky_lut_texture() const override;
+	virtual RID atmosphere_get_transmittance_lut_texture() const override;
+
 	/* ENVIRONMENT API */
 
 	virtual void environment_glow_set_use_bicubic_upscale(bool p_enable) override;

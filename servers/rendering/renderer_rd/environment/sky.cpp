@@ -911,6 +911,8 @@ void sky() {
 
 		material_storage->material_set_shader(sky_scene_state.fog_material, sky_scene_state.fog_shader);
 	}
+
+	atmosphere.init();
 }
 
 RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview) {
@@ -982,6 +984,8 @@ SkyRD::~SkyRD() {
 	if (sky_scene_state.fog_only_texture_multiview_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky_scene_state.fog_only_texture_multiview_uniform_set)) {
 		RD::get_singleton()->free_rid(sky_scene_state.fog_only_texture_multiview_uniform_set);
 	}
+
+	atmosphere.cleanup();
 }
 
 void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size) {
@@ -1194,6 +1198,18 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 			if (sky) {
 				sky->reflection.dirty = true;
 			}
+		}
+	}
+
+	// Update physical atmosphere LUTs (dirty-checked; zero GPU work when static).
+	if (atmosphere.is_initialized()) {
+		Vector3 sun_dir = Vector3(0.0f, 1.0f, 0.0f);
+		if (sky_scene_state.last_frame_directional_light_count > 0 && sky_scene_state.last_frame_directional_lights[0].enabled) {
+			const float *d = sky_scene_state.last_frame_directional_lights[0].direction;
+			sun_dir = Vector3(d[0], d[1], d[2]);
+		}
+		if (atmosphere.update(sun_dir, p_render_data->scene_data->cam_transform.origin.y) && sky) {
+			sky->reflection.dirty = true;
 		}
 	}
 

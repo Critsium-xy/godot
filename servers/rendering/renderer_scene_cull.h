@@ -1223,6 +1223,12 @@ public:
 	PASS2(sky_set_material, RID, RID)
 	PASS4R(Ref<Image>, sky_bake_panorama, RID, float, bool, const Size2i &)
 
+	/* ATMOSPHERE API */
+
+	PASS1(atmosphere_set_parameters, const Dictionary &)
+	PASS0RC(RID, atmosphere_get_sky_lut_texture)
+	PASS0RC(RID, atmosphere_get_transmittance_lut_texture)
+
 	// Compositor effect
 
 	PASS0R(RID, compositor_effect_allocate)
