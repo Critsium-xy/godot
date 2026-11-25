@@ -521,10 +521,24 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
 	}
 
-	// Resolve primary directional light (sun) automatically from LightStorage.
-	Vector3 sun_dir = Vector3(0.0f, 0.707f, 0.707f);
-	Color sun_col = Color(1.0f, 0.96f, 0.90f);
-	float sun_energy = 1.0f;
+	// Collect directional lights (up to 2: e.g. Sun + Moon) and cloud-overlapping OmniLight3Ds (up to 16).
+	struct DirLightCandidate {
+		Vector3 dir = Vector3(0.0f, 0.707f, 0.707f);
+		Color col = Color(1.0f, 0.96f, 0.90f);
+		float energy = 0.0f;
+		float score = -1.0f;
+	};
+	DirLightCandidate dir_lights[2];
+	int dir_light_count = 0;
+
+	struct PointLightCandidate {
+		Vector3 pos;
+		float range = 0.0f;
+		Color col_energy;
+		float attenuation = 1.0f;
+	};
+	PointLightCandidate point_lights[16];
+	int point_light_count = 0;
 
 	LightStorage *light_storage = LightStorage::get_singleton();
 	if (light_storage && p_render_data->lights) {
@@ -534,15 +548,59 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				continue;
 			}
 			RID base = light_storage->light_instance_get_base_light(lights[i]);
-			if (base.is_valid() && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+			if (!base.is_valid()) {
+				continue;
+			}
+			RSE::LightType ltype = light_storage->light_get_type(base);
+			if (ltype == RSE::LIGHT_DIRECTIONAL) {
 				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
-				sun_dir = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
-				sun_col = light_storage->light_get_color(base).srgb_to_linear();
-				sun_energy = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
-				break;
+				Vector3 d = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
+				Color c = light_storage->light_get_color(base).srgb_to_linear();
+				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+				float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
+				float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
+				float sc_val = e * up * lum;
+
+				DirLightCandidate cand = { d, c, e, sc_val };
+				if (dir_light_count == 0) {
+					dir_lights[0] = cand;
+					dir_light_count = 1;
+				} else if (cand.score > dir_lights[0].score) {
+					dir_lights[1] = dir_lights[0];
+					dir_lights[0] = cand;
+					dir_light_count = 2;
+				} else if (dir_light_count == 1 || cand.score > dir_lights[1].score) {
+					dir_lights[1] = cand;
+					dir_light_count = 2;
+				}
+			} else if (ltype == RSE::LIGHT_OMNI && point_light_count < 16) {
+				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+				float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+				if (e <= 0.001f || range <= 1.0f) {
+					continue;
+				}
+				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
+				Vector3 pos = lx.origin;
+				// Approximate planetary altitude (meters) to cull ground-level lamps that never reach the cloud layer.
+				float horiz_r2 = pos.x * pos.x + pos.z * pos.z;
+				float alt_m = pos.y + horiz_r2 / (2.0f * 6371000.0f);
+				if (alt_m + range < cd->cloud_floor || alt_m - range > cd->cloud_ceiling) {
+					continue;
+				}
+				Color c = light_storage->light_get_color(base).srgb_to_linear();
+				float atten = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
+				point_lights[point_light_count++] = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.05f) };
 			}
 		}
 	}
+
+	Vector3 sun_dir = (dir_light_count > 0) ? dir_lights[0].dir : Vector3(0.0f, 0.707f, 0.707f);
+	Color sun_col = (dir_light_count > 0) ? dir_lights[0].col : Color(1.0f, 0.96f, 0.90f);
+	float sun_energy = (dir_light_count > 0) ? dir_lights[0].energy : 1.0f;
+
+	Vector3 sec_dir = (dir_light_count > 1) ? dir_lights[1].dir : Vector3(0.0f, -1.0f, 0.0f);
+	Color sec_col = (dir_light_count > 1) ? dir_lights[1].col : Color(0.0f, 0.0f, 0.0f);
+	float sec_energy = (dir_light_count > 1) ? dir_lights[1].energy : 0.0f;
 
 	// Resolve optional custom noise & height-profile textures (fallback to built-in procedural noises / analytical profiles).
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
@@ -589,10 +647,12 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		}
 	}
 
-	// Resolve AtmosphereRD sky-view LUT (if active).
+	// Resolve AtmosphereRD sky-view & transmittance LUTs (if active).
 	AtmosphereRD *atmos = AtmosphereRD::get_singleton();
 	bool use_sky_lut = atmos != nullptr && atmos->is_active() && atmos->get_sky_view_lut_rd().is_valid();
 	RID sky_lut_rd = use_sky_lut ? atmos->get_sky_view_lut_rd() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	bool use_transmittance_lut = atmos != nullptr && atmos->is_active() && atmos->get_transmittance_lut_rd().is_valid();
+	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : default_white_rd;
 
 	Size2i full_size = rb->get_internal_size();
 	int scale_div = (cd->resolution_scale == 1) ? 4 : 2;
@@ -717,6 +777,32 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		u.effector_params[i][3] = 0.0f;
 	}
 
+	u.secondary_light_dir[0] = sec_dir.x;
+	u.secondary_light_dir[1] = sec_dir.y;
+	u.secondary_light_dir[2] = sec_dir.z;
+	u.secondary_light_energy = sec_energy;
+
+	u.secondary_light_color[0] = sec_col.r;
+	u.secondary_light_color[1] = sec_col.g;
+	u.secondary_light_color[2] = sec_col.b;
+	u.point_light_count = point_light_count;
+
+	u.atmos_earth_radius_km = (atmos != nullptr) ? atmos->get_parameters().earth_radius_km : 6371.0f;
+	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
+	u.transmittance_lut_active = use_transmittance_lut ? 1.0f : 0.0f;
+	u._pad_lighting = 0.0f;
+
+	for (int i = 0; i < point_light_count; i++) {
+		u.point_light_pos_range[i][0] = point_lights[i].pos.x;
+		u.point_light_pos_range[i][1] = point_lights[i].pos.y;
+		u.point_light_pos_range[i][2] = point_lights[i].pos.z;
+		u.point_light_pos_range[i][3] = point_lights[i].range;
+		u.point_light_color_energy[i][0] = point_lights[i].col_energy.r;
+		u.point_light_color_energy[i][1] = point_lights[i].col_energy.g;
+		u.point_light_color_energy[i][2] = point_lights[i].col_energy.b;
+		u.point_light_color_energy[i][3] = point_lights[i].attenuation;
+	}
+
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID full_color = rb->get_internal_texture(0);
@@ -763,10 +849,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
 				RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
 				RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+				RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
 
 				RD::ComputeListID cl = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
-				rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+				rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8), 0);
 				rd->compute_list_dispatch(cl, (baked_res + 7) / 8, (baked_res + 7) / 8, 1);
 				rd->compute_list_end();
 			}
@@ -793,10 +880,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
 			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
 			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+			RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8), 0);
 			rd->compute_list_dispatch(cl, (u.tile_size[0] + 7) / 8, (u.tile_size[1] + 7) / 8, 1);
 			rd->compute_list_end();
 
@@ -842,10 +930,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, detail_rd }));
 			RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
 			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+			RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10), 0);
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}

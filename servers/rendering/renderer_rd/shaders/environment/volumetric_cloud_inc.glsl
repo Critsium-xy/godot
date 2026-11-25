@@ -81,6 +81,20 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 
 	vec4 effector_pos_rad[16]; // xyz = world pos, w = radius
 	vec4 effector_params[16]; // x = strength (+add / -carve), y = falloff, zw = unused
+
+	vec3 secondary_light_dir;
+	float secondary_light_energy;
+
+	vec3 secondary_light_color;
+	int point_light_count;
+
+	float atmos_earth_radius_km;
+	float atmos_thickness_km;
+	float transmittance_lut_active;
+	float _pad_lighting;
+
+	vec4 point_light_pos_range[16]; // xyz = world pos, w = range
+	vec4 point_light_color_energy[16]; // rgb = linear color * energy, w = attenuation
 }
 vc;
 
@@ -117,6 +131,25 @@ vec3 vc_sample_sky_lut(sampler2D sky_lut, vec3 dir) {
 	uv.x = phi / (2.0 * VC_PI) + 0.5;
 	uv.y = sqrt(abs(theta) / (VC_PI * 0.5)) * sign(theta) * 0.5 + 0.5;
 	return textureLod(sky_lut, uv, 0.0).rgb;
+}
+
+// Physical Hillaire 2020 transmittance LUT lookup at cloud altitude for automatic sunrise/sunset color shift.
+vec3 vc_sample_transmittance(sampler2D trans_lut, float altitude_m, float mu) {
+	if (vc.transmittance_lut_active < 0.5) {
+		return vec3(1.0);
+	}
+	float r_bot = vc.atmos_earth_radius_km;
+	float r_top = r_bot + vc.atmos_thickness_km;
+	float r = r_bot + max(altitude_m * 0.001, 0.2);
+	float H = sqrt(max(0.0, r_top * r_top - r_bot * r_bot));
+	float rho = sqrt(max(0.0, r * r - r_bot * r_bot));
+	float disc = r * r * (mu * mu - 1.0) + r_top * r_top;
+	float d = max(0.0, -r * mu + sqrt(max(0.0, disc)));
+	float d_min = r_top - r;
+	float d_max = rho + H;
+	vec2 uv = clamp(vec2((d - d_min) / max(d_max - d_min, 1e-5), rho / max(H, 1e-5)), vec2(0.0), vec2(1.0));
+	// Slight boost (1.18) keeps high-noon clouds bright white while low sun/moon angles shift golden -> crimson.
+	return textureLod(trans_lut, uv, 0.0).rgb * 1.18;
 }
 
 // Ray-sphere intersection for planetary cloud shell centered at (0, -earth_radius_m, 0).
@@ -319,13 +352,17 @@ float vc_sample_density(
 	return cloud_with_cov * vc.density;
 }
 
-// Energy-conserving light march toward sun with multi-scattering octaves, upward-probe AO, and silver lining.
+// Energy-conserving light march with cone sampling, macro inter-cloud shadow, directional Beer-Powder,
+// physical atmosphere transmittance, secondary directional light (Sun/Moon), and OmniLight3D scattering.
 vec3 vc_evaluate_lighting(
 		vec3 pos,
+		vec3 rd,
 		float cos_theta,
 		float local_density,
 		float height_frac,
 		vec3 sky_ambient,
+		vec3 sun_transmittance,
+		vec3 sec_transmittance,
 		sampler2D weather_tex,
 		sampler3D shape_tex,
 		sampler3D detail_tex,
@@ -335,26 +372,43 @@ vec3 vc_evaluate_lighting(
 	float light_dist = thickness * 0.85;
 	int lsteps = clamp(vc.light_steps, 2, 16);
 
+	// Orthonormal basis around primary light direction for Nubis cone sampling.
+	vec3 up_ref = abs(vc.sun_direction.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+	vec3 l_right = normalize(cross(up_ref, vc.sun_direction));
+	vec3 l_up = cross(vc.sun_direction, l_right);
+
 	float optical_depth = 0.0;
 	float prev_t = 0.0;
 	for (int i = 0; i < lsteps; ++i) {
-		// Exponential step spacing: finer near the sample point, coarser far away.
+		// Exponential step spacing + golden-angle cone offset for soft volumetric self-shadowing.
 		float frac = float(i + 1) / float(lsteps);
 		float t = light_dist * frac * frac;
 		float ds = t - prev_t;
 		prev_t = t;
 
-		vec3 lpos = pos + vc.sun_direction * t;
+		float angle = float(i) * 2.39996323;
+		vec3 cone_off = (l_right * cos(angle) + l_up * sin(angle)) * (t * 0.16);
+		vec3 lpos = pos + vc.sun_direction * t + cone_off;
 		float ld = vc_sample_density(lpos, i < 2, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 		optical_depth += ld * ds;
+	}
+
+	// Distant macro shadow sample: captures tall neighboring cumulus towers casting shadows across gaps.
+	{
+		float far_t = thickness * 1.75;
+		vec3 far_pos = pos + vc.sun_direction * far_t;
+		float far_d = vc_sample_density(far_pos, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+		optical_depth += far_d * (thickness * 0.55);
 	}
 
 	// Scale-invariant absorption normalized to standard 3 km cloud thickness.
 	float sigma_t = vc.light_absorption * (3000.0 / thickness) * 0.014;
 	float od = optical_depth * sigma_t;
 
-	// Beer-Powder sugar effect (adds crisp rim brightening on thin edges).
-	float powder = 1.0 - vc.powder_strength * exp(-local_density * thickness * 0.005);
+	// View-directional Beer-Powder sugar effect: strongest on front-lit billows (cos_theta < 0),
+	// fades cleanly toward 1.0 when backlit (cos_theta > 0) so silver-lining edges stay luminous.
+	float powder_raw = 1.0 - vc.powder_strength * exp(-local_density * thickness * 0.005);
+	float powder = mix(1.0, powder_raw, smoothstep(0.55, -0.45, cos_theta));
 
 	// Multi-scattering octave approximation (Wrenninge / Hillaire):
 	// sums diminishing optical depth & eccentricity octaves so cloud undersides stay luminous.
@@ -371,7 +425,7 @@ vec3 vc_evaluate_lighting(
 		ecc_c *= 0.5;
 	}
 
-	// Firefly-free backlit silver lining on thin cloud edges facing the sun.
+	// Firefly-free backlit silver lining on thin cloud edges facing the sun/moon.
 	if (vc.silver_lining_intensity > 0.001 && cos_theta > 0.0) {
 		float silver_phase = min(vc_hg_phase(cos_theta, clamp(vc.anisotropy + 0.18, 0.0, 0.90)), 1.25);
 		float edge_mask = exp(-od * 0.55) * (1.0 - exp(-local_density * 8.0));
@@ -379,7 +433,43 @@ vec3 vc_evaluate_lighting(
 	}
 
 	float sun_up = smoothstep(-0.08, 0.12, vc.sun_direction.y);
-	vec3 sun_lit = vc.sun_color * vc.sun_energy * sun_up * direct_scatter * powder * 4.5;
+	vec3 sun_lit = vc.sun_color * sun_transmittance * vc.sun_energy * sun_up * direct_scatter * powder * 4.5;
+
+	// Optional secondary directional light (e.g. Sun + Moon cross-fade at twilight/dawn).
+	if (vc.secondary_light_energy > 0.001) {
+		float sec_up = smoothstep(-0.08, 0.12, vc.secondary_light_dir.y);
+		if (sec_up > 0.001) {
+			float sec_step = thickness * 0.28;
+			float sec_d = vc_sample_density(pos + vc.secondary_light_dir * sec_step, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+			float sec_od = sec_d * sec_step * sigma_t;
+			float sec_cos = dot(rd, vc.secondary_light_dir);
+			float sec_phase = vc_dual_lobe_phase(sec_cos);
+			float sec_scatter = (exp(-sec_od) * sec_phase + 0.5 * exp(-sec_od * 0.45) * mix(VC_INV_4PI, sec_phase, 0.5));
+			sun_lit += vc.secondary_light_color * sec_transmittance * vc.secondary_light_energy * sec_up * sec_scatter * 4.5;
+		}
+	}
+
+	// Optional cloud-overlapping OmniLight3D point lights (lightning, explosions, beacons, aircraft).
+	vec3 point_lit = vec3(0.0);
+	int pcount = min(vc.point_light_count, 16);
+	for (int p = 0; p < pcount; ++p) {
+		vec4 pr = vc.point_light_pos_range[p];
+		vec3 to_light = pr.xyz - pos;
+		float range = pr.w;
+		float dist2 = dot(to_light, to_light);
+		if (dist2 < range * range) {
+			float dist = sqrt(max(dist2, 1.0));
+			vec3 ldir = to_light / dist;
+			float norm_d = clamp(1.0 - dist / range, 0.0, 1.0);
+			float atten = pow(norm_d, vc.point_light_color_energy[p].w);
+			// Single midpoint transmittance probe gives realistic volumetric glow inside cloud cavities.
+			float mid_d = vc_sample_density(pos + to_light * 0.45, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+			float p_od = mid_d * dist * sigma_t * 0.55;
+			float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
+			float p_phase = mix(VC_INV_4PI, vc_hg_phase(dot(rd, ldir), 0.35), 0.45);
+			point_lit += vc.point_light_color_energy[p].rgb * atten * p_trans * p_phase * 12.0;
+		}
+	}
 
 	// Upward-probe cloud-bottom ambient occlusion: darkens crevices & dense cumulus undersides.
 	float vertical_ao = mix(0.24, 1.0, smoothstep(0.0, 0.72, height_frac));
@@ -392,7 +482,7 @@ vec3 vc_evaluate_lighting(
 	float ao = mix(1.0, vertical_ao * up_occlusion, vc.ambient_occlusion_strength);
 	vec3 ambient_lit = sky_ambient * ao;
 
-	return sun_lit + ambient_lit;
+	return sun_lit + point_lit + ambient_lit;
 }
 
 // Main energy-conserving Beer-Lambert volumetric cloud raymarcher with 2-tier empty-space skipping.
@@ -408,6 +498,7 @@ vec4 vc_march_cloud(
 		sampler3D detail_tex,
 		sampler2D hp1_tex,
 		sampler2D hp2_tex,
+		sampler2D trans_lut,
 		out float out_cloud_dist) {
 	out_cloud_dist = max_scene_dist;
 
@@ -416,7 +507,13 @@ vec4 vc_march_cloud(
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
-	// Sky ambient sampled once per ray (cheap, physically coupled to AtmosphereRD when active).
+	// Sky ambient & physical atmosphere transmittance sampled once per ray.
+	float mid_alt_m = 0.5 * (vc.cloud_floor + vc.cloud_ceiling);
+	vec3 sun_transmittance = vc_sample_transmittance(trans_lut, mid_alt_m, vc.sun_direction.y);
+	vec3 sec_transmittance = (vc.secondary_light_energy > 0.001)
+			? vc_sample_transmittance(trans_lut, mid_alt_m, vc.secondary_light_dir.y)
+			: vec3(1.0);
+
 	vec3 sky_ambient = vc.ambient_color;
 	if (vc.sky_lut_active > 0.5 && vc.ambient_sky_affect > 0.001) {
 		vec3 dome = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0)) * 0.45 +
@@ -472,7 +569,7 @@ vec4 vc_march_cloud(
 				float alt = length(pos - vec3(0.0, -vc.earth_radius_m, 0.0)) - vc.earth_radius_m;
 				float h = clamp((alt - vc.cloud_floor) / thickness, 0.0, 1.0);
 
-				vec3 lit = vc_evaluate_lighting(pos, cos_theta, d, h, sky_ambient, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
+				vec3 lit = vc_evaluate_lighting(pos, rd, cos_theta, d, h, sky_ambient, sun_transmittance, sec_transmittance, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 
 				// Energy-conserving analytical Beer-Lambert step integration (Frostbite / Hillaire).
 				float sigma = d * ext_scale;

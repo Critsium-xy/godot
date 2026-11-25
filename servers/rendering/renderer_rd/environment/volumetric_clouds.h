@@ -234,6 +234,20 @@ private:
 
 		float effector_pos_rad[16][4];
 		float effector_params[16][4];
+
+		float secondary_light_dir[3];
+		float secondary_light_energy;
+
+		float secondary_light_color[3];
+		int32_t point_light_count;
+
+		float atmos_earth_radius_km;
+		float atmos_thickness_km;
+		float transmittance_lut_active;
+		float _pad_lighting;
+
+		float point_light_pos_range[16][4];
+		float point_light_color_energy[16][4];
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
