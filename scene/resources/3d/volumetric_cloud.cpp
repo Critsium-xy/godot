@@ -79,7 +79,9 @@ void VolumetricCloud::_sync_params() {
 	d["shadow_map_size"] = shadow_map_size;
 	d["shadow_coverage_radius"] = shadow_coverage_radius;
 	d["shadow_strength"] = shadow_strength;
-	d["shadow_affects_volumetric_fog"] = shadow_affects_volumetric_fog;
+	d["god_rays_intensity"] = god_rays_intensity;
+	d["god_rays_density"] = god_rays_density;
+	d["god_rays_max_distance"] = god_rays_max_distance;
 
 	d["resolution_scale"] = int(resolution_scale);
 	d["max_steps"] = max_steps;
@@ -315,11 +317,23 @@ void VolumetricCloud::set_shadow_strength(float p_val) {
 }
 float VolumetricCloud::get_shadow_strength() const { return shadow_strength; }
 
-void VolumetricCloud::set_shadow_affects_volumetric_fog(bool p_enabled) {
-	shadow_affects_volumetric_fog = p_enabled;
+void VolumetricCloud::set_god_rays_intensity(float p_val) {
+	god_rays_intensity = MAX(p_val, 0.0f);
 	_sync_params();
 }
-bool VolumetricCloud::get_shadow_affects_volumetric_fog() const { return shadow_affects_volumetric_fog; }
+float VolumetricCloud::get_god_rays_intensity() const { return god_rays_intensity; }
+
+void VolumetricCloud::set_god_rays_density(float p_val) {
+	god_rays_density = CLAMP(p_val, 0.0f, 4.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_god_rays_density() const { return god_rays_density; }
+
+void VolumetricCloud::set_god_rays_max_distance(float p_val) {
+	god_rays_max_distance = MAX(p_val, 500.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_god_rays_max_distance() const { return god_rays_max_distance; }
 
 void VolumetricCloud::set_resolution_scale(ResolutionScale p_scale) {
 	resolution_scale = p_scale;
@@ -496,8 +510,12 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_shadow_coverage_radius"), &VolumetricCloud::get_shadow_coverage_radius);
 	ClassDB::bind_method(D_METHOD("set_shadow_strength", "strength"), &VolumetricCloud::set_shadow_strength);
 	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &VolumetricCloud::get_shadow_strength);
-	ClassDB::bind_method(D_METHOD("set_shadow_affects_volumetric_fog", "enabled"), &VolumetricCloud::set_shadow_affects_volumetric_fog);
-	ClassDB::bind_method(D_METHOD("get_shadow_affects_volumetric_fog"), &VolumetricCloud::get_shadow_affects_volumetric_fog);
+	ClassDB::bind_method(D_METHOD("set_god_rays_intensity", "intensity"), &VolumetricCloud::set_god_rays_intensity);
+	ClassDB::bind_method(D_METHOD("get_god_rays_intensity"), &VolumetricCloud::get_god_rays_intensity);
+	ClassDB::bind_method(D_METHOD("set_god_rays_density", "density"), &VolumetricCloud::set_god_rays_density);
+	ClassDB::bind_method(D_METHOD("get_god_rays_density"), &VolumetricCloud::get_god_rays_density);
+	ClassDB::bind_method(D_METHOD("set_god_rays_max_distance", "distance_m"), &VolumetricCloud::set_god_rays_max_distance);
+	ClassDB::bind_method(D_METHOD("get_god_rays_max_distance"), &VolumetricCloud::get_god_rays_max_distance);
 
 	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &VolumetricCloud::set_resolution_scale);
 	ClassDB::bind_method(D_METHOD("get_resolution_scale"), &VolumetricCloud::get_resolution_scale);
@@ -569,12 +587,14 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wind_speed", PROPERTY_HINT_RANGE, "0,300,0.5,or_greater,suffix:m/s"), "set_wind_speed", "get_wind_speed");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "detail_wind_speed", PROPERTY_HINT_RANGE, "0,100,0.5,or_greater,suffix:m/s"), "set_detail_wind_speed", "get_detail_wind_speed");
 
-	ADD_GROUP("Shadows", "");
+	ADD_GROUP("Shadows & God Rays", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cast_shadows"), "set_cast_shadows", "is_casting_shadows");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shadow_map_size", PROPERTY_HINT_ENUM, "256:256,512:512,1024:1024"), "set_shadow_map_size", "get_shadow_map_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_coverage_radius", PROPERTY_HINT_RANGE, "1000,64000,250,or_greater,suffix:m"), "set_shadow_coverage_radius", "get_shadow_coverage_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_shadow_strength", "get_shadow_strength");
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_affects_volumetric_fog"), "set_shadow_affects_volumetric_fog", "get_shadow_affects_volumetric_fog");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_intensity", PROPERTY_HINT_RANGE, "0,3,0.02,or_greater"), "set_god_rays_intensity", "get_god_rays_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_density", PROPERTY_HINT_RANGE, "0,2,0.02,or_greater"), "set_god_rays_density", "get_god_rays_density");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_max_distance", PROPERTY_HINT_RANGE, "500,40000,250,or_greater,suffix:m"), "set_god_rays_max_distance", "get_god_rays_max_distance");
 
 	ADD_GROUP("Quality & Denoising", "");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter"), "set_resolution_scale", "get_resolution_scale");

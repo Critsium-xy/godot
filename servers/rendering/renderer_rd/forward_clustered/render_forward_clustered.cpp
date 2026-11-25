@@ -1754,18 +1754,6 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.rt_colored_translucent = p_rt_colored_translucent;
 		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
 
-		if (RendererRD::VolumetricCloudsRD::get_singleton()) {
-			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(p_render_buffers);
-			if (cs.active && cs.affects_volumetric_fog) {
-				settings.cloud_shadow_map = cs.shadow_map;
-				settings.cloud_shadow_center_xz = cs.center_xz;
-				settings.cloud_shadow_inv_size = cs.inv_size;
-				settings.cloud_shadow_floor = cs.cloud_floor;
-				settings.cloud_shadow_ceiling = cs.cloud_ceiling;
-				settings.cloud_shadow_light_dir = cs.light_dir;
-			}
-		}
-
 		RendererRD::Fog::get_singleton()->volumetric_fog_update(settings, p_cam_projection, p_cam_transform, p_prev_cam_inv_transform, p_shadow_atlas, p_directional_light_count, p_use_directional_shadows, p_positional_light_count, p_voxel_gi_count, p_fog_volumes);
 	}
 }

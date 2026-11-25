@@ -276,9 +276,6 @@ layout(set = 0, binding = 15, std140) uniform Params {
 
 	vec3 cam_position;
 	float pad2;
-
-	vec4 cloud_shadow_bounds;
-	vec4 cloud_shadow_light_dir_ceiling;
 }
 params;
 #ifndef MODE_COPY
@@ -308,31 +305,6 @@ layout(set = 0, binding = 20) uniform texture2D sky_texture;
 #endif // MODE_COPY
 
 layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
-layout(set = 0, binding = 22) uniform texture2D cloud_shadow_map;
-
-float vfog_sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
-	if (params.cloud_shadow_bounds.z <= 0.0) {
-		return 1.0;
-	}
-	if (dot(world_light_dir, params.cloud_shadow_light_dir_ceiling.xyz) < 0.92) {
-		return 1.0;
-	}
-	float cloud_floor = params.cloud_shadow_bounds.w;
-	float cloud_ceiling = params.cloud_shadow_light_dir_ceiling.w;
-	if (world_pos.y >= cloud_ceiling) {
-		return 1.0;
-	}
-	float dy = max(params.cloud_shadow_light_dir_ceiling.y, 0.12);
-	float t_plane = (cloud_floor - world_pos.y) / dy;
-	vec2 hit_xz = world_pos.xz + params.cloud_shadow_light_dir_ceiling.xz * t_plane;
-	vec2 uv = (hit_xz - params.cloud_shadow_bounds.xy) * params.cloud_shadow_bounds.z + 0.5;
-	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-		return 1.0;
-	}
-	float s = textureLod(sampler2D(cloud_shadow_map, linear_sampler), uv, 0.0).r;
-	float alt_fade = smoothstep(cloud_floor, cloud_ceiling, world_pos.y);
-	return mix(s, 1.0, alt_fade);
-}
 
 float get_depth_at_pos(float cell_depth_size, int z) {
 	float d = float(z) * cell_depth_size + cell_depth_size * 0.5; //center of voxels
@@ -746,12 +718,6 @@ void main() {
 
 						shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), shadow);
 					}
-				}
-
-				if (params.cloud_shadow_bounds.z > 0.0) {
-					vec3 cs_world_pos = mat3(params.cam_rotation) * view_pos + params.cam_position;
-					vec3 cs_world_ldir = safe_normalize(mat3(params.cam_rotation) * directional_lights.data[i].direction);
-					shadow_attenuation *= vfog_sample_cloud_shadow(cs_world_pos, cs_world_ldir);
 				}
 
 				total_light += shadow_attenuation * directional_lights.data[i].color * directional_lights.data[i].energy * henyey_greenstein(dot(safe_normalize(view_pos), safe_normalize(directional_lights.data[i].direction)), params.phase_g) * directional_lights.data[i].volumetric_fog_energy;

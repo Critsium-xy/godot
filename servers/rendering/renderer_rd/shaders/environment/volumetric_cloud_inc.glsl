@@ -100,6 +100,12 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float volumetric_fog_inv_length;
 	float volumetric_fog_inv_detail_spread;
 	float volumetric_fog_sky_affect;
+
+	vec4 shadow_map_bounds; // xy = center_xz, z = inv_size (0 = unavailable), w = shadow_strength
+	float god_rays_intensity;
+	float god_rays_density;
+	float god_rays_max_distance;
+	float _pad_god_rays;
 }
 vc;
 
@@ -618,4 +624,78 @@ vec4 vc_march_cloud(
 	}
 
 	return vec4(accum_light, transmittance);
+}
+
+// World-space 3D cloud-gap crepuscular rays (God Rays) using the 2D cloud shadow map.
+// Works at any sun angle (including off-screen side light), respects foreground scene occlusion,
+// and inherits physical AtmosphereRD sunset transmittance & temporal denoising.
+vec3 vc_march_god_rays(
+		vec3 ro,
+		vec3 rd,
+		float max_dist,
+		float jitter,
+		sampler2D trans_lut,
+		sampler2D cloud_shadow_tex) {
+	if (vc.god_rays_intensity <= 0.001 || vc.god_rays_density <= 0.001 || vc.shadow_map_bounds.z <= 0.0) {
+		return vec3(0.0);
+	}
+	float sun_up = smoothstep(0.01, 0.14, vc.sun_direction.y);
+	if (sun_up <= 0.001) {
+		return vec3(0.0);
+	}
+
+	float t_max = min(max_dist, vc.god_rays_max_distance);
+	if (ro.y >= vc.cloud_ceiling && rd.y >= 0.0) {
+		return vec3(0.0);
+	}
+	if (rd.y > 0.005 && ro.y < vc.cloud_ceiling) {
+		t_max = min(t_max, (vc.cloud_ceiling - ro.y) / rd.y);
+	}
+	if (t_max <= 10.0) {
+		return vec3(0.0);
+	}
+
+	const int SHAFT_STEPS = 28;
+	float inv_steps = 1.0 / float(SHAFT_STEPS);
+	float dy = max(vc.sun_direction.y, 0.12);
+	float h_scale = max(vc.cloud_floor * 1.35, 900.0);
+
+	float accum = 0.0;
+	float prev_t = 0.0;
+	for (int i = 0; i < SHAFT_STEPS; ++i) {
+		float u0 = (float(i) + jitter) * inv_steps;
+		float u1 = float(i + 1) * inv_steps;
+		float t = t_max * mix(u0, u0 * u0, 0.38);
+		float t_next = t_max * mix(u1, u1 * u1, 0.38);
+		float ds = max(t_next - prev_t, 1.0);
+		prev_t = t_next;
+
+		vec3 pos = ro + rd * t;
+		if (pos.y >= vc.cloud_ceiling) {
+			continue;
+		}
+
+		float t_plane = (vc.cloud_floor - pos.y) / dy;
+		vec2 hit_xz = pos.xz + vc.sun_direction.xz * t_plane;
+		vec2 uv = (hit_xz - vc.shadow_map_bounds.xy) * vc.shadow_map_bounds.z + 0.5;
+		if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+			continue;
+		}
+
+		float raw_s = textureLod(cloud_shadow_tex, uv, 0.0).r;
+		float lit = pow(smoothstep(0.15, 0.85, raw_s), 1.35);
+		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(vc.cloud_ceiling * 0.85, vc.cloud_floor * 0.95, pos.y);
+		float dist_atten = exp(-t * 0.000045);
+		accum += lit * h_atten * dist_atten * ds;
+	}
+
+	float cos_theta = dot(rd, vc.sun_direction);
+	float fwd_phase = min(vc_hg_phase(cos_theta, 0.76), 2.4);
+	float phase = mix(VC_INV_4PI * 0.28, fwd_phase, 0.88);
+
+	float mid_alt_m = 0.35 * vc.cloud_floor;
+	vec3 sun_trans = vc_sample_transmittance(trans_lut, mid_alt_m, vc.sun_direction.y);
+	float scatter = accum * (0.00095 * vc.god_rays_density) * vc.god_rays_intensity;
+	vec3 shafts = vc.sun_color * sun_trans * vc.sun_energy * sun_up * phase * scatter * 6.5;
+	return shafts / (1.0 + shafts * 0.45);
 }

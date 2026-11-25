@@ -838,18 +838,8 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
-	RID cloud_shadow_tex = p_settings.cloud_shadow_map.is_valid() ? p_settings.cloud_shadow_map : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-	bool cloud_shadow_changed = (fog->last_cloud_shadow_map != cloud_shadow_tex);
-	if (cloud_shadow_changed) {
-		fog->last_cloud_shadow_map = cloud_shadow_tex;
-		fog->sync_gi_dependent_sets_validity(true);
-	}
-
 	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
-	if (!fog->copy_uniform_set.is_null() && (cloud_shadow_changed || !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set))) {
-		if (RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
-			RD::get_singleton()->free_rid(fog->copy_uniform_set);
-		}
+	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
 	}
 	if (!gi_dependent_sets_valid || fog->copy_uniform_set.is_null()) {
@@ -1060,15 +1050,6 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			copy_uniforms.push_back(u);
 		}
 
-		{
-			RD::Uniform u;
-			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-			u.binding = 22;
-			u.append_id(cloud_shadow_tex);
-			uniforms.push_back(u);
-			copy_uniforms.push_back(u);
-		}
-
 		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 			RD::get_singleton()->free_rid(fog->copy_uniform_set);
 		}
@@ -1235,14 +1216,6 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.cam_position[1] = p_cam_transform.origin.y;
 	params.cam_position[2] = p_cam_transform.origin.z;
 	params.pad2 = 0.0f;
-	params.cloud_shadow_bounds[0] = p_settings.cloud_shadow_center_xz.x;
-	params.cloud_shadow_bounds[1] = p_settings.cloud_shadow_center_xz.y;
-	params.cloud_shadow_bounds[2] = p_settings.cloud_shadow_inv_size;
-	params.cloud_shadow_bounds[3] = p_settings.cloud_shadow_floor;
-	params.cloud_shadow_light_dir_ceiling[0] = p_settings.cloud_shadow_light_dir.x;
-	params.cloud_shadow_light_dir_ceiling[1] = p_settings.cloud_shadow_light_dir.y;
-	params.cloud_shadow_light_dir_ceiling[2] = p_settings.cloud_shadow_light_dir.z;
-	params.cloud_shadow_light_dir_ceiling[3] = p_settings.cloud_shadow_ceiling;
 	params.rt_shadow_flags = (p_settings.rt_colored_translucent ? 1u : 0u) | ((CLAMP(p_settings.rt_max_translucent_bounces, 1u, 32u) & 0xFFu) << 8u);
 	params.sky_energy_multiplier = RendererSceneRenderRD::get_singleton()->environment_get_bg_energy_multiplier(p_settings.env) * p_settings.ibl_exposure_normalization;
 

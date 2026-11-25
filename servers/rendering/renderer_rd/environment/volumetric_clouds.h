@@ -97,7 +97,9 @@ public:
 		int shadow_map_size = 512;
 		float shadow_coverage_radius = 16000.0f;
 		float shadow_strength = 0.85f;
-		bool shadow_affects_volumetric_fog = true;
+		float god_rays_intensity = 0.65f;
+		float god_rays_density = 0.55f;
+		float god_rays_max_distance = 16000.0f;
 
 		int resolution_scale = 0; // 0 = Half, 1 = Quarter
 		int max_steps = 64;
@@ -120,7 +122,6 @@ public:
 
 	struct CloudShadowParams {
 		bool active = false;
-		bool affects_volumetric_fog = false;
 		RID shadow_map;
 		Vector2 center_xz;
 		float inv_size = 0.0f; // 1.0 / (2.0 * radius)
@@ -271,6 +272,12 @@ private:
 		float volumetric_fog_inv_length;
 		float volumetric_fog_inv_detail_spread;
 		float volumetric_fog_sky_affect;
+
+		float shadow_map_bounds[4];
+		float god_rays_intensity;
+		float god_rays_density;
+		float god_rays_max_distance;
+		float _pad_god_rays;
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;

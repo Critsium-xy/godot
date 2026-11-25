@@ -13,6 +13,8 @@ layout(set = 0, binding = 2) uniform sampler2D full_depth_tex;
 #ifdef MODE_SKY_BAKED
 layout(set = 0, binding = 3) uniform sampler2D sky_baked_from_tex;
 layout(set = 0, binding = 4) uniform sampler2D sky_baked_to_tex;
+layout(set = 0, binding = 6) uniform sampler2D cloud_shadow_map;
+layout(set = 0, binding = 7) uniform sampler2D transmittance_lut;
 #else
 layout(set = 0, binding = 3) uniform sampler2D cloud_color_tex;
 layout(set = 0, binding = 4) uniform sampler2D cloud_depth_tex;
@@ -47,32 +49,41 @@ void main() {
 	float full_z = texelFetch(full_depth_tex, px, 0).r;
 
 #ifdef MODE_SKY_BAKED
-	// Sky-Baked mode: ultra-low-cost, zero-noise octahedral clouds composited on sky pixels.
-	if (full_z > 1e-6) {
-		return;
-	}
-
+	// Sky-Baked mode: ultra-low-cost, zero-noise octahedral clouds + world-space 3D God Rays.
 	vec2 ndc = uv * 2.0 - 1.0;
 	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
 	view_far.xyz /= view_far.w;
 	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
 
-	vec2 oct_uv = vc_dir_to_oct(rd);
-	vec4 c_from = textureLod(sky_baked_from_tex, oct_uv, 0.0);
-	vec4 c_to = textureLod(sky_baked_to_tex, oct_uv, 0.0);
-	vec4 cloud = mix(c_from, c_to, clamp(vc.sky_baked_blend, 0.0, 1.0));
+	float full_dist = 200000.0;
+	if (full_z > 1e-6) {
+		vec4 view_p = vc.inv_projection * vec4(ndc, full_z, 1.0);
+		view_p.xyz /= view_p.w;
+		full_dist = length(view_p.xyz);
+	}
 
-	if (cloud.a >= 0.999) {
+	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
+	float cloud_view_z = 200000.0;
+	if (full_z <= 1e-6) {
+		vec2 oct_uv = vc_dir_to_oct(rd);
+		vec4 c_from = textureLod(sky_baked_from_tex, oct_uv, 0.0);
+		vec4 c_to = textureLod(sky_baked_to_tex, oct_uv, 0.0);
+		cloud = mix(c_from, c_to, clamp(vc.sky_baked_blend, 0.0, 1.0));
+		float t_start, t_end;
+		if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
+			cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
+		}
+	}
+
+	float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+	vec3 shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+
+	if (cloud.a >= 0.999 && dot(shafts, vec3(1.0)) <= 1e-4) {
 		return;
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	float t_start, t_end;
-	float cloud_view_z = 200000.0;
-	if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
-		cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
-	}
-	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, true);
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_z <= 1e-6) + shafts;
 	imageStore(scene_color_io, px, scene);
 
 #else
@@ -149,7 +160,7 @@ void main() {
 		cloud = mix(cloud, smooth_c / smooth_w, clamp(vc.spatial_denoise_strength, 0.0, 1.0) * 0.65);
 	}
 
-	if (cloud.a >= 0.999) {
+	if (cloud.a >= 0.999 && dot(cloud.rgb, vec3(1.0)) <= 1e-4) {
 		return;
 	}
 

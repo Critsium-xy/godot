@@ -93,12 +93,14 @@ private:
 	float wind_speed = 25.0f;
 	float detail_wind_speed = 8.0f;
 
-	// Shadows (wired in Phase 3).
+	// Shadows & 3D Cloud-Gap God Rays.
 	bool cast_shadows = true;
 	int shadow_map_size = 512;
 	float shadow_coverage_radius = 16000.0f;
 	float shadow_strength = 0.85f;
-	bool shadow_affects_volumetric_fog = true;
+	float god_rays_intensity = 0.65f;
+	float god_rays_density = 0.55f;
+	float god_rays_max_distance = 16000.0f;
 
 	// Quality & denoising.
 	ResolutionScale resolution_scale = RESOLUTION_HALF;
@@ -236,8 +238,14 @@ public:
 	void set_shadow_strength(float p_val);
 	float get_shadow_strength() const;
 
-	void set_shadow_affects_volumetric_fog(bool p_enabled);
-	bool get_shadow_affects_volumetric_fog() const;
+	void set_god_rays_intensity(float p_val);
+	float get_god_rays_intensity() const;
+
+	void set_god_rays_density(float p_val);
+	float get_god_rays_density() const;
+
+	void set_god_rays_max_distance(float p_val);
+	float get_god_rays_max_distance() const;
 
 	void set_resolution_scale(ResolutionScale p_scale);
 	ResolutionScale get_resolution_scale() const;

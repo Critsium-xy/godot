@@ -490,7 +490,9 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	ri("shadow_map_size", cd->shadow_map_size);
 	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
 	rf("shadow_strength", cd->shadow_strength);
-	rb("shadow_affects_volumetric_fog", cd->shadow_affects_volumetric_fog);
+	rf("god_rays_intensity", cd->god_rays_intensity);
+	rf("god_rays_density", cd->god_rays_density);
+	rf("god_rays_max_distance", cd->god_rays_max_distance);
 
 	ri("resolution_scale", cd->resolution_scale);
 	ri("max_steps", cd->max_steps);
@@ -556,9 +558,12 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	}
 
 	const CloudData *cd = is_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
-	if (!cd || !cd->cast_shadows || cd->shadow_strength <= 0.001f || p_render_data->reflection_probe.is_valid()) {
+	bool need_ground_shadows = cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
+	bool need_god_rays = cd != nullptr && cd->god_rays_intensity > 0.001f && cd->god_rays_density > 0.001f;
+	if (!cd || (!need_ground_shadows && !need_god_rays) || p_render_data->reflection_probe.is_valid()) {
 		if (cb.is_valid()) {
 			cb->shadow_params.active = false;
+			cb->shadow_params.inv_size = 0.0f;
 		}
 		return;
 	}
@@ -603,6 +608,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 
 	if (sun_dir.y <= 0.01f) {
 		cb->shadow_params.active = false;
+		cb->shadow_params.inv_size = 0.0f;
 		return;
 	}
 
@@ -719,7 +725,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	} sp = {
 		{ center_xz.x, center_xz.y },
 		radius,
-		CLAMP(cd->shadow_strength, 0.0f, 1.0f),
+		need_ground_shadows ? CLAMP(cd->shadow_strength, 0.0f, 1.0f) : 1.0f,
 		shadow_size,
 		{ 0.0f, 0.0f, 0.0f }
 	};
@@ -742,8 +748,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 
-	cb->shadow_params.active = true;
-	cb->shadow_params.affects_volumetric_fog = cd->shadow_affects_volumetric_fog;
+	cb->shadow_params.active = need_ground_shadows;
 	cb->shadow_params.shadow_map = cb->shadow_map;
 	cb->shadow_params.center_xz = center_xz;
 	cb->shadow_params.inv_size = 1.0f / (2.0f * radius);
@@ -1079,6 +1084,16 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.volumetric_fog_inv_detail_spread = vfog_inv_detail_spread;
 	u.volumetric_fog_sky_affect = vfog_sky_affect;
 
+	RID cloud_shadow_rd = (cb->shadow_map.is_valid() && cb->shadow_params.inv_size > 0.0f) ? cb->shadow_map : default_white_rd;
+	u.shadow_map_bounds[0] = cb->shadow_params.center_xz.x;
+	u.shadow_map_bounds[1] = cb->shadow_params.center_xz.y;
+	u.shadow_map_bounds[2] = (cb->shadow_map.is_valid() && cb->shadow_params.inv_size > 0.0f) ? cb->shadow_params.inv_size : 0.0f;
+	u.shadow_map_bounds[3] = CLAMP(cd->shadow_strength, 0.0f, 1.0f);
+	u.god_rays_intensity = MAX(cd->god_rays_intensity, 0.0f);
+	u.god_rays_density = CLAMP(cd->god_rays_density, 0.0f, 4.0f);
+	u.god_rays_max_distance = MAX(cd->god_rays_max_distance, 500.0f);
+	u._pad_god_rays = 0.0f;
+
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID full_color = rb->get_internal_texture(0);
@@ -1182,10 +1197,12 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_from_slot] }));
 		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_to_slot] }));
 		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, vfog_rd }));
+		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, cloud_shadow_rd }));
+		RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
 
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5), 0);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
 		rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
 		rd->compute_list_end();
 	} else {
@@ -1208,10 +1225,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
 			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
 			RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
+			RD::Uniform u11(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ linear_clamp_sampler, cloud_shadow_rd }));
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11), 0);
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}
