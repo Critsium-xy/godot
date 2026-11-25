@@ -213,6 +213,7 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_BENT_NORMAL (1 << 11)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_SPEC_OCCLUSION (1 << 12)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_GI (1 << 13)
+#define SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER (1 << 14)
 #define CLUSTERED_RT_SHADOWS_SUPPORTED
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {

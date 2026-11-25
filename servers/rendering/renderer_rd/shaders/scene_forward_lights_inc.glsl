@@ -501,21 +501,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
 	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+		bool use_rt_shadow = false;
+		bool combine_raster_shadow = false;
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && omni_lights.data[idx].rt_shadow_index < 0x80000000u) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(omni_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(omni_lights.data[idx].rt_shadow_index);
+		use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && omni_lights.data[idx].rt_shadow_index < 0x80000000u;
+		combine_raster_shadow = use_rt_shadow && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER);
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
-		} else
-#endif
-		{
+		if (!use_rt_shadow || combine_raster_shadow) {
 			// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
@@ -642,6 +634,20 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
 		}
 		}
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (use_rt_shadow) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(omni_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(omni_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+		}
+#endif
 	}
 #endif
 
@@ -828,21 +834,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+		bool use_rt_shadow = false;
+		bool combine_raster_shadow = false;
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && spot_lights.data[idx].rt_shadow_index < 0x80000000u) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(spot_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(spot_lights.data[idx].rt_shadow_index);
+		use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && spot_lights.data[idx].rt_shadow_index < 0x80000000u;
+		combine_raster_shadow = use_rt_shadow && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER);
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
-		} else
-#endif
-		{
+		if (!use_rt_shadow || combine_raster_shadow) {
 			vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -913,6 +911,20 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
 		}
 		}
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (use_rt_shadow) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(spot_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(spot_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+		}
+#endif
 	}
 #endif // SHADOWS_DISABLED
 
@@ -1043,21 +1055,13 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifndef SHADOWS_DISABLED
 	// Area light shadow.
 	if (light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
+		bool use_rt_shadow = false;
+		bool combine_raster_shadow = false;
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
-		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && area_lights.data[idx].rt_shadow_index < 0x80000000u) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(area_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(area_lights.data[idx].rt_shadow_index);
+		use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && area_lights.data[idx].rt_shadow_index < 0x80000000u;
+		combine_raster_shadow = use_rt_shadow && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER);
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
-		} else
-#endif
-		{
+		if (!use_rt_shadow || combine_raster_shadow) {
 			// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = area_lights.data[idx].atlas_rect;
@@ -1171,6 +1175,20 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, area_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, vec2(0), depth, taa_frame_count), half(area_lights.data[idx].shadow_opacity));
 		}
 		}
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+		if (use_rt_shadow) {
+#ifdef USE_MULTIVIEW
+			float rt_layer = float(area_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
+#else
+			float rt_layer = float(area_lights.data[idx].rt_shadow_index);
+#endif
+			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
+			vec3 rt_effective = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
+			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+			shadow *= half(rt_scalar);
+			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+		}
+#endif
 	}
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;

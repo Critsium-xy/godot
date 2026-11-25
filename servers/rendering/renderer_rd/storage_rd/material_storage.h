@@ -574,6 +574,8 @@ public:
 		bool albedo_from_vertex_color = false;
 		bool vertex_color_is_srgb = false;
 		bool emission_multiply = false;
+		bool uses_vertex_displacement = false;
+		bool uses_skip_vertex_transform = false;
 		uint64_t rt_version = 0;
 	};
 

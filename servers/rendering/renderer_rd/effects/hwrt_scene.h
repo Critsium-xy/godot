@@ -126,6 +126,7 @@ public:
 		uint32_t culled_small_instances = 0;
 		uint32_t culled_distance_instances = 0;
 		uint32_t frozen_dynamic_instances = 0;
+		uint32_t vertex_displaced_shadow_casters = 0;
 		uint64_t lod0_triangles = 0;
 		uint64_t actual_triangles = 0;
 	};
@@ -257,6 +258,7 @@ public:
 	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }
 	RID get_scene_uniform_set(RID p_shader, uint32_t p_set) const;
 	const SceneStats &get_last_stats() const { return last_stats; }
+	bool has_vertex_displaced_shadow_casters() const { return last_stats.vertex_displaced_shadow_casters > 0; }
 	RID render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_projection, const Transform3D &p_cam_transform, uint32_t p_mode, float p_max_distance);
 
 	void clear();

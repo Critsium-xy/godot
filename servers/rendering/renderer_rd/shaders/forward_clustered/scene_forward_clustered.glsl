@@ -2470,11 +2470,13 @@ void fragment_shader(in SceneData scene_data) {
 				float shadow = 1.0;
 
 				bool use_rt_shadow = false;
+				bool combine_raster_shadow = false;
 #ifndef USE_VERTEX_LIGHTING
 				use_rt_shadow = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index < 0x80000000u;
+				combine_raster_shadow = use_rt_shadow && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER);
 #endif
 
-				if (directional_lights.data[i].shadow_opacity > 0.001 && !use_rt_shadow) {
+				if (directional_lights.data[i].shadow_opacity > 0.001 && (!use_rt_shadow || combine_raster_shadow)) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));

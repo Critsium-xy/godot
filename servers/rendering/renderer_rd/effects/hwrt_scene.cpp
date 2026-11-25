@@ -660,7 +660,13 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			r_refl_mask = 0;
 			r_ao_mask = 0;
 			if (instance_casts_shadows) {
-				if (mat_rt.is_transparent) {
+				if (mat_rt.uses_vertex_displacement) {
+					// Shaders that displace VERTEX on the GPU (e.g. Terrain3D clipmaps, waving grass/foliage,
+					// custom displacement) do not match their static mesh BLAS. Exclude them from the RT shadow
+					// TLAS so their undisplaced base mesh never casts ghost shadows; they are rendered accurately
+					// via the filtered raster shadow pass and combined with RT shadows in the Forward+ shader.
+					last_stats.vertex_displaced_shadow_casters++;
+				} else if (mat_rt.is_transparent) {
 					if (p_include_translucent_from_visible) {
 						r_shadow_mask |= MASK_TRANSLUCENT_SHADOW;
 					}
@@ -668,11 +674,16 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 					r_shadow_mask |= MASK_OPAQUE_SHADOW;
 				}
 			}
-			if (p_include_reflections && p_allow_refl_proxy) {
-				r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
-			}
-			if (p_include_ao && !mat_rt.is_transparent) {
-				r_ao_mask |= MASK_OPAQUE_AO;
+			// Clipmap/custom-transform shaders (e.g. Terrain3D using skip_vertex_transform) keep all raw
+			// vertices on a flat y=0 plane; exclude them from AO/reflections/GI too so they never inject
+			// a ghost plane into secondary rays.
+			if (!mat_rt.uses_skip_vertex_transform) {
+				if (p_include_reflections && p_allow_refl_proxy) {
+					r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
+				}
+				if (p_include_ao && !mat_rt.is_transparent) {
+					r_ao_mask |= MASK_OPAQUE_AO;
+				}
 			}
 		};
 

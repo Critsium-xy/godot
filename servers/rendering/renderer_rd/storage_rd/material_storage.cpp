@@ -3087,6 +3087,8 @@ bool MaterialStorage::material_get_rt_data(RID p_material, MaterialRTData &r_dat
 			r_data.is_transparent = sd_clustered->uses_alpha_pass();
 			r_data.is_alpha_scissor = sd_clustered->uses_alpha_clip && !r_data.is_transparent;
 			r_data.is_double_sided = (sd_clustered->cull_mode == RSE::CULL_MODE_DISABLED);
+			r_data.uses_vertex_displacement = sd_clustered->uses_vertex;
+			r_data.uses_skip_vertex_transform = sd_clustered->code.contains("skip_vertex_transform");
 			r_data.albedo_from_vertex_color = sd_clustered->code.contains("albedo_tex *= COLOR");
 			r_data.vertex_color_is_srgb = sd_clustered->code.contains("Vertex Color is sRGB");
 			if (!sd_clustered->code.contains("EMISSION")) {

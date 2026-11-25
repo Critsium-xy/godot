@@ -179,6 +179,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_shadows.history_valid = false;
 	ss_effects_data.rt_shadows.warmup_frames = 0;
 	ss_effects_data.rt_shadows_active = false;
+	ss_effects_data.rt_shadows_combine_raster = false;
 	ss_effects_data.rt_reflections.history_valid = false;
 	ss_effects_data.rt_reflections.warmup_frames = 0;
 	ss_effects_data.rt_reflections_active = false;
@@ -979,6 +980,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			if (p_opaque_render_buffers) {
 				if (rb_data->ss_effects_data.rt_shadows_active && rd->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS)) {
 					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS;
+					if (rb_data->ss_effects_data.rt_shadows_combine_raster) {
+						scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_RT_SHADOWS_COMBINE_RASTER;
+					}
 				}
 				if (rb_data->ss_effects_data.rt_reflections_active && rd->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS)) {
 					scene_state.ubo.ss_effects_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS;
@@ -1165,7 +1169,7 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
-void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_hddagi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_alpha_only) {
+void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_hddagi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_alpha_only, bool p_shadow_displaced_only) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 	if (p_render_list == RENDER_LIST_OPAQUE) {
@@ -1505,7 +1509,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				}
 			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
-					rl->add_element(surf);
+					if (!p_shadow_displaced_only || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_VERTEX_DISPLACEMENT) || (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES)) {
+						rl->add_element(surf);
+					}
 				}
 			} else if (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
 				if (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
@@ -1988,6 +1994,45 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	p_render_data->contact_shadows.clear();
 
 	float lod_distance_multiplier = p_render_data->scene_data->cam_projection.get_lod_multiplier();
+#ifdef RAYTRACING_ENABLED
+	// Identify lights that will use RT shadows this frame so their raster shadow passes
+	// only render GPU vertex-displaced casters (e.g. Terrain3D, animated grass/foliage) and
+	// shadow-casting particles, skipping all static/skinned meshes already in the RT TLAS.
+	HashSet<RID> rt_shadow_base_lights;
+	bool rendered_displaced_raster_shadow = false;
+	if (p_use_rt_shadows && p_depth_pre_pass_completed && rb_data.is_valid() && hwrt_scene != nullptr && rt_shadows_effect != nullptr && rt_shadows_effect->is_initialized() && p_render_data->lights != nullptr && p_render_data->reflection_probe.is_null()) {
+		const uint32_t max_rt_lights = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_lights"), 1, (int)RendererRD::RTShadowsEffect::MAX_RT_SHADOW_LIGHTS);
+		const bool rt_default_all = GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/default_mode") == 1;
+		LocalVector<RID> dir_rt_bases;
+		LocalVector<RID> pos_rt_bases;
+		const PagedArray<RID> &lights_arr = *p_render_data->lights;
+		for (uint32_t li_idx = 0; li_idx < lights_arr.size(); li_idx++) {
+			RID base = light_storage->light_instance_get_base_light(lights_arr[li_idx]);
+			if (!base.is_valid() || !light_storage->light_has_shadow(base)) {
+				continue;
+			}
+			const RSE::LightRayTracedShadowMode rt_mode = light_storage->light_get_raytraced_shadow_mode(base);
+			if (!(rt_mode == RSE::LIGHT_RT_SHADOW_ENABLED || (rt_mode == RSE::LIGHT_RT_SHADOW_AUTO && rt_default_all))) {
+				continue;
+			}
+			if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
+				dir_rt_bases.push_back(base);
+			} else {
+				pos_rt_bases.push_back(base);
+			}
+		}
+		for (uint32_t i = 0; i < dir_rt_bases.size() && rt_shadow_base_lights.size() < max_rt_lights; i++) {
+			rt_shadow_base_lights.insert(dir_rt_bases[i]);
+		}
+		// Only filter positional light shadow passes when all eligible positional lights fit within max_rt_lights
+		// (when over budget, LightStorage prioritizes nearest lights, so leaving positional passes unfiltered is safe).
+		if (dir_rt_bases.size() + pos_rt_bases.size() <= max_rt_lights) {
+			for (uint32_t i = 0; i < pos_rt_bases.size(); i++) {
+				rt_shadow_base_lights.insert(pos_rt_bases[i]);
+			}
+		}
+	}
+#endif
 	{
 		for (int i = 0; i < p_render_data->render_shadow_count; i++) {
 			RID li = p_render_data->render_shadows[i].light;
@@ -2015,7 +2060,13 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			RENDER_TIMESTAMP("Render OmniLight Shadows");
 			// Cube shadows are rendered in their own way.
 			for (const int &index : p_render_data->cube_shadows) {
+#ifdef RAYTRACING_ENABLED
+				RID base = light_storage->light_instance_get_base_light(p_render_data->render_shadows[index].light);
+				const bool displaced_only = rt_shadow_base_lights.has(base);
+				_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, p_render_data->render_shadows[index].pass, p_render_data->render_shadows[index].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform, displaced_only, displaced_only ? &rendered_displaced_raster_shadow : nullptr);
+#else
 				_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, p_render_data->render_shadows[index].pass, p_render_data->render_shadows[index].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+#endif
 			}
 		}
 
@@ -2046,11 +2097,25 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+			const int sidx = p_render_data->directional_shadows[i];
+#ifdef RAYTRACING_ENABLED
+			RID base = light_storage->light_instance_get_base_light(p_render_data->render_shadows[sidx].light);
+			const bool displaced_only = rt_shadow_base_lights.has(base);
+			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform, displaced_only, displaced_only ? &rendered_displaced_raster_shadow : nullptr);
+#else
+			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+#endif
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->shadows[i]].pass, p_render_data->render_shadows[p_render_data->shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+			const int sidx = p_render_data->shadows[i];
+#ifdef RAYTRACING_ENABLED
+			RID base = light_storage->light_instance_get_base_light(p_render_data->render_shadows[sidx].light);
+			const bool displaced_only = rt_shadow_base_lights.has(base);
+			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform, displaced_only, displaced_only ? &rendered_displaced_raster_shadow : nullptr);
+#else
+			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+#endif
 		}
 
 		_render_shadow_process();
@@ -2194,6 +2259,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	const bool prev_rt_gi_active = rb_data.is_valid() ? rb_data->ss_effects_data.rt_gi_active : false;
 	if (rb_data.is_valid()) {
 		rb_data->ss_effects_data.rt_shadows_active = false;
+		rb_data->ss_effects_data.rt_shadows_combine_raster = false;
 		rb_data->ss_effects_data.rt_reflections_active = false;
 		rb_data->ss_effects_data.rt_reflections_transparent_active = false;
 		rb_data->ss_effects_data.rt_ao_active = false;
@@ -2354,6 +2420,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 				RENDER_TIMESTAMP("Ray Traced Shadows");
 				rt_shadows_effect->render(rb, rb_data->ss_effects_data.rt_shadows, *hwrt_scene, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, rt_shadow_lights, rt_settings, p_render_data->scene_data->taa_jitter, p_render_data->scene_data->flip_y);
 				rb_data->ss_effects_data.rt_shadows_active = rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_RT_SHADOWS);
+				rb_data->ss_effects_data.rt_shadows_combine_raster = rb_data->ss_effects_data.rt_shadows_active && (rendered_displaced_raster_shadow || hwrt_scene->has_vertex_displaced_shadow_casters());
 			}
 
 			if (run_rt_reflections || run_rt_gi) {
@@ -4299,7 +4366,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 	}
 }
 
-void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform) {
+void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, bool p_displaced_only, bool *r_rendered_any) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	ERR_FAIL_COND(!light_storage->owns_light_instance(p_light));
@@ -4468,7 +4535,7 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 	if (render_cubemap) {
 		//rendering to cubemap
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2(), false, true, true, true, p_render_info, p_viewport_size, p_main_cam_transform);
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, false, false, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, Rect2(), false, true, true, true, p_render_info, p_viewport_size, p_main_cam_transform, p_displaced_only, r_rendered_any);
 		if (finalize_cubemap) {
 			_render_shadow_process();
 			_render_shadow_end();
@@ -4486,7 +4553,7 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 
 	} else {
 		//render shadow
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_viewport_size, p_main_cam_transform);
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_viewport_size, p_main_cam_transform, p_displaced_only, r_rendered_any);
 	}
 }
 
@@ -4500,7 +4567,7 @@ void RenderForwardClustered::_render_shadow_begin() {
 	// because _fill_instance_data will do that if it detects p_offset == 0u.
 }
 
-void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform) {
+void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Size2i &p_viewport_size, const Transform3D &p_main_cam_transform, bool p_displaced_only, bool *r_rendered_any) {
 	SceneState::ShadowPass shadow_pass;
 
 	RenderSceneDataRD scene_data;
@@ -4541,8 +4608,11 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	PassMode pass_mode = p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW;
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
-	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
+	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true, false, p_displaced_only);
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
+	if (r_rendered_any && render_list_size > 0) {
+		*r_rendered_any = true;
+	}
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
 
@@ -6068,6 +6138,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 
 	if (p_material->shader_data->uses_transparent_ssr_pass()) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_TRANSPARENT_SSR;
+	}
+
+	if (p_material->shader_data->uses_vertex) {
+		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_VERTEX_DISPLACEMENT;
 	}
 
 	// Raster-side pass classification.
