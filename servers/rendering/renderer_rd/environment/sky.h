@@ -278,6 +278,8 @@ public:
 
 		RSE::SkyMode mode = RSE::SKY_MODE_AUTOMATIC;
 		RSE::SkyMode internal_mode = RSE::SKY_MODE_INCREMENTAL; // When using SKY_MODE_AUTOMATIC, this is the mode used internally.
+		uint64_t last_cloud_version = 0;
+		uint32_t cloud_refresh_counter = 0;
 
 		ReflectionData reflection;
 		bool dirty = false;

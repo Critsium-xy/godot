@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
+#include "servers/rendering/renderer_rd/environment/volumetric_clouds.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -1213,6 +1214,32 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		}
 	}
 
+	// Keep sky radiance octmap synchronized with VolumetricCloud changes & wind drift (for IBL / SSR / RT reflections / RTGI).
+	if (sky && p_render_data->reflection_probe.is_null() && VolumetricCloudsRD::get_singleton()) {
+		RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment);
+		bool cloud_active = VolumetricCloudsRD::get_singleton()->is_cloud_active(cloud_rid);
+		uint64_t cloud_ver = 0;
+		bool cloud_moving = false;
+		if (cloud_active) {
+			const VolumetricCloudsRD::CloudData *cd = VolumetricCloudsRD::get_singleton()->get_cloud_data(cloud_rid);
+			if (cd) {
+				cloud_ver = cd->version;
+				cloud_moving = cd->wind_speed > 0.01f;
+			}
+		}
+		if (cloud_ver != sky->last_cloud_version) {
+			sky->last_cloud_version = cloud_ver;
+			sky->cloud_refresh_counter = 0;
+			sky->reflection.dirty = true;
+		} else if (cloud_active && cloud_moving) {
+			sky->cloud_refresh_counter++;
+			if (sky->cloud_refresh_counter >= 16) {
+				sky->cloud_refresh_counter = 0;
+				sky->reflection.dirty = true;
+			}
+		}
+	}
+
 	// Setup fog variables.
 	sky_scene_state.ubo.volumetric_fog_enabled = false;
 	if (p_render_data->render_buffers->has_custom_data(RB_SCOPE_FOG)) {
@@ -1377,6 +1404,66 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		RD::get_singleton()->draw_list_end();
 
 		RD::get_singleton()->draw_command_end_label();
+
+		// Inject volumetric clouds into the sky radiance octmap before mipmap/roughness filtering
+		// so IBL, water/SSR, RT Reflections, and RTGI automatically reflect the clouds.
+		if (texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && VolumetricCloudsRD::get_singleton()) {
+			RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_env);
+			if (VolumetricCloudsRD::get_singleton()->is_cloud_active(cloud_rid) && sky->reflection.layers.size() > 0 && sky->reflection.layers[0].mipmaps.size() > 0) {
+				Vector3 p_dir = Vector3(0.0f, 0.707f, 0.707f);
+				Color p_col = Color(1.0f, 0.96f, 0.90f);
+				float p_energy = 1.0f;
+				float p_score = -1.0f;
+
+				Vector3 s_dir = Vector3(0.0f, -1.0f, 0.0f);
+				Color s_col = Color(0.0f, 0.0f, 0.0f);
+				float s_energy = 0.0f;
+				float s_score = -1.0f;
+
+				for (uint32_t i = 0; i < sky_scene_state.last_frame_directional_light_count; i++) {
+					const SkyDirectionalLightData &dl = sky_scene_state.last_frame_directional_lights[i];
+					if (!dl.enabled) {
+						continue;
+					}
+					Vector3 d = Vector3(dl.direction[0], dl.direction[1], dl.direction[2]).normalized();
+					Color c = Color(dl.color[0], dl.color[1], dl.color[2]);
+					float e = dl.energy;
+					float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
+					float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
+					float sc = e * up * lum;
+					if (sc > p_score) {
+						s_dir = p_dir;
+						s_col = p_col;
+						s_energy = p_energy;
+						s_score = p_score;
+						p_dir = d;
+						p_col = c;
+						p_energy = e;
+						p_score = sc;
+					} else if (sc > s_score) {
+						s_dir = d;
+						s_col = c;
+						s_energy = e;
+						s_score = sc;
+					}
+				}
+
+				VolumetricCloudsRD::get_singleton()->composite_to_sky_octmap(
+						sky->reflection.layers[0].mipmaps[0].view,
+						sky->reflection.layers[0].mipmaps[0].size,
+						1.0f - sky->uv_border_size * 2.0f,
+						p_luminance_multiplier * p_brightness_multiplier,
+						cloud_rid,
+						p_global_pos,
+						p_time,
+						p_dir,
+						p_col,
+						p_energy,
+						s_dir,
+						s_col,
+						s_energy);
+			}
+		}
 
 		if (sky_mode == RSE::SKY_MODE_REALTIME) {
 			sky->reflection.create_reflection_fast_filter(sky_use_octmap_array);

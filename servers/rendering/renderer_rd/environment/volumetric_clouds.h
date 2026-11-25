@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_raymarch.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_shadow.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_baked.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_octmap.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_temporal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -312,6 +313,10 @@ private:
 	RID shadow_shader_version;
 	RID shadow_pipeline;
 
+	VolumetricCloudSkyOctmapShaderRD sky_octmap_shader;
+	RID sky_octmap_shader_version;
+	RID sky_octmap_pipeline;
+
 	RID ubo;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
@@ -344,6 +349,21 @@ public:
 
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+
+	void composite_to_sky_octmap(
+			RID p_octmap_view,
+			const Size2i &p_octmap_size,
+			float p_border_size_y,
+			float p_exposure_scale,
+			RID p_cloud_rid,
+			const Vector3 &p_cam_pos,
+			double p_time,
+			const Vector3 &p_primary_dir,
+			const Color &p_primary_color,
+			float p_primary_energy,
+			const Vector3 &p_secondary_dir,
+			const Color &p_secondary_color,
+			float p_secondary_energy);
 
 	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time);
 
