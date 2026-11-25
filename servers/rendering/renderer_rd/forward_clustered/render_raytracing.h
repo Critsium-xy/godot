@@ -173,6 +173,15 @@ enum {
 	RT_MAT_ROUGH_CH_SHIFT = 8u,
 	RT_MAT_METAL_CH_SHIFT = 11u,
 	RT_MAT_FLAG_VERTEX_COLOR_SRGB = 1u << 14,
+	RT_MAT_FLAG_TRANSPARENT = 1u << 15,
+};
+
+// TLAS instance mask bits (8-bit):
+//   0x01: Opaque / alpha-scissor / procedural geometry traced by PT primary, bounce, and shadow rays.
+//   0x02: Translucent shadow-casting geometry queried only by PT volumetric fog colored shadows.
+enum {
+	RT_INSTANCE_MASK_OPAQUE = 0x01u,
+	RT_INSTANCE_MASK_TRANSLUCENT_SHADOW = 0x02u,
 };
 
 // Index format for RT geometry (matches GLSL fetch_indices).
@@ -209,6 +218,7 @@ struct RTSurfaceData {
 	RT_GeometryData geometry = {};
 	Transform3D aabb_transform;
 	bool is_compressed = false;
+	bool owns_blas = true; // False when borrowed from MeshStorage's shared static BLAS cache.
 	uint64_t blas_size = 0;
 };
 
@@ -481,7 +491,8 @@ public:
 
 	void cleanup_caches();
 
-	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags);
+	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_include_translucent_shadows = false);
+	bool get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, const BindlessBlock *&r_bindless) const;
 	uint32_t gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights, uint32_t *r_area_light_count = nullptr);
 	RID update_uniform_set(RTViewportState *p_state, const RenderDataRD *p_render_data, uint32_t p_rt_flags, uint32_t p_scene_ubo_index = 0);
 

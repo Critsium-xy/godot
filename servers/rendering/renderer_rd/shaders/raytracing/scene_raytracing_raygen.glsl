@@ -104,7 +104,7 @@ void main() {
 
 #ifdef USE_SER
 			hitObjectEXT hitObject;
-			hitObjectTraceRayEXT(hitObject, tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
+			hitObjectTraceRayEXT(hitObject, tlas, RT_RAY_FLAGS, 0x01, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
 
 			// Reorder with a coherence hint that has 8 bits
 			uint hint = 0;
@@ -116,7 +116,7 @@ void main() {
 
 			hitObjectExecuteShaderEXT(hitObject, 0);
 #else
-			traceRayEXT(tlas, RT_RAY_FLAGS, 0xFF, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
+			traceRayEXT(tlas, RT_RAY_FLAGS, 0x01, 0, 0, 0, ray_origin, ray_t_min, ray_dir, ray_t_max, 0);
 #endif
 
 			ps = path_unpack(payload);

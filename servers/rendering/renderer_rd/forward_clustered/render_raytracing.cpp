@@ -327,7 +327,7 @@ void RenderRaytracing::cleanup_caches() {
 			for (uint32_t j = 0; j < RT_CACHE_CHUNK_SIZE; j++) {
 				RTCacheEntry *entry = &surface_chunks[i][j];
 				if (entry->ptr) {
-					if (entry->ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(entry->ptr->blas)) {
+					if (entry->ptr->owns_blas && entry->ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(entry->ptr->blas)) {
 						rd->free_rid(entry->ptr->blas);
 					}
 					memdelete(entry->ptr);
@@ -623,6 +623,14 @@ void RenderRaytracing::prepare_frame() {
 // Surface processing
 // ---------------------------------------------------------------------------
 
+static void _fill_surface_geometry_data(
+		void *p_mesh_surface,
+		bool p_force_uncompressed,
+		RTSurfaceData *r_surf_data,
+		RID *r_vertex_buffer = nullptr,
+		RID *r_attribute_buffer = nullptr,
+		RID *r_index_buffer = nullptr);
+
 RTSurfaceData *RenderRaytracing::process_surface(
 		const void *p_surf,
 		void *p_mesh_surface,
@@ -651,7 +659,7 @@ RTSurfaceData *RenderRaytracing::process_surface(
 			entry->cached_rid_version != mesh_version ||
 			entry->cached_counter != p_surface_invalidation_counter;
 
-	if (!needs_refresh && entry->ptr->blas.is_valid()) {
+	if (!needs_refresh && entry->ptr->blas.is_valid() && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
 		cache_hits++;
 		entry->last_used_frame = current_frame;
 		return entry->ptr;
@@ -659,21 +667,40 @@ RTSurfaceData *RenderRaytracing::process_surface(
 
 	cache_misses++;
 
-	// Allocate or reuse entry
+	// Allocate or reuse entry. Static BLASes are owned by MeshStorage's shared cache
+	// (owns_blas == false) so HWRTScene and RenderRaytracing share the exact same BLAS RID.
 	if (!entry->ptr) {
 		entry->ptr = memnew(RTSurfaceData);
-	} else if (entry->ptr->blas.is_valid()) {
+	} else if (entry->ptr->owns_blas && entry->ptr->blas.is_valid()) {
 		if (entry->cached_rid_version == mesh_version && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
-			// Same mesh, surface data changed: BLAS is still live, free explicitly.
 			RD::get_singleton()->free_rid(entry->ptr->blas);
 		}
-		// Version mismatch or already cascade-freed by RD (e.g. mesh_clear).
 		entry->ptr->blas = RID();
 	}
 
 	RTSurfaceData *surf_data = entry->ptr;
+	surf_data->blas = RID();
+	surf_data->owns_blas = false;
 
-	_populate_surface_blas(p_mesh_surface, RID(), false, false, false, cache_key, surf_data, r_dirty_blas_list);
+	RID vertex_buffer, attribute_buffer, index_buffer;
+	_fill_surface_geometry_data(p_mesh_surface, false, surf_data, &vertex_buffer, &attribute_buffer, &index_buffer);
+	RD *rd = RD::get_singleton();
+	RT_GeometryData &geom = surf_data->geometry;
+	if (vertex_buffer.is_valid()) {
+		geom.vertex_buffer_address = rd->buffer_get_device_address(vertex_buffer);
+	}
+	if (attribute_buffer.is_valid()) {
+		geom.attribute_buffer_address = rd->buffer_get_device_address(attribute_buffer);
+	}
+	if (index_buffer.is_valid() && geom.index_format != RT_INDEX_FORMAT_NONE) {
+		geom.index_buffer_address = rd->buffer_get_device_address(index_buffer);
+	}
+
+	bool needs_build = false;
+	surf_data->blas = mesh_storage->mesh_surface_get_or_create_blas(p_mesh_surface, 0, needs_build, &surf_data->blas_size);
+	if (surf_data->blas.is_valid() && needs_build) {
+		r_dirty_blas_list.push_back(surf_data->blas);
+	}
 
 	surf->cached_final_transform_valid = false;
 
@@ -842,9 +869,9 @@ static void _fill_surface_geometry_data(
 		void *p_mesh_surface,
 		bool p_force_uncompressed,
 		RTSurfaceData *r_surf_data,
-		RID *r_vertex_buffer = nullptr,
-		RID *r_attribute_buffer = nullptr,
-		RID *r_index_buffer = nullptr) {
+		RID *r_vertex_buffer,
+		RID *r_attribute_buffer,
+		RID *r_index_buffer) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 	uint64_t surface_format = mesh_storage->mesh_surface_get_format(p_mesh_surface);
@@ -2436,7 +2463,7 @@ _FORCE_INLINE_ static uint32_t _rt_indices_to_primitives(RSE::PrimitiveType p_pr
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
 
-RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags) {
+RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_include_translucent_shadows) {
 	if (!p_render_data || !p_render_data->rt_instances) {
 		return nullptr;
 	}
@@ -2575,7 +2602,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				uint32_t inst_flags = RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT |
 						RD::ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT;
 				instance_flags.push_back(inst_flags);
-				instance_masks.push_back(0xFF);
+				instance_masks.push_back(RT_INSTANCE_MASK_OPAQUE);
 			}
 			continue;
 		}
@@ -2689,8 +2716,12 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 		const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
 		bool instance_static = inst->transform_status == RenderForwardClustered::GeometryInstanceForwardClustered::TransformStatus::NONE;
 		while (surf) {
-			// Skip surfaces routed to the raster alpha overlay
-			if (surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) {
+			// Skip surfaces routed to the raster alpha overlay unless PT volumetric fog
+			// colored translucent shadows are active and this surface casts shadows.
+			const bool is_alpha_pass = (surf->rt_pass_flags & RenderForwardClustered::GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) != 0;
+			const bool is_translucent_shadow = is_alpha_pass && p_include_translucent_shadows &&
+					surf->shader != nullptr && surf->shader->casts_shadows();
+			if (is_alpha_pass && !is_translucent_shadow) {
 				surf = surf->next;
 				continue;
 			}
@@ -2797,7 +2828,11 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 #endif
 
 			sbt_offsets.push_back(mat_data->rt_sbt_offset);
-			material_data.push_back(mat_data->data);
+			RT_MaterialData inst_mat_data = mat_data->data;
+			if (is_translucent_shadow) {
+				inst_mat_data.flags |= RT_MAT_FLAG_TRANSPARENT;
+			}
+			material_data.push_back(inst_mat_data);
 
 			// Determine per-instance TLAS flags from material properties.
 			uint32_t inst_flags = 0;
@@ -2818,7 +2853,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				inst_flags |= RD::ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FLIP_FACING_BIT;
 			}
 
-			if (mat_data->rt_sbt_offset > 0) {
+			if (is_translucent_shadow) {
+				// Translucent volumetric fog shadow casters must run candidate evaluation (no FORCE_OPAQUE).
+			} else if (mat_data->rt_sbt_offset > 0) {
 				// Custom shader: enable any-hit if it uses alpha clip or has a hint_albedo texture.
 				const SceneShaderRaytracing::CustomShaderEntry *cse =
 						rt_shader_singleton->get_custom_shader_entry(mat_data->rt_sbt_offset);
@@ -2833,7 +2870,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 			}
 			instance_flags.push_back(inst_flags);
-			instance_masks.push_back(0xFF);
+			instance_masks.push_back(is_translucent_shadow ? RT_INSTANCE_MASK_TRANSLUCENT_SHADOW : RT_INSTANCE_MASK_OPAQUE);
 
 			surf = surf->next;
 		}
@@ -2870,7 +2907,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				motion_indices.push_back(-1);
 			}
 			instance_flags.push_back(pending.inst_flags);
-			instance_masks.push_back(0xFF);
+			instance_masks.push_back(RT_INSTANCE_MASK_OPAQUE);
 #ifdef TOOLS_ENABLED
 			if (collect_render_info) {
 				tlas_instance_count++;
@@ -2941,7 +2978,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				}
 
 				instance_flags.push_back(pending.inst_flags);
-				instance_masks.push_back(0xFF);
+				instance_masks.push_back(RT_INSTANCE_MASK_OPAQUE);
 			}
 
 #ifdef TOOLS_ENABLED
@@ -2980,6 +3017,24 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	finalize_buffers(state);
 
 	return state;
+}
+
+bool RenderRaytracing::get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, const BindlessBlock *&r_bindless) const {
+	r_tlas = RID();
+	r_geometry_buffer = RID();
+	r_material_buffer = RID();
+	r_bindless = nullptr;
+	if (!p_state || !p_state->tlas.is_valid() || !p_state->geometry_buffer.is_valid() || !p_state->material_buffer.is_valid()) {
+		return false;
+	}
+	if (!bindless_block || !bindless_block->is_initialized() || bindless_block->get_texture_count() == 0) {
+		return false;
+	}
+	r_tlas = p_state->tlas;
+	r_geometry_buffer = p_state->geometry_buffer;
+	r_material_buffer = p_state->material_buffer;
+	r_bindless = bindless_block;
+	return true;
 }
 
 // ---------------------------------------------------------------------------

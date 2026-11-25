@@ -78,6 +78,7 @@ void BindlessBlock::begin_frame() {
 	}
 
 	needs_refinalize = true;
+	texture_version++;
 }
 
 uint32_t BindlessBlock::add_texture(RID p_texture) {
@@ -113,7 +114,24 @@ uint32_t BindlessBlock::add_texture(RID p_texture) {
 	}
 
 	texture_to_index[p_texture] = index;
+	texture_version++;
 	return index;
+}
+
+RID BindlessBlock::create_external_uniform_set(RID p_shader, uint32_t p_set_index) const {
+	if (!is_initialized() || textures.is_empty() || !p_shader.is_valid()) {
+		return RID();
+	}
+	Vector<RD::Uniform> uniforms;
+	RD::Uniform u;
+	u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+	u.binding = 0;
+	u.variable_count = true;
+	for (uint32_t i = 0; i < textures.size(); i++) {
+		u.append_id(textures[i]);
+	}
+	uniforms.push_back(u);
+	return rd->uniform_set_create(uniforms, p_shader, p_set_index);
 }
 
 void BindlessBlock::finalize(RID p_shader, uint32_t p_set_index) {

@@ -556,6 +556,17 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
 
+	// Free shared static BLASes before freeing the underlying vertex/index buffers.
+	if (!s.rt_blases.is_empty()) {
+		RD *rd = RD::get_singleton();
+		for (uint32_t i = 0; i < s.rt_blases.size(); i++) {
+			if (s.rt_blases[i].blas.is_valid() && rd && rd->acceleration_structure_is_valid(s.rt_blases[i].blas)) {
+				rd->free_rid(s.rt_blases[i].blas);
+			}
+		}
+		s.rt_blases.clear();
+	}
+
 	if (s.vertex_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
 	}
@@ -619,8 +630,11 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
 
-	// Invalidate RT cache for this surface.
+	// Invalidate RT cache and mark shared static BLASes for rebuild.
 	mesh->surfaces[p_surface]->rt_invalidation_counter++;
+	for (uint32_t i = 0; i < mesh->surfaces[p_surface]->rt_blases.size(); i++) {
+		mesh->surfaces[p_surface]->rt_blases[i].built = false;
+	}
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -667,8 +681,11 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
 
-	// Invalidate RT cache for this surface.
+	// Invalidate RT cache and mark shared static BLASes for rebuild.
 	mesh->surfaces[p_surface]->rt_invalidation_counter++;
+	for (uint32_t i = 0; i < mesh->surfaces[p_surface]->rt_blases.size(); i++) {
+		mesh->surfaces[p_surface]->rt_blases[i].built = false;
+	}
 }
 
 RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const {
@@ -778,6 +795,142 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 	r_data.attribute_stride = attrib_stride;
 
 	return true;
+}
+
+RID MeshStorage::mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod_index, bool &r_needs_build, uint64_t *r_size_bytes) {
+	r_needs_build = false;
+	if (r_size_bytes) {
+		*r_size_bytes = 0;
+	}
+	Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+	if (!s || s->primitive != RSE::PRIMITIVE_TRIANGLES || (s->format & RSE::ARRAY_FLAG_USE_2D_VERTICES) != 0 ||
+			!s->vertex_buffer.is_valid() || s->vertex_count == 0) {
+		return RID();
+	}
+
+	RID idx_buf = s->index_buffer;
+	uint32_t idx_count = s->index_count;
+	uint32_t effective_lod = 0;
+	if (p_lod_index > 0 && p_lod_index <= s->lod_count && s->lods[p_lod_index - 1].index_buffer.is_valid() && s->lods[p_lod_index - 1].index_count >= 3) {
+		idx_buf = s->lods[p_lod_index - 1].index_buffer;
+		idx_count = s->lods[p_lod_index - 1].index_count;
+		effective_lod = p_lod_index;
+	}
+
+	if (idx_buf.is_valid()) {
+		if (idx_count < 3 || (idx_count % 3) != 0) {
+			return RID();
+		}
+	} else {
+		if (s->vertex_count < 3 || (s->vertex_count % 3) != 0) {
+			return RID();
+		}
+	}
+
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_NULL_V(rd, RID());
+
+	int existing_idx = -1;
+	for (uint32_t i = 0; i < s->rt_blases.size(); i++) {
+		if (s->rt_blases[i].lod_index == effective_lod) {
+			existing_idx = (int)i;
+			break;
+		}
+	}
+
+	if (existing_idx >= 0) {
+		Mesh::Surface::RTBLASEntry &entry = s->rt_blases[existing_idx];
+		if (entry.vertex_buffer == s->vertex_buffer &&
+				entry.index_buffer == idx_buf &&
+				entry.vertex_count == s->vertex_count &&
+				entry.index_count == idx_count &&
+				entry.format == s->format &&
+				entry.blas.is_valid() &&
+				rd->acceleration_structure_is_valid(entry.blas)) {
+			if (!entry.built) {
+				entry.built = true;
+				r_needs_build = true;
+			}
+			if (r_size_bytes) {
+				*r_size_bytes = entry.size_bytes;
+			}
+			return entry.blas;
+		}
+		if (entry.blas.is_valid() && rd->acceleration_structure_is_valid(entry.blas)) {
+			rd->free_rid(entry.blas);
+		}
+		entry.blas = RID();
+		entry.built = false;
+	}
+
+	const bool compressed = (s->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
+	const uint32_t position_stride = compressed ? (sizeof(uint16_t) * 4) : (sizeof(float) * 3);
+
+	RD::AccelerationStructureGeometry as_geom;
+	as_geom.type = RD::AccelerationStructureGeometry::TYPE_TRIANGLES;
+	// Leave OPAQUE_BIT unset at BLAS level; TLAS instances control FORCE_OPAQUE per material.
+	as_geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
+	as_geom.geometry.triangles.vertex_buffer = s->vertex_buffer;
+	as_geom.geometry.triangles.vertex_offset = 0;
+	as_geom.geometry.triangles.vertex_stride = position_stride;
+	as_geom.geometry.triangles.vertex_count = s->vertex_count;
+	as_geom.geometry.triangles.vertex_format = compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	if (idx_buf.is_valid()) {
+		as_geom.geometry.triangles.index_buffer = idx_buf;
+		as_geom.geometry.triangles.index_offset = 0;
+		as_geom.geometry.triangles.index_count = idx_count;
+	}
+
+	RID blas = rd->blas_create({ &as_geom, 1 }, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	if (!blas.is_valid()) {
+		return RID();
+	}
+
+	Mesh::Surface::RTBLASEntry new_entry;
+	new_entry.blas = blas;
+	new_entry.vertex_buffer = s->vertex_buffer;
+	new_entry.index_buffer = idx_buf;
+	new_entry.vertex_count = s->vertex_count;
+	new_entry.index_count = idx_count;
+	new_entry.lod_index = effective_lod;
+	new_entry.format = s->format;
+	new_entry.size_bytes = 0;
+	new_entry.built = true;
+
+	if (existing_idx >= 0) {
+		s->rt_blases[existing_idx] = new_entry;
+	} else {
+		s->rt_blases.push_back(new_entry);
+	}
+
+	r_needs_build = true;
+	return blas;
+}
+
+RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_index, uint32_t p_lod_index, uint64_t *r_size_bytes) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	if (!mesh || p_surface_index >= mesh->surface_count) {
+		return RID();
+	}
+	bool needs_build = false;
+	RID blas = mesh_surface_get_or_create_blas(mesh->surfaces[p_surface_index], p_lod_index, needs_build, r_size_bytes);
+	if (!blas.is_valid()) {
+		return RID();
+	}
+	if (needs_build) {
+		Error err = RD::get_singleton()->blas_build(blas);
+		if (err != OK) {
+			Mesh::Surface *s = mesh->surfaces[p_surface_index];
+			for (uint32_t i = 0; i < s->rt_blases.size(); i++) {
+				if (s->rt_blases[i].blas == blas) {
+					s->rt_blases[i].built = false;
+					break;
+				}
+			}
+			return RID();
+		}
+	}
+	return blas;
 }
 
 bool MeshStorage::mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data, float p_proxy_lod_bias) const {

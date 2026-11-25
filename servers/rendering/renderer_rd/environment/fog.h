@@ -41,6 +41,7 @@
 
 #define RB_SCOPE_FOG SNAME("Fog")
 
+class BindlessBlock;
 class ClusterBuilderRD;
 
 namespace RendererRD {
@@ -148,6 +149,7 @@ private:
 			VOLUMETRIC_FOG_PROCESS_SHADER_COPY,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_RT,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI_RT,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT,
 			VOLUMETRIC_FOG_PROCESS_SHADER_MAX,
 		};
 
@@ -203,6 +205,8 @@ private:
 		RID process_shader_version;
 		PipelineDeferredRD process_pipelines[VOLUMETRIC_FOG_PROCESS_SHADER_MAX];
 		bool rt_shadows_supported = false;
+		RID pt_rt_bindless_set;
+		uint64_t pt_rt_bindless_version = 0;
 
 	} volumetric_fog;
 
@@ -382,6 +386,11 @@ public:
 		float ibl_exposure_normalization = 1.0f;
 		const HWRTScene *hwrt_scene = nullptr;
 		bool use_rt_shadows = false;
+		bool use_pt_rt_shadows = false;
+		RID pt_rt_tlas;
+		RID pt_rt_geometry_buffer;
+		RID pt_rt_material_buffer;
+		const BindlessBlock *pt_rt_bindless = nullptr;
 		bool rt_colored_translucent = false;
 		uint32_t rt_max_translucent_bounces = 8;
 	};

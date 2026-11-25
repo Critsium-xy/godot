@@ -46,6 +46,10 @@ public:
 
 	void finalize(RID p_shader, uint32_t p_set_index);
 
+	// Create a stage-compatible uniform set (e.g. compute) containing the current bindless textures.
+	RID create_external_uniform_set(RID p_shader, uint32_t p_set_index) const;
+	uint64_t get_texture_version() const { return texture_version; }
+
 	RID get_uniform_set() const { return uniform_set; }
 	uint32_t get_texture_count() const { return textures.size(); }
 	bool is_initialized() const { return rd != nullptr; }
@@ -62,5 +66,6 @@ private:
 	uint32_t free_indices_count = 0; // logical top to avoid resize of free_indices array
 	RID default_texture;
 	RID uniform_set;
+	uint64_t texture_version = 1;
 	bool needs_refinalize = false;
 };

@@ -563,7 +563,7 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 				// specular hit distance, whereas TerminateOnFirstHit stops at arbitrary BVH order.
 				rayQueryEXT spec_rq;
 				rayQueryInitializeEXT(spec_rq, tlas, RT_RAY_FLAGS,
-						0xFF, spec_origin, 0.001, spec_dir, 10000.0);
+						0x01, spec_origin, 0.001, spec_dir, 10000.0);
 				while (rayQueryProceedEXT(spec_rq)) {
 					if (rayQueryGetIntersectionTypeEXT(spec_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 						if (ray_query_alpha_test(

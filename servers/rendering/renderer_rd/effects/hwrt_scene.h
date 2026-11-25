@@ -131,26 +131,6 @@ public:
 	};
 
 private:
-	struct SurfaceBLASEntry {
-		RID blas;
-		RID vertex_buffer;
-		RID index_buffer;
-		uint32_t vertex_count = 0;
-		uint32_t index_count = 0;
-		uint32_t lod_index = 0;
-		uint64_t format = 0;
-	};
-
-	struct CachedMesh {
-		RID mesh_rid;
-		// Keyed by (uint64_t(surface_index) << 32) | uint64_t(lod_index) so LOD0 and Proxy LOD BLASes coexist cleanly.
-		HashMap<uint64_t, SurfaceBLASEntry> surfaces;
-		DependencyTracker dependency_tracker;
-		HWRTScene *owner = nullptr;
-	};
-
-	HashMap<RID, CachedMesh *> mesh_blas_cache;
-
 	static constexpr uint32_t DYNAMIC_BLAS_RING_SLOTS = 4;
 
 	struct DynamicSurfaceBLASEntry {
@@ -232,9 +212,6 @@ private:
 	HashMap<RID, int32_t> persistent_texture_map;
 	uint64_t texture_table_epoch = 1;
 	HashMap<RID, uint32_t> frame_material_map;
-
-	static void _mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker);
-	static void _mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker);
 
 	static _FORCE_INLINE_ uint64_t _make_surface_lod_key(uint32_t p_surface_index, uint32_t p_lod_index) {
 		return (uint64_t(p_surface_index) << 32) | uint64_t(p_lod_index);

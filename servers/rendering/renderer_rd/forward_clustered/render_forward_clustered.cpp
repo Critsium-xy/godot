@@ -1633,7 +1633,7 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 ////////////////////////////////////////////////////////////////////////////////
 // FOG SHADER
 
-void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces) {
+void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces, bool p_use_pt_rt_shadows, RID p_pt_rt_tlas, RID p_pt_rt_geometry_buffer, RID p_pt_rt_material_buffer, const BindlessBlock *p_pt_rt_bindless) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
 	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -1704,7 +1704,12 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.gi = &gi;
 		settings.ibl_exposure_normalization = p_ibl_exposure_normalization;
 		settings.hwrt_scene = hwrt_scene;
-		settings.use_rt_shadows = p_use_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
+		settings.use_rt_shadows = p_use_rt_shadows && !p_use_pt_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
+		settings.use_pt_rt_shadows = p_use_pt_rt_shadows && p_pt_rt_tlas.is_valid();
+		settings.pt_rt_tlas = p_pt_rt_tlas;
+		settings.pt_rt_geometry_buffer = p_pt_rt_geometry_buffer;
+		settings.pt_rt_material_buffer = p_pt_rt_material_buffer;
+		settings.pt_rt_bindless = p_pt_rt_bindless;
 		settings.rt_colored_translucent = p_rt_colored_translucent;
 		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
 

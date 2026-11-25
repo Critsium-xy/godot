@@ -51,148 +51,12 @@ bool HWRTScene::is_supported() {
 			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= (MAX_BINDLESS_TEXTURES + 32);
 }
 
-void HWRTScene::_mesh_dependency_changed(Dependency::DependencyChangedNotification p_notification, DependencyTracker *p_tracker) {
-	if (p_notification != Dependency::DEPENDENCY_CHANGED_MESH) {
-		return;
-	}
-	CachedMesh *cached = static_cast<CachedMesh *>(p_tracker->userdata);
-	if (!cached || !cached->owner) {
-		return;
-	}
-
-	RD *rd = RD::get_singleton();
-	MeshStorage *mesh_storage = MeshStorage::get_singleton();
-	if (!mesh_storage) {
-		if (rd) {
-			for (const KeyValue<uint64_t, SurfaceBLASEntry> &E : cached->surfaces) {
-				if (E.value.blas.is_valid() && rd->acceleration_structure_is_valid(E.value.blas)) {
-					rd->free_rid(E.value.blas);
-				}
-			}
-		}
-		cached->surfaces.clear();
-		return;
-	}
-
-	LocalVector<uint64_t> stale_surfaces;
-	for (const KeyValue<uint64_t, SurfaceBLASEntry> &E : cached->surfaces) {
-		uint32_t surf_idx = uint32_t(E.key >> 32);
-		MeshStorage::MeshSurfaceRTData rt_data;
-		if (!mesh_storage->mesh_get_surface_rt_data(cached->mesh_rid, surf_idx, rt_data) ||
-				rt_data.vertex_buffer != E.value.vertex_buffer ||
-				rt_data.vertex_count != E.value.vertex_count ||
-				rt_data.format != E.value.format ||
-				(E.value.lod_index == 0 && (rt_data.index_buffer != E.value.index_buffer || rt_data.index_count != E.value.index_count))) {
-			// If surface indices shifted (e.g. mesh_surface_remove), vertex_buffer may still be alive;
-			// explicitly free any BLAS that RD did not auto-free to avoid VRAM leaks.
-			if (rd && E.value.blas.is_valid() && rd->acceleration_structure_is_valid(E.value.blas)) {
-				rd->free_rid(E.value.blas);
-			}
-			stale_surfaces.push_back(E.key);
-		}
-	}
-	for (uint64_t surf_key : stale_surfaces) {
-		cached->surfaces.erase(surf_key);
-	}
-}
-
-void HWRTScene::_mesh_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker) {
-	CachedMesh *cached = static_cast<CachedMesh *>(p_tracker->userdata);
-	if (!cached || !cached->owner) {
-		return;
-	}
-	HWRTScene *scene = cached->owner;
-	scene->mesh_blas_cache.erase(cached->mesh_rid);
-	// MeshStorage::mesh_free() already freed vertex_buffer/index_buffer, which auto-freed all dependent BLASes in RD.
-	memdelete(cached);
-}
-
 RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data) {
 	if (p_rt_data.primitive != RSE::PRIMITIVE_TRIANGLES || p_rt_data.is_2d || !p_rt_data.vertex_buffer.is_valid() || p_rt_data.vertex_count == 0) {
 		return RID();
 	}
-
-	if (p_rt_data.index_buffer.is_valid()) {
-		if (p_rt_data.index_count < 3 || (p_rt_data.index_count % 3) != 0) {
-			return RID();
-		}
-	} else {
-		if (p_rt_data.vertex_count < 3 || (p_rt_data.vertex_count % 3) != 0) {
-			return RID();
-		}
-	}
-
-	CachedMesh **cached_ptr = mesh_blas_cache.getptr(p_mesh);
-	CachedMesh *cached = cached_ptr ? *cached_ptr : nullptr;
-	if (!cached) {
-		cached = memnew(CachedMesh);
-		cached->mesh_rid = p_mesh;
-		cached->owner = this;
-		cached->dependency_tracker.userdata = cached;
-		cached->dependency_tracker.changed_callback = _mesh_dependency_changed;
-		cached->dependency_tracker.deleted_callback = _mesh_dependency_deleted;
-		cached->dependency_tracker.update_begin();
-		RSG::utilities->base_update_dependency(p_mesh, &cached->dependency_tracker);
-		cached->dependency_tracker.update_end();
-		mesh_blas_cache.insert(p_mesh, cached);
-	}
-
-	const uint64_t surf_lod_key = _make_surface_lod_key(p_surface_index, p_rt_data.lod_index);
-	SurfaceBLASEntry *existing = cached->surfaces.getptr(surf_lod_key);
-	if (existing &&
-			existing->vertex_buffer == p_rt_data.vertex_buffer &&
-			existing->index_buffer == p_rt_data.index_buffer &&
-			existing->vertex_count == p_rt_data.vertex_count &&
-			existing->index_count == p_rt_data.index_count &&
-			existing->lod_index == p_rt_data.lod_index &&
-			existing->format == p_rt_data.format &&
-			existing->blas.is_valid() &&
-			RD::get_singleton()->acceleration_structure_is_valid(existing->blas)) {
-		return existing->blas;
-	}
-	if (existing && existing->blas.is_valid() && RD::get_singleton()->acceleration_structure_is_valid(existing->blas)) {
-		RD::get_singleton()->free_rid(existing->blas);
-		existing->blas = RID();
-	}
-
-	RD::AccelerationStructureGeometry geom;
-	// Leave OPAQUE_BIT unset at BLAS level and control opaque/non-opaque per TLAS instance via
-	// FORCE_OPAQUE / FORCE_NO_OPAQUE so material overrides share the same BLAS.
-	geom.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT;
-	geom.geometry.triangles.vertex_buffer = p_rt_data.vertex_buffer;
-	geom.geometry.triangles.vertex_offset = 0;
-	geom.geometry.triangles.vertex_stride = p_rt_data.position_stride;
-	geom.geometry.triangles.vertex_count = p_rt_data.vertex_count;
-	geom.geometry.triangles.vertex_format = p_rt_data.position_compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
-	if (p_rt_data.index_buffer.is_valid()) {
-		geom.geometry.triangles.index_buffer = p_rt_data.index_buffer;
-		geom.geometry.triangles.index_offset = 0;
-		geom.geometry.triangles.index_count = p_rt_data.index_count;
-	}
-
-	RD::AccelerationStructureGeometry geoms[1] = { geom };
-	RID blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(geoms, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
-	if (!blas.is_valid()) {
-		return RID();
-	}
-
-	Error err = RD::get_singleton()->blas_build(blas);
-	if (err != OK) {
-		RD::get_singleton()->free_rid(blas);
-		return RID();
-	}
-
-	SurfaceBLASEntry entry;
-	entry.blas = blas;
-	entry.vertex_buffer = p_rt_data.vertex_buffer;
-	entry.index_buffer = p_rt_data.index_buffer;
-	entry.vertex_count = p_rt_data.vertex_count;
-	entry.index_count = p_rt_data.index_count;
-	entry.lod_index = p_rt_data.lod_index;
-	entry.format = p_rt_data.format;
-	cached->surfaces[surf_lod_key] = entry;
-
-	return blas;
+	// Static BLASes are owned and shared by MeshStorage across both HWRTScene and RenderRaytracing.
+	return MeshStorage::get_singleton()->mesh_surface_get_or_build_blas(p_mesh, p_surface_index, p_rt_data.lod_index);
 }
 
 RID HWRTScene::_get_or_build_dynamic_surface_blas(RID p_mesh_instance, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data, bool p_allow_rebuild, bool &r_frozen_reuse) {
@@ -1397,21 +1261,6 @@ void HWRTScene::clear() {
 		bindless_texture_last_used[i] = 0;
 	}
 	texture_table_epoch++;
-
-	for (KeyValue<RID, CachedMesh *> &E : mesh_blas_cache) {
-		CachedMesh *cached = E.value;
-		if (cached) {
-			if (rd) {
-				for (const KeyValue<uint64_t, SurfaceBLASEntry> &S : cached->surfaces) {
-					if (S.value.blas.is_valid() && rd->acceleration_structure_is_valid(S.value.blas)) {
-						rd->free_rid(S.value.blas);
-					}
-				}
-			}
-			memdelete(cached);
-		}
-	}
-	mesh_blas_cache.clear();
 
 	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
 		if (rd) {

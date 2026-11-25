@@ -9,12 +9,91 @@
 #endif
 
 #ifdef ENABLE_RT_SHADOWS
+#ifdef ENABLE_PT_RT_SHADOWS
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Exact 128-byte match with C++ RT_GeometryData (render_raytracing.h).
+struct PTGeometryData {
+	uint64_t vertex_buffer_address;
+	uint64_t attribute_buffer_address;
+	uint64_t index_buffer_address;
+	uint vertex_count;
+	uint position_stride;
+	uint normal_byte_offset;
+	uint normal_stride;
+	uint tangent_byte_offset;
+	uint tangent_stride;
+	uint attribute_stride;
+	uint uv_byte_offset;
+	uint uv_scale_packed;
+	uint index_format;
+	uint primitive_count;
+	uint flags;
+	float aabb_size_x;
+	float aabb_size_y;
+	float aabb_size_z;
+	uint color_byte_offset;
+	float aabb_pos_x;
+	float aabb_pos_y;
+	float aabb_pos_z;
+	uint prev_vertex_buffer_address_lo;
+	uint prev_vertex_buffer_address_hi;
+	uint _pad0;
+	uint _pad1;
+	uint _pad2;
+	uint _pad3;
+	uint _pad4;
+};
+
+// Exact 96-byte match with C++ RT_MaterialData (render_raytracing.h).
+struct PTMaterialData {
+	uint albedo_texture_idx;
+	uint normal_texture_idx;
+	uint orm_texture_idx;
+	uint emission_texture_idx;
+	vec4 albedo_color;
+	vec3 emission_color;
+	float emission_strength;
+	float metallic;
+	float roughness;
+	uint metallic_texture_idx;
+	uint flags;
+	vec2 uv1_scale;
+	vec2 uv1_offset;
+	float normal_map_depth;
+	float specular;
+	uint64_t uniform_address;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer PTU16Buf {
+	uint16_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PTU32Buf {
+	uint v[];
+};
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT pt_rt_tlas;
+layout(set = 1, binding = 1, std430) restrict readonly buffer PTGeometryBuffer {
+	PTGeometryData data[];
+}
+pt_geometries;
+layout(set = 1, binding = 2, std430) restrict readonly buffer PTMaterialBuffer {
+	PTMaterialData data[];
+}
+pt_materials;
+layout(set = 2, binding = 0) uniform texture2D pt_bindless_textures[];
+#else
 #ifdef ENABLE_HDDAGI
 #define HWRT_SCENE_SET 2
 #else
 #define HWRT_SCENE_SET 1
 #endif
 #include "../effects/hwrt_scene_inc.glsl"
+#endif // ENABLE_PT_RT_SHADOWS
 #endif // ENABLE_RT_SHADOWS
 
 #ifdef MODE_DENSITY
@@ -309,6 +388,101 @@ vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored
 	if (t_max <= 0.002) {
 		return vec3(1.0);
 	}
+#ifdef ENABLE_PT_RT_SHADOWS
+	vec3 transmittance = vec3(1.0);
+	uint translucent_hits = 0u;
+	uint cull_mask = allow_colored ? 0x03u : 0x01u;
+	uint ray_flags = allow_colored ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, pt_rt_tlas, ray_flags, cull_mask, origin, 0.002, dir, t_max);
+
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			PTGeometryData geom = pt_geometries.data[inst_idx];
+			PTMaterialData mat = pt_materials.data[inst_idx];
+
+			bool is_alpha_scissor = (mat.flags & 8u) != 0u;
+			bool is_transparent = (mat.flags & (1u << 15)) != 0u;
+
+			if (!is_alpha_scissor && !(allow_colored && is_transparent)) {
+				rayQueryConfirmIntersectionEXT(rq);
+				rayQueryTerminateEXT(rq);
+				continue;
+			}
+
+			// Evaluate interpolated UV via BDA for alpha-scissor / colored translucent transmittance.
+			vec2 uv = vec2(0.0);
+			if (geom.attribute_buffer_address != 0ul && geom.uv_byte_offset != 0xFFFFFFFFu && geom.attribute_stride > 0u) {
+				uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+				uint i0, i1, i2;
+				if (geom.index_format == 0u && geom.index_buffer_address != 0ul) {
+					PTU16Buf ib = PTU16Buf(geom.index_buffer_address);
+					i0 = uint(ib.v[prim_id * 3u + 0u]);
+					i1 = uint(ib.v[prim_id * 3u + 1u]);
+					i2 = uint(ib.v[prim_id * 3u + 2u]);
+				} else if (geom.index_format == 1u && geom.index_buffer_address != 0ul) {
+					PTU32Buf ib = PTU32Buf(geom.index_buffer_address);
+					i0 = ib.v[prim_id * 3u + 0u];
+					i1 = ib.v[prim_id * 3u + 1u];
+					i2 = ib.v[prim_id * 3u + 2u];
+				} else {
+					i0 = prim_id * 3u + 0u;
+					i1 = prim_id * 3u + 1u;
+					i2 = prim_id * 3u + 2u;
+				}
+				vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+				vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+				PTU32Buf ab = PTU32Buf(geom.attribute_buffer_address);
+				uint stride_u32 = geom.attribute_stride >> 2u;
+				uint off_u32 = geom.uv_byte_offset >> 2u;
+				vec2 uv0, uv1, uv2;
+				if ((geom.flags & 8u) != 0u) {
+					vec2 uv_scale = unpackHalf2x16(geom.uv_scale_packed);
+					uv0 = unpackUnorm2x16(ab.v[i0 * stride_u32 + off_u32]) * uv_scale;
+					uv1 = unpackUnorm2x16(ab.v[i1 * stride_u32 + off_u32]) * uv_scale;
+					uv2 = unpackUnorm2x16(ab.v[i2 * stride_u32 + off_u32]) * uv_scale;
+				} else {
+					uv0 = vec2(uintBitsToFloat(ab.v[i0 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i0 * stride_u32 + off_u32 + 1u]));
+					uv1 = vec2(uintBitsToFloat(ab.v[i1 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i1 * stride_u32 + off_u32 + 1u]));
+					uv2 = vec2(uintBitsToFloat(ab.v[i2 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i2 * stride_u32 + off_u32 + 1u]));
+				}
+				uv = (b.x * uv0 + b.y * uv1 + b.z * uv2) * mat.uv1_scale + mat.uv1_offset;
+			}
+
+			vec4 color_alpha = textureLod(sampler2D(pt_bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], linear_sampler), uv, 0.0) * mat.albedo_color;
+
+			if (is_alpha_scissor) {
+				float threshold = float(mat.flags >> 16u) / 65535.0;
+				if (color_alpha.a >= threshold) {
+					rayQueryConfirmIntersectionEXT(rq);
+					rayQueryTerminateEXT(rq);
+				}
+				continue;
+			}
+
+			if (allow_colored && is_transparent) {
+				if (translucent_hits < max_bounces) {
+					float alpha = clamp(color_alpha.a, 0.0, 1.0);
+					vec3 tint = clamp(color_alpha.rgb, vec3(0.0), vec3(1.0));
+					transmittance *= mix(vec3(1.0), tint, alpha);
+					translucent_hits++;
+					if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.004) {
+						rayQueryConfirmIntersectionEXT(rq);
+						rayQueryTerminateEXT(rq);
+					}
+				}
+				continue;
+			}
+		}
+	}
+
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+		return vec3(0.0);
+	}
+	return transmittance;
+#else
 	vec3 transmittance = vec3(1.0);
 	uint translucent_hits = 0u;
 	uint cull_mask = allow_colored ? HWRT_MASK_ALL_SHADOW : HWRT_MASK_OPAQUE_SHADOW;
@@ -360,6 +534,7 @@ vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored
 		return vec3(0.0);
 	}
 	return transmittance;
+#endif // ENABLE_PT_RT_SHADOWS
 }
 #endif // ENABLE_RT_SHADOWS
 
