@@ -1,49 +1,12 @@
 // Light sampling and Next Event Estimation (NEE) for raytracing.
-// Requires: raytracing_inc.glsl, brdf_inc.glsl, tlas at binding 1, payload at location 0.
+// Requires: raytracing_inc.glsl, raytracing_common_inc.glsl (RTLightData + LightBuffer + area light helpers),
+// brdf_inc.glsl, tlas at binding 1, payload at location 0.
 // Note: ray_query_alpha_test() still requires GL_EXT_ray_query (used by DLSS-RR path or when USE_RAY_QUERY_SHADOWS is defined).
-
-// ============================================================================
-// Light Types and Constants
-// ============================================================================
-
-#define RT_LIGHT_TYPE_OMNI 0 // Point light with radius (soft shadows)
-#define RT_LIGHT_TYPE_DIRECTIONAL 1 // Sun/moon with angular size
-#define RT_LIGHT_TYPE_SPOT 3 // Spot light with cone falloff
 
 // Reservoir sampling batch size for stochastic light selection.
 #ifndef RT_LIGHT_RESERVOIR_SIZE
 #define RT_LIGHT_RESERVOIR_SIZE 16
 #endif
-
-// ============================================================================
-// Light Data (matches C++ RT_LightData, 80 bytes, std430)
-// ============================================================================
-
-struct RTLightData {
-	vec3 position; // World pos (omni/spot) or direction (directional).
-	uint type; // RT_LIGHT_TYPE_*.
-	vec3 emission; // HDR emission color (color * energy).
-	float radius; // Light size (omni/spot) or angular radius (directional).
-	float attenuation; // Attenuation exponent (2=inverse-square, 1=linear).
-	float inv_max_range; // 1/range (-1 = infinite).
-	float max_range_squared; // range^2 (0 = infinite).
-	float specular_amount; // Godot specular multiplier [0..1].
-	float indirect_energy; // Godot indirect energy multiplier.
-	float inv_spot_attenuation; // Spot cone softness.
-	float cos_spot_angle; // Cosine of spot cone half-angle.
-	float shadow_enabled; // > 0.5 when light casts shadows, 0.0 when shadows disabled.
-	vec3 spot_direction; // Spot direction (normalized, world space).
-	float _pad1;
-};
-
-// Light buffer SSBO (binding provided by the including shader via RT_LIGHT_BUFFER_BINDING).
-#ifndef RT_LIGHT_BUFFER_BINDING
-#define RT_LIGHT_BUFFER_BINDING 13
-#endif
-
-layout(set = 0, binding = RT_LIGHT_BUFFER_BINDING, std430) readonly buffer LightBuffer {
-	RTLightData rt_lights[];
-};
 
 // ============================================================================
 // Unified Cone Sampling (for sphere, directional, spot lights)
@@ -241,6 +204,8 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 	shadow_ps.hit_t = 0.0;
 	shadow_ps.offset_normal = vec3(0.0, 0.0, 1.0);
 	shadow_ps.next_ray_dir = vec3(0.0, 0.0, 1.0);
+	shadow_ps.brdf_pdf = 0.0;
+	shadow_ps.light_select_pdf = 0.0;
 	path_pack(payload, shadow_ps);
 
 	traceRayEXT(tlas,
@@ -263,7 +228,8 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 // ============================================================================
 
 // Evaluate direct lighting using NEE with stochastic light selection.
-// Uses mini-batch reservoir sampling for importance-weighted light selection.
+// Uses exact enumeration for <= RT_LIGHT_RESERVOIR_SIZE lights (zero missed-light variance
+// and exact light_select_pdf for MIS), or mini-batch reservoir sampling for larger light counts.
 vec3 lights_evaluate_direct_lighting(
 		vec3 hit_pos,
 		vec3 N,
@@ -271,27 +237,35 @@ vec3 lights_evaluate_direct_lighting(
 		MaterialProperties material,
 		inout uint rng_state,
 		bool is_indirect_bounce,
-		uint light_count) {
+		uint light_count,
+		float brdf_spec_prob,
+		out float out_light_select_pdf) {
+	out_light_select_pdf = 0.0;
 	if (light_count == 0u) {
 		return vec3(0.0);
 	}
 
-	// Mini-batch reservoir sampling: sample k lights, pick the best valid one.
-	const uint k = uint(min(RT_LIGHT_RESERVOIR_SIZE, int(light_count)));
+	const bool use_exact_scan = (light_count <= uint(RT_LIGHT_RESERVOIR_SIZE));
+	const uint k = use_exact_scan ? light_count : uint(RT_LIGHT_RESERVOIR_SIZE);
 	uint valid_found = 0u;
 	uint selected_idx = 0u;
 
 	for (uint i = 0u; i < k; i++) {
-		uint idx = min(uint(rand(rng_state) * float(light_count)), light_count - 1u);
+		uint idx = use_exact_scan ? i : min(uint(rand(rng_state) * float(light_count)), light_count - 1u);
 		RTLightData test_light = rt_lights[idx];
 
-		// Range check for positional lights.
-		bool is_positional = (test_light.type == RT_LIGHT_TYPE_OMNI || test_light.type == RT_LIGHT_TYPE_SPOT);
-		bool is_valid = !is_positional;
-		if (!is_valid) {
+		bool is_valid = true;
+		if (test_light.type == RT_LIGHT_TYPE_OMNI || test_light.type == RT_LIGHT_TYPE_SPOT) {
 			vec3 to_l = test_light.position - hit_pos;
 			float d2 = dot(to_l, to_l);
 			is_valid = (test_light.max_range_squared == 0.0 || d2 <= test_light.max_range_squared);
+		} else if (test_light.type == RT_LIGHT_TYPE_AREA) {
+			// Single-sided check + closest-point-on-rectangle range check (matches Forward+).
+			if (dot(test_light.spot_direction, hit_pos - test_light.position) <= 0.0) {
+				is_valid = false;
+			} else if (test_light.max_range_squared > 0.0) {
+				is_valid = (area_light_closest_dist_sq(hit_pos, test_light) <= test_light.max_range_squared);
+			}
 		}
 
 		if (is_valid) {
@@ -306,15 +280,72 @@ vec3 lights_evaluate_direct_lighting(
 		return vec3(0.0);
 	}
 
-	// Estimate valid count from sample ratio, PDF = 1/validCount.
-	float valid_count_estimate = float(light_count) * (float(valid_found) / float(k));
+	float valid_count_estimate = use_exact_scan
+			? float(valid_found)
+			: (float(light_count) * (float(valid_found) / float(k)));
 	float light_select_pdf = 1.0 / max(valid_count_estimate, 1.0);
+	out_light_select_pdf = light_select_pdf;
 
 	RTLightData light = rt_lights[selected_idx];
 	vec2 u = rand2(rng_state);
 
+	// === RECTANGULAR AREA LIGHT PATH (Spherical Rectangle Sampling + Balance Heuristic MIS) ===
+	if (light.type == RT_LIGHT_TYPE_AREA) {
+		if (dot(light.spot_direction, hit_pos - light.position) <= 0.0) {
+			return vec3(0.0);
+		}
+		float closest_dist_sq = area_light_closest_dist_sq(hit_pos, light);
+		if (light.max_range_squared > 0.0 && closest_dist_sq > light.max_range_squared) {
+			return vec3(0.0);
+		}
+
+		vec3 sample_pos;
+		vec2 sample_uv;
+		float solid_angle;
+		if (!area_light_sample_spherical_rect(hit_pos, light, u, sample_pos, sample_uv, solid_angle)) {
+			return vec3(0.0);
+		}
+
+		vec3 to_sample = sample_pos - hit_pos;
+		float sample_dist = length(to_sample);
+		if (sample_dist <= 1e-4) {
+			return vec3(0.0);
+		}
+		vec3 L = to_sample / sample_dist;
+
+		if (dot(N, L) <= 0.0 || dot(light.spot_direction, -L) <= 0.0) {
+			return vec3(0.0);
+		}
+
+		// Balance Heuristic MIS weight against BRDF bounce area-light intersection in raygen.
+		float p_light = light_select_pdf / max(solid_angle, 1e-6);
+		float p_brdf = evalCombinedBRDFPdf(N, L, V, material, brdf_spec_prob);
+		float w_nee = p_light / max(p_light + p_brdf, 1e-10);
+		if (w_nee <= 1e-5) {
+			return vec3(0.0);
+		}
+
+		if (light.shadow_enabled > 0.5 && !lights_trace_shadow_ray(hit_pos, L, max(0.0, sample_dist - 0.002), rng_state)) {
+			return vec3(0.0);
+		}
+
+		vec3 brdf_diffuse, brdf_specular;
+		evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
+
+		vec3 light_emission = light.emission;
+		if (light.area_texture_idx != 0xFFFFFFFFu) {
+			light_emission *= textureLod(sampler2D(bindless_textures[nonuniformEXT(light.area_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), sample_uv, 0.0).rgb;
+		}
+
+		float atten = area_light_attenuation_ltc(sqrt(closest_dist_sq), light.inv_max_range, light.attenuation);
+		float spec_mul = lights_get_specular_multiplier(light.specular_amount, material.roughness);
+		vec3 brdf_value = brdf_diffuse + brdf_specular * spec_mul;
+		float indirect_mul = is_indirect_bounce ? light.indirect_energy : 1.0;
+
+		return brdf_value * light_emission * (solid_angle * atten * indirect_mul * w_nee) / max(light_select_pdf, 1e-10);
+	}
 	// === POSITIONAL LIGHT PATH (omni + spot) ===
-	if (light.type == RT_LIGHT_TYPE_OMNI || light.type == RT_LIGHT_TYPE_SPOT) {
+	else if (light.type == RT_LIGHT_TYPE_OMNI || light.type == RT_LIGHT_TYPE_SPOT) {
 		vec3 to_light = light.position - hit_pos;
 		float dist_sq = dot(to_light, to_light);
 

@@ -120,12 +120,13 @@ static_assert(sizeof(RT_MaterialData) == 96, "RT_MaterialData must be 96 bytes f
 enum RTLightType : uint32_t {
 	RT_LIGHT_TYPE_OMNI = 0,
 	RT_LIGHT_TYPE_DIRECTIONAL = 1,
+	RT_LIGHT_TYPE_AREA = 2,
 	RT_LIGHT_TYPE_SPOT = 3,
 };
 
-// Must match GLSL RTLightData (std430, 80 bytes).
+// Must match GLSL RTLightData (std430, 112 bytes).
 struct alignas(16) RT_LightData {
-	float position[3]; // World position (omni/spot) or direction (directional, normalized).
+	float position[3]; // World position (omni/spot/area) or direction (directional, normalized).
 	uint32_t type;
 	float emission[3];
 	float radius;
@@ -137,10 +138,14 @@ struct alignas(16) RT_LightData {
 	float inv_spot_attenuation;
 	float cos_spot_angle;
 	float shadow_enabled;
-	float spot_direction[3];
+	float spot_direction[3]; // Spot direction or Area light emission normal (normalized, world space).
 	float _pad1;
+	float area_width[3]; // World-space area width vector (basis.x * size.x).
+	uint32_t area_texture_idx; // Bindless texture index, or UINT32_MAX if untextured.
+	float area_height[3]; // World-space area height vector (basis.y * size.y).
+	float _pad2;
 };
-static_assert(sizeof(RT_LightData) == 80, "RT_LightData must be 80 bytes for std430");
+static_assert(sizeof(RT_LightData) == 112, "RT_LightData must be 112 bytes for std430");
 
 enum {
 	RT_LIGHTS_MAX = 64,
@@ -477,7 +482,7 @@ public:
 	void cleanup_caches();
 
 	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags);
-	uint32_t gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights);
+	uint32_t gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights, uint32_t *r_area_light_count = nullptr);
 	RID update_uniform_set(RTViewportState *p_state, const RenderDataRD *p_render_data, uint32_t p_rt_flags, uint32_t p_scene_ubo_index = 0);
 
 	void copy_output_texture(const RenderDataRD *p_render_data);

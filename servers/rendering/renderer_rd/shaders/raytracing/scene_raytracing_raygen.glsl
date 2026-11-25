@@ -13,6 +13,7 @@
 
 #pragma shader_stage(raygen)
 #extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_nonuniform_qualifier : enable
 #ifdef USE_SER
 #extension GL_EXT_shader_invocation_reorder : enable
 #endif
@@ -23,6 +24,8 @@
 
 layout(set = 0, binding = 0, rgba16f) uniform image2D image;
 layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas;
+layout(set = 1, binding = 0) uniform texture2D bindless_textures[];
+#include "raytracing_samplers_inc.glsl"
 
 layout(location = 0) rayPayloadEXT PathPayload payload;
 
@@ -65,6 +68,8 @@ void main() {
 	vec3 total_radiance = vec3(0.0);
 
 	const uint max_bounces = RT_GET_MAX_BOUNCES();
+	const uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
+	const uint area_light_count = uint(get_rt_param(RT_PARAM_AREA_LIGHT_COUNT));
 
 	// TODO: when we have a spp > 0 the first raycast is always identical,
 	// we should move it out of the loop
@@ -78,11 +83,20 @@ void main() {
 		ps.hit_t = 0.0;
 		ps.offset_normal = vec3(0.0, 0.0, 1.0);
 		ps.next_ray_dir = vec3(0.0, 0.0, 1.0);
+		ps.brdf_pdf = 0.0;
+		ps.light_select_pdf = 0.0;
 
 		vec3 ray_origin = primary_origin;
 		vec3 ray_dir = primary_dir;
 
 		[[dont_unroll]] for (uint bounce = 0u; bounce <= max_bounces; bounce++) {
+			vec3 pre_bounce_throughput = ps.throughput;
+			float prev_brdf_pdf = ps.brdf_pdf;
+			float prev_light_select_pdf = ps.light_select_pdf;
+			bool prev_is_spec = is_specular_bounce(ps.packed_bounces_flags);
+			bool prev_is_delta = is_delta_bounce(ps.packed_bounces_flags);
+			bool prev_was_indirect = get_diffuse_bounces(ps.packed_bounces_flags) > (prev_is_spec ? 0u : 1u);
+
 			path_pack(payload, ps);
 
 			float ray_t_min = (bounce == 0u) ? 0.0 : 0.001;
@@ -106,6 +120,45 @@ void main() {
 #endif
 
 			ps = path_unpack(payload);
+
+			// Analytic ray-rectangle intersection for bounce rays against Area Lights with
+			// Balance Heuristic MIS (makes smooth/mirror surfaces reflect sharp rectangular
+			// softboxes cleanly without double-counting NEE).
+			if (bounce >= 1u && area_light_count > 0u) {
+				float t_geom = max(ps.hit_t, 0.0);
+				for (uint li = 0u; li < light_count; li++) {
+					RTLightData al = rt_lights[li];
+					if (al.type != RT_LIGHT_TYPE_AREA) {
+						continue;
+					}
+					float t_rect;
+					vec2 hit_uv;
+					if (!area_light_intersect(ray_origin, ray_dir, t_geom, al, t_rect, hit_uv)) {
+						continue;
+					}
+					float closest_dist_sq = area_light_closest_dist_sq(ray_origin, al);
+					if (al.max_range_squared > 0.0 && closest_dist_sq > al.max_range_squared) {
+						continue;
+					}
+					float solid_angle = area_light_solid_angle(ray_origin, al);
+					if (solid_angle <= 1e-6) {
+						continue;
+					}
+					float p_light = prev_light_select_pdf / solid_angle;
+					float w_brdf = prev_is_delta
+							? 1.0
+							: (prev_brdf_pdf / max(prev_brdf_pdf + p_light, 1e-10));
+					vec3 light_emission = al.emission;
+					if (al.area_texture_idx != 0xFFFFFFFFu) {
+						light_emission *= textureLod(sampler2D(bindless_textures[nonuniformEXT(al.area_texture_idx)], SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), hit_uv, 0.0).rgb;
+					}
+					float atten = area_light_attenuation_ltc(sqrt(closest_dist_sq), al.inv_max_range, al.attenuation);
+					float indirect_mul = prev_was_indirect ? al.indirect_energy : 1.0;
+					float spec_mul = prev_is_spec ? max(al.specular_amount, 0.0) : 1.0;
+					ps.radiance += pre_bounce_throughput * light_emission * (atten * indirect_mul * spec_mul * w_brdf);
+				}
+			}
+
 			if (is_path_terminated(ps.packed_bounces_flags)) {
 				break;
 			}
@@ -145,27 +198,6 @@ void main() {
 // clang-format on
 
 layout(location = 0) rayPayloadInEXT PathPayload payload;
-
-struct RTLightData {
-	vec3 position;
-	uint type;
-	vec3 emission;
-	float radius;
-	float attenuation;
-	float inv_max_range;
-	float max_range_squared;
-	float specular_amount;
-	float indirect_energy;
-	float inv_spot_attenuation;
-	float cos_spot_angle;
-	float _pad0;
-	vec3 spot_direction;
-	float _pad1;
-};
-
-layout(set = 0, binding = 13, std430) readonly buffer LightBuffer {
-	RTLightData rt_lights[];
-};
 
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 
@@ -211,8 +243,9 @@ void main() {
 	}
 #endif
 
-	// Miss always ends the path.
+	// Miss always ends the path; mark hit_t = 10000.0 so raygen knows no geometry occluded area lights.
 	ps.packed_bounces_flags = set_path_terminated(ps.packed_bounces_flags);
+	ps.hit_t = 10000.0;
 
 #ifdef RT_DEBUG_ENABLED
 	{

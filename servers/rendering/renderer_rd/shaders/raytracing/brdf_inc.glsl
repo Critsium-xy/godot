@@ -1111,6 +1111,18 @@ void evalCombinedBRDFSeparate(float3 N, float3 L, float3 V, MaterialProperties m
 #endif
 }
 
+// Combined solid-angle PDF of sampling direction L under the same lobe selection probability
+// used by shade_and_bounce (for Balance Heuristic MIS against area light NEE).
+float evalCombinedBRDFPdf(float3 N, float3 L, float3 V, MaterialProperties material, float brdfSpecProb) {
+	const BrdfData data = prepareBRDFData(N, L, V, material);
+	if (data.Vbackfacing || data.Lbackfacing) {
+		return 0.0f;
+	}
+	float diff_pdf = data.NdotL * ONE_OVER_PI;
+	float spec_pdf = (data.alpha < 1e-4f) ? 1e20f : sampleGGXVNDFReflectionPdf(data.alpha, data.alphaSquared, data.NdotH, data.NdotV, data.LdotH);
+	return brdfSpecProb * spec_pdf + (1.0f - brdfSpecProb) * diff_pdf;
+}
+
 // This is an entry point for evaluation of all other BRDFs based on selected configuration (for indirect light)
 bool evalIndirectCombinedBRDF(float2 u, float3 shadingNormal, float3 geometryNormal, float3 V, MaterialProperties material, const int brdfType, OUT_PARAMETER(float3) rayDirection, OUT_PARAMETER(float3) sampleWeight, float4 debug) {
 	// Ignore incident ray coming from "below" the hemisphere

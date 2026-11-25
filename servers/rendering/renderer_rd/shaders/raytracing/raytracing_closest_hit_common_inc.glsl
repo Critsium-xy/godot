@@ -577,25 +577,58 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 				if (rayQueryGetIntersectionTypeEXT(spec_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
 					spec_hit_dist = rayQueryGetIntersectionTEXT(spec_rq, true);
 				}
+				// Also test analytic rectangular area lights so smooth reflections of softboxes
+				// report exact specular hit distance to DLSS-RR.
+				uint area_cnt = uint(get_rt_param(RT_PARAM_AREA_LIGHT_COUNT));
+				if (area_cnt > 0u) {
+					uint l_cnt = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
+					float max_spec_t = (spec_hit_dist > 0.0) ? spec_hit_dist : 10000.0;
+					for (uint li = 0u; li < l_cnt; li++) {
+						if (rt_lights[li].type == RT_LIGHT_TYPE_AREA) {
+							float t_rect;
+							vec2 uv_unused;
+							if (area_light_intersect(spec_origin, spec_dir, max_spec_t, rt_lights[li], t_rect, uv_unused)) {
+								max_spec_t = t_rect;
+								spec_hit_dist = t_rect;
+							}
+						}
+					}
+				}
 			}
 		}
 		imageStore(dlss_rr_specular_hit_dist, pixel, vec4(spec_hit_dist));
 	}
 #endif
 
+	// Compute BRDF lobe selection probability up front so NEE MIS and indirect bounce agree.
+	float specularLum = luminance(specularF0);
+	float diffuseLum = luminance(diffuseReflectance);
+	float brdfProbability;
+	if (diffuseLum < 0.0001) {
+		brdfProbability = 1.0;
+	} else if (specularLum < 0.0001) {
+		brdfProbability = 0.0;
+	} else {
+		brdfProbability = clamp(specularLum / (specularLum + diffuseLum), 0.01, 0.99);
+	}
+
 	// =================================================================
 	// NEE: Next Event Estimation (direct light sampling)
 	// =================================================================
 	path_pack(payload, ps);
 
+	float light_select_pdf = 0.0;
 	uint rt_light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
 	if (rt_light_count > 0u) {
 		vec3 hit_pos_offset = offset_ray_origin(h.hit_pos, h.geometry_normal);
 		bool is_indirect = (diffuse_bounces > 0u);
 		vec3 direct_light = lights_evaluate_direct_lighting(
-				hit_pos_offset, N, V, brdf_mat, ps.rng_state, is_indirect, rt_light_count);
+				hit_pos_offset, N, V, brdf_mat, ps.rng_state, is_indirect, rt_light_count, brdfProbability, light_select_pdf);
 		ps.radiance += ps.throughput * direct_light;
 	}
+
+	// Always record geometry hit distance so raygen can test analytic area light occlusion on bounces.
+	ps.hit_t = gl_HitTEXT;
 
 	// Bounce limit check AFTER NEE so the final traced bounce still collects direct lighting
 	// instead of discarding its traced hit with emissive-only output.
@@ -608,16 +641,12 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 	// =================================================================
 	// BRDF importance sampling for next bounce
 	// =================================================================
-	float specularLum = luminance(specularF0);
-	float diffuseLum = luminance(diffuseReflectance);
-
 	int brdfType;
-	if (diffuseLum < 0.0001) {
+	if (brdfProbability >= 1.0) {
 		brdfType = SPECULAR_TYPE;
-	} else if (specularLum < 0.0001) {
+	} else if (brdfProbability <= 0.0) {
 		brdfType = DIFFUSE_TYPE;
 	} else {
-		float brdfProbability = clamp(specularLum / (specularLum + diffuseLum), 0.01, 0.99);
 		if (rand(ps.rng_state) < brdfProbability) {
 			brdfType = SPECULAR_TYPE;
 			ps.throughput /= brdfProbability;
@@ -649,6 +678,18 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 
 	ps.throughput *= brdf_weight;
 
+	// Pack Balance Heuristic MIS state for next bounce's analytic area light test in raygen.
+	float next_alpha = brdf_mat.roughness * brdf_mat.roughness;
+	bool is_delta_spec = (brdfType == SPECULAR_TYPE && next_alpha < 1e-4);
+	ps.brdf_pdf = is_delta_spec ? 65504.0 : evalCombinedBRDFPdf(N, next_dir, V, brdf_mat, brdfProbability);
+	ps.light_select_pdf = light_select_pdf;
+	ps.packed_bounces_flags = (brdfType == SPECULAR_TYPE)
+			? set_specular_bounce(ps.packed_bounces_flags)
+			: clear_specular_bounce(ps.packed_bounces_flags);
+	ps.packed_bounces_flags = is_delta_spec
+			? set_delta_bounce(ps.packed_bounces_flags)
+			: clear_delta_bounce(ps.packed_bounces_flags);
+
 	if (brdfType == DIFFUSE_TYPE) {
 		ps.packed_bounces_flags = inc_diffuse_bounce(ps.packed_bounces_flags);
 	} else {
@@ -657,7 +698,6 @@ void shade_and_bounce(HitData h, MaterialResult m) {
 
 	// Hand the next ray back to raygen. PATH_TERMINATED_FLAG stays clear so
 	// the raygen loop continues with the reconstructed origin and next_ray_dir.
-	ps.hit_t = gl_HitTEXT;
 	ps.offset_normal = h.geometry_normal;
 	ps.next_ray_dir = next_dir;
 	path_pack(payload, ps);

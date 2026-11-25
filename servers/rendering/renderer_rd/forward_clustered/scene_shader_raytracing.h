@@ -67,7 +67,8 @@ public:
 	static constexpr int RT_PARAM_VOLUMETRIC_FOG_DETAIL_SPREAD = 5;
 	static constexpr int RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT = 6;
 	static constexpr int RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND = 7;
-	// Indices 8-13 reserved for future use.
+	static constexpr int RT_PARAM_AREA_LIGHT_COUNT = 8;
+	// Indices 9-13 reserved for future use.
 	static constexpr int RT_PARAM_LIGHT_COUNT = 14;
 	static constexpr int RT_PARAM_FRAME_INDEX = 15;
 

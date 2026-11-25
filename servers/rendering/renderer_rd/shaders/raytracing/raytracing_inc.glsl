@@ -21,12 +21,13 @@
 #define RT_PARAM_VOLUMETRIC_FOG_DETAIL_SPREAD 5 // rt_params[1].y - 1 / volumetric_fog_detail_spread
 #define RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT 6 // rt_params[1].z - volumetric_fog_sky_affect
 #define RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND 7 // rt_params[1].w - 1.0 if fog_use_legacy_blending else 0.0
-// Indices 8-13 reserved for future use
+#define RT_PARAM_AREA_LIGHT_COUNT 8 // rt_params[2].x - Number of active RT_LIGHT_TYPE_AREA lights
+// Indices 9-13 reserved for future use
 #define RT_PARAM_LIGHT_COUNT 14 // rt_params[3].z - Number of active lights in light buffer
 #define RT_PARAM_FRAME_INDEX 15 // rt_params[3].w - Frame counter for temporal variation
 
 // ============================================================================
-// PATHTRACING PAYLOAD (32 bytes, fp16/unorm-packed)
+// PATHTRACING PAYLOAD (36 bytes, fp16/unorm-packed)
 // ============================================================================
 // Radiance (r) and throughput (T) interleaved as fp16 into 3 uints:
 //   [0]=rg, [1]=bR, [2]=GB  (packHalf2x16 pairs).
@@ -35,15 +36,18 @@
 // offset_normal)`. The offset normal and next direction are stored as
 // 16-bit unorm octahedral pairs (effective angular error <~0.001 deg,
 // below the 8-bit normal quantization baked into offset_ray_origin).
+// packed_mis carries packHalf2x16(vec2(brdf_pdf, light_select_pdf)) for
+// Balance Heuristic MIS on area light bounce intersections.
 // Use PathState + path_pack/path_unpack for fp32 working copies.
 
 struct PathPayload {
 	uint packed_rt[3]; // 12 bytes - radiance+throughput interleaved as fp16
 	uint packed_bounces_flags; //  4 bytes - [flags:8][unused:8][diffuse:8][total:8]
 	uint rng_state; //  4 bytes - RNG state for PCG
-	float hit_t; //  4 bytes - ray distance, used by raygen to rebuild origin
+	float hit_t; //  4 bytes - ray distance, used by raygen to rebuild origin & MIS occlusion
 	uint oct_offset_nrm; //  4 bytes - packUnorm2x16(vec3_to_oct(offset normal))
 	uint oct_next_dir; //  4 bytes - packUnorm2x16(vec3_to_oct(next direction))
+	uint packed_mis; //  4 bytes - packHalf2x16(vec2(brdf_pdf, light_select_pdf))
 };
 
 /// Unpacked fp32 working copy of the payload.
@@ -55,6 +59,8 @@ struct PathState {
 	float hit_t;
 	vec3 offset_normal;
 	vec3 next_ray_dir;
+	float brdf_pdf;
+	float light_select_pdf;
 };
 
 PathState path_unpack(PathPayload p) {
@@ -69,6 +75,9 @@ PathState path_unpack(PathPayload p) {
 	s.hit_t = p.hit_t;
 	s.offset_normal = oct_to_vec3(unpackUnorm2x16(p.oct_offset_nrm) * 2.0 - 1.0);
 	s.next_ray_dir = oct_to_vec3(unpackUnorm2x16(p.oct_next_dir) * 2.0 - 1.0);
+	vec2 mis = unpackHalf2x16(p.packed_mis);
+	s.brdf_pdf = max(mis.x, 0.0);
+	s.light_select_pdf = max(mis.y, 0.0);
 	return s;
 }
 
@@ -91,6 +100,9 @@ void path_pack(inout PathPayload p, PathState s) {
 	p.hit_t = s.hit_t;
 	p.oct_offset_nrm = packUnorm2x16(vec3_to_oct(s.offset_normal));
 	p.oct_next_dir = packUnorm2x16(vec3_to_oct(s.next_ray_dir));
+	float bp = (isnan(s.brdf_pdf) || isinf(s.brdf_pdf)) ? 65504.0 : clamp(s.brdf_pdf, 0.0, 65504.0);
+	float lp = (isnan(s.light_select_pdf) || isinf(s.light_select_pdf)) ? 0.0 : clamp(s.light_select_pdf, 0.0, 65504.0);
+	p.packed_mis = packHalf2x16(vec2(bp, lp));
 }
 
 // Bounce count helpers (bits 0-7: total, bits 8-15: diffuse)
@@ -137,6 +149,28 @@ uint clear_path_terminated(uint packed) {
 }
 bool is_path_terminated(uint packed) {
 	return (packed & PATH_TERMINATED_FLAG) != 0u;
+}
+
+const uint SPECULAR_BOUNCE_FLAG = (1u << 27);
+uint set_specular_bounce(uint packed) {
+	return packed | SPECULAR_BOUNCE_FLAG;
+}
+uint clear_specular_bounce(uint packed) {
+	return packed & ~SPECULAR_BOUNCE_FLAG;
+}
+bool is_specular_bounce(uint packed) {
+	return (packed & SPECULAR_BOUNCE_FLAG) != 0u;
+}
+
+const uint DELTA_BOUNCE_FLAG = (1u << 28);
+uint set_delta_bounce(uint packed) {
+	return packed | DELTA_BOUNCE_FLAG;
+}
+uint clear_delta_bounce(uint packed) {
+	return packed & ~DELTA_BOUNCE_FLAG;
+}
+bool is_delta_bounce(uint packed) {
+	return (packed & DELTA_BOUNCE_FLAG) != 0u;
 }
 
 // Bounce limits

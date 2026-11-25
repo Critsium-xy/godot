@@ -2986,19 +2986,24 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 // Light gathering
 // ---------------------------------------------------------------------------
 
-uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights) {
+uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights, uint32_t *r_area_light_count) {
 	uint32_t rt_light_count = 0;
+	uint32_t area_light_count = 0;
+	if (r_area_light_count) {
+		*r_area_light_count = 0;
+	}
 
 	if (!p_render_data || !p_render_data->lights) {
 		return rt_light_count;
 	}
 
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
 	const Vector3 cam_pos = cam_xform.origin;
 	const Vector3 cam_forward = -cam_xform.basis.get_column(2).normalized(); // -Z is forward in Godot.
 
-	// Compute light energy matching rasterizer conventions
+	// Compute light energy matching rasterizer conventions (light_storage.cpp).
 	auto compute_light_energy = [&](RID p_base, RSE::LightType p_type) -> float {
 		float sign = ls->light_is_negative(p_base) ? -1.0f : 1.0f;
 		float e = sign * ls->light_get_param(p_base, RSE::LIGHT_PARAM_ENERGY);
@@ -3006,6 +3011,8 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 			e *= ls->light_get_param(p_base, RSE::LIGHT_PARAM_INTENSITY);
 			if (p_type == RSE::LIGHT_OMNI) {
 				e *= 1.0f / (Math::PI * 4.0f);
+			} else if (p_type == RSE::LIGHT_AREA) {
+				e *= 1.0f / (Math::PI * 2.0f);
 			} else if (p_type == RSE::LIGHT_SPOT) {
 				e *= 1.0f / Math::PI;
 			}
@@ -3099,6 +3106,7 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		ld.spot_direction[0] = 0.0f;
 		ld.spot_direction[1] = 0.0f;
 		ld.spot_direction[2] = 0.0f;
+		ld.area_texture_idx = UINT32_MAX;
 		rt_light_count++;
 	}
 
@@ -3143,10 +3151,27 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		ld.position[0] = xform.origin.x;
 		ld.position[1] = xform.origin.y;
 		ld.position[2] = xform.origin.z;
-		ld.type = (type == RSE::LIGHT_SPOT) ? RT_LIGHT_TYPE_SPOT : RT_LIGHT_TYPE_OMNI;
+
+		Vector2 area_size;
+		if (type == RSE::LIGHT_AREA) {
+			area_size = ls->light_area_get_size(base);
+			if (area_size.x <= 1e-5f || area_size.y <= 1e-5f) {
+				continue; // Degenerate zero-area light.
+			}
+			ld.type = RT_LIGHT_TYPE_AREA;
+		} else if (type == RSE::LIGHT_SPOT) {
+			ld.type = RT_LIGHT_TYPE_SPOT;
+		} else {
+			ld.type = RT_LIGHT_TYPE_OMNI;
+		}
 
 		Color linear_col = ls->light_get_color(base).srgb_to_linear();
 		float energy = compute_light_energy(base, type) * distance_fade;
+		if (type == RSE::LIGHT_AREA && ls->light_area_get_normalize_energy(base)) {
+			// Match Forward+ (light_storage.cpp): normalize by surface area so enlarging the emitter
+			// softens shadows while preserving total radiant output.
+			energy /= MAX(1e-6f, area_size.x * area_size.y);
+		}
 		ld.emission[0] = linear_col.r * energy;
 		ld.emission[1] = linear_col.g * energy;
 		ld.emission[2] = linear_col.b * energy;
@@ -3163,8 +3188,33 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		ld.specular_amount = ls->light_get_param(base, RSE::LIGHT_PARAM_SPECULAR) * 2.0f; // Matches rasterizer convention (light_storage.cpp), normalizes 0.5 default to 1.0.
 		ld.indirect_energy = ls->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY);
 		ld.shadow_enabled = (ls->light_has_shadow(base) && shadow_fade > 0.0f) ? 1.0f : 0.0f;
+		ld.area_texture_idx = UINT32_MAX;
 
-		if (type == RSE::LIGHT_SPOT) {
+		if (type == RSE::LIGHT_AREA) {
+			ld.inv_spot_attenuation = 0.0f;
+			ld.cos_spot_angle = 0.0f;
+			Vector3 area_normal = -xform.basis.get_column(2).normalized();
+			Vector3 area_w = xform.basis.get_column(0).normalized() * area_size.x;
+			Vector3 area_h = xform.basis.get_column(1).normalized() * area_size.y;
+			ld.spot_direction[0] = area_normal.x;
+			ld.spot_direction[1] = area_normal.y;
+			ld.spot_direction[2] = area_normal.z;
+			ld.area_width[0] = area_w.x;
+			ld.area_width[1] = area_w.y;
+			ld.area_width[2] = area_w.z;
+			ld.area_height[0] = area_h.x;
+			ld.area_height[1] = area_h.y;
+			ld.area_height[2] = area_h.z;
+
+			RID area_tex = ls->light_area_get_texture(base);
+			if (area_tex.is_valid() && texture_storage && bindless_block && bindless_block->is_initialized()) {
+				RID rd_tex = texture_storage->texture_get_rd_texture(area_tex, /*p_srgb=*/true);
+				if (rd_tex.is_valid()) {
+					ld.area_texture_idx = bindless_block->add_texture(rd_tex);
+				}
+			}
+			area_light_count++;
+		} else if (type == RSE::LIGHT_SPOT) {
 			ld.inv_spot_attenuation = 1.0f / MAX(0.001f, ls->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
 			float spot_angle_deg = ls->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE);
 			ld.cos_spot_angle = Math::cos(Math::deg_to_rad(spot_angle_deg));
@@ -3182,6 +3232,9 @@ uint32_t RenderRaytracing::gather_lights(const RenderDataRD *p_render_data, RT_L
 		rt_light_count++;
 	}
 
+	if (r_area_light_count) {
+		*r_area_light_count = area_light_count;
+	}
 	return rt_light_count;
 }
 
@@ -3336,11 +3389,13 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 
 		// --- Light gathering ---
 		uint32_t rt_light_count = 0;
+		uint32_t rt_area_light_count = 0;
 		RT_LightData rt_light_data[RT_LIGHTS_MAX] = {};
 
-		rt_light_count = gather_lights(p_render_data, rt_light_data, RT_LIGHTS_MAX);
+		rt_light_count = gather_lights(p_render_data, rt_light_data, RT_LIGHTS_MAX, &rt_area_light_count);
 
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_LIGHT_COUNT] = float(rt_light_count);
+		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_AREA_LIGHT_COUNT] = float(rt_area_light_count);
 
 		// Upload light buffer.
 		{
