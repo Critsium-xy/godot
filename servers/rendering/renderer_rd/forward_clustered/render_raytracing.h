@@ -285,6 +285,11 @@ struct RTMergedMMEntry {
 	RID replicated_idx_buffer;
 	uint32_t idx_capacity = 0;
 
+	// Previous-frame merged positions (float3 × N*V), lazily allocated only when transforms animate.
+	RID prev_pos_buffer;
+	uint32_t prev_pos_capacity_bytes = 0;
+	bool prev_pos_active = false;
+
 	RID blas;
 	uint32_t last_mm_count = 0;
 	uint32_t last_surface_counter = 0;

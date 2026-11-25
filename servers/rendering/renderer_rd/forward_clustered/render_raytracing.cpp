@@ -390,6 +390,10 @@ void RenderRaytracing::cleanup_caches() {
 				rd->free_rid(e->replicated_idx_buffer);
 				e->replicated_idx_buffer = RID();
 			}
+			if (e->prev_pos_buffer.is_valid()) {
+				rd->free_rid(e->prev_pos_buffer);
+				e->prev_pos_buffer = RID();
+			}
 			merged_mm_pool.free(live[i]);
 		}
 	}
@@ -593,6 +597,10 @@ void RenderRaytracing::prepare_frame() {
 			if (e->replicated_idx_buffer.is_valid()) {
 				rd->free_rid(e->replicated_idx_buffer);
 				e->replicated_idx_buffer = RID();
+			}
+			if (e->prev_pos_buffer.is_valid()) {
+				rd->free_rid(e->prev_pos_buffer);
+				e->prev_pos_buffer = RID();
 			}
 			merged_mm_pool.free(live[i]);
 		}
@@ -2040,6 +2048,9 @@ bool RenderRaytracing::_build_merged_mm_blas(
 			if (old->replicated_idx_buffer.is_valid()) {
 				rd_local->free_rid(old->replicated_idx_buffer);
 			}
+			if (old->prev_pos_buffer.is_valid()) {
+				rd_local->free_rid(old->prev_pos_buffer);
+			}
 			merged_mm_pool.free(h);
 			h = RID();
 		}
@@ -2056,9 +2067,10 @@ bool RenderRaytracing::_build_merged_mm_blas(
 
 	// First viewport this frame does the merge dispatch + BLAS refit; later
 	// viewports referencing the same MultiMesh-surface reuse the result.
-	// `last_used_frame` doubles as the per-frame guard, so capture the gate
-	// BEFORE bumping it.
-	const bool first_touch_this_frame = entry.last_used_frame != current_frame;
+	// `last_used_frame` doubles as the per-frame guard, so capture both the gate
+	// and previous frame BEFORE bumping it.
+	const uint32_t prev_used_frame = entry.last_used_frame;
+	const bool first_touch_this_frame = prev_used_frame != current_frame;
 	entry.last_used_frame = current_frame;
 
 	// Detect whether instance transforms moved since our last bake. Without this
@@ -2079,6 +2091,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 			entry.blas = RID();
 		}
 		entry.blas_built_once = false;
+		entry.prev_pos_active = false;
 		entry.last_mm_count = p_mm_count;
 		entry.last_surface_counter = p_surface_counter;
 	}
@@ -2126,6 +2139,7 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		ERR_FAIL_COND_V(!entry.merged_vtx_buffer.is_valid(), false);
 		rd->set_resource_name(entry.merged_vtx_buffer, "RT MM merged vtx [" + itos(cache_key) + "]");
 		entry.blas_built_once = false;
+		entry.prev_pos_active = false;
 	}
 
 	// --- Grow / allocate merged attribute buffer ---
@@ -2174,6 +2188,38 @@ bool RenderRaytracing::_build_merged_mm_blas(
 
 	const bool needs_rebake = first_touch_this_frame &&
 			(transforms_changed || !entry.blas_built_once);
+
+	// Capture previous-frame merged positions for per-instance motion vectors.
+	// Lazily allocates prev_pos_buffer only for MultiMeshes whose transforms animate
+	// across consecutive visible frames (0 bytes extra VRAM for static MultiMeshes).
+	if (first_touch_this_frame) {
+		const bool consecutive_frame = (prev_used_frame != 0 && current_frame == prev_used_frame + 1);
+		if (needs_rebake && transforms_changed && entry.blas_built_once && !structure_changed && consecutive_frame) {
+			const uint32_t pos_bytes = p_mm_count * vertex_count * 12;
+			if (!entry.prev_pos_buffer.is_valid() || entry.prev_pos_capacity_bytes < pos_bytes) {
+				if (entry.prev_pos_buffer.is_valid()) {
+					rd->free_rid(entry.prev_pos_buffer);
+					entry.prev_pos_buffer = RID();
+				}
+				BitField<RD::BufferCreationBits> prev_flags = RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT;
+				entry.prev_pos_buffer = rd->storage_buffer_create(pos_bytes, Vector<uint8_t>(), 0, prev_flags);
+				if (entry.prev_pos_buffer.is_valid()) {
+					entry.prev_pos_capacity_bytes = pos_bytes;
+					rd->set_resource_name(entry.prev_pos_buffer, "RT MM merged prev pos [" + itos(cache_key) + "]");
+				} else {
+					entry.prev_pos_capacity_bytes = 0;
+				}
+			}
+			if (entry.prev_pos_buffer.is_valid()) {
+				rd->buffer_copy(entry.merged_vtx_buffer, entry.prev_pos_buffer, 0, 0, pos_bytes);
+				entry.prev_pos_active = true;
+			} else {
+				entry.prev_pos_active = false;
+			}
+		} else {
+			entry.prev_pos_active = false;
+		}
+	}
 
 	// --- Single merged dispatch: bake vertices + TBN + attributes + (optional) indices ---
 	if (needs_rebake) {
@@ -2335,6 +2381,17 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	geom.vertex_count = p_mm_count * vertex_count;
 	geom.position_stride = 12; // float3, uncompressed
 	geom.flags &= ~RT_GEOM_FLAG_COMPRESSED;
+
+	if (entry.prev_pos_active && entry.prev_pos_buffer.is_valid()) {
+		uint64_t prev_addr = rd->buffer_get_device_address(entry.prev_pos_buffer);
+		geom.flags |= RT_GEOM_FLAG_DEFORMED;
+		geom.prev_vertex_buffer_address_lo = static_cast<uint32_t>(prev_addr & 0xFFFFFFFFULL);
+		geom.prev_vertex_buffer_address_hi = static_cast<uint32_t>(prev_addr >> 32);
+	} else {
+		geom.flags &= ~RT_GEOM_FLAG_DEFORMED;
+		geom.prev_vertex_buffer_address_lo = 0;
+		geom.prev_vertex_buffer_address_hi = 0;
+	}
 
 	// TBN section starts after all positions in the merged vertex buffer.
 	if (has_tbn) {
@@ -2804,7 +2861,14 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			geometry_data.push_back(merged_sd.geometry);
 			sbt_offsets.push_back(pending.mat_data->rt_sbt_offset);
 			material_data.push_back(pending.mat_data->data);
-			motion_indices.push_back(-1);
+			if (pending.transform_moved) {
+				motion_indices.push_back((int32_t)motion_transforms.size());
+				RT_InstanceMotionData motion = {};
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(pending.prev_instance_transform, motion.prev_object_to_world);
+				motion_transforms.push_back(motion);
+			} else {
+				motion_indices.push_back(-1);
+			}
 			instance_flags.push_back(pending.inst_flags);
 			instance_masks.push_back(0xFF);
 #ifdef TOOLS_ENABLED
@@ -3545,6 +3609,9 @@ void RenderRaytracing::register_raytracing_buffer_dependencies(RD::RaytracingLis
 		}
 		if (e->replicated_idx_buffer.is_valid()) {
 			rd->raytracing_list_add_buffer_dependency(p_list, e->replicated_idx_buffer, /*p_writable=*/false);
+		}
+		if (e->prev_pos_buffer.is_valid()) {
+			rd->raytracing_list_add_buffer_dependency(p_list, e->prev_pos_buffer, /*p_writable=*/false);
 		}
 	}
 }
