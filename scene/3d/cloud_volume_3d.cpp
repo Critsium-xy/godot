@@ -73,13 +73,31 @@ void CloudVolume3D::_sync_visibility() {
 	RS::get_singleton()->cloud_volume_set_visible(volume_rid, vis);
 }
 
+void CloudVolume3D::_sync_scenario(bool p_entered) {
+	if (!volume_rid.is_valid()) {
+		return;
+	}
+	RID scenario_rid;
+	if (p_entered && is_inside_tree()) {
+		Ref<World3D> w3d = get_world_3d();
+		if (w3d.is_valid()) {
+			scenario_rid = w3d->get_scenario();
+		}
+	}
+	Dictionary d;
+	d["scenario"] = scenario_rid;
+	RS::get_singleton()->cloud_volume_set_parameters(volume_rid, d);
+}
+
 void CloudVolume3D::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_WORLD: {
+			_sync_scenario(true);
 			_sync_transform();
 			_sync_visibility();
 		} break;
 		case NOTIFICATION_EXIT_WORLD: {
+			_sync_scenario(false);
 			if (volume_rid.is_valid()) {
 				RS::get_singleton()->cloud_volume_set_visible(volume_rid, false);
 			}

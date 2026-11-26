@@ -68,6 +68,7 @@ private:
 	void _sync_params();
 	void _sync_transform();
 	void _sync_visibility();
+	void _sync_scenario(bool p_entered);
 
 protected:
 	void _notification(int p_what);

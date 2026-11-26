@@ -101,6 +101,7 @@ private:
 	bool shadow_pcf_filter = true;
 	int volume_shadow_map_size = 256;
 	int volume_shadow_slices = 16;
+	float volume_shadow_max_distance = 500.0f;
 	float god_rays_intensity = 0.35f;
 	float god_rays_density = 0.40f;
 	float god_rays_max_distance = 16000.0f;
@@ -247,6 +248,9 @@ public:
 
 	void set_volume_shadow_slices(int p_slices);
 	int get_volume_shadow_slices() const;
+
+	void set_volume_shadow_max_distance(float p_dist);
+	float get_volume_shadow_max_distance() const;
 
 	void set_god_rays_intensity(float p_val);
 	float get_god_rays_intensity() const;

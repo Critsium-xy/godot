@@ -286,6 +286,9 @@ public:
 	virtual void set_rt_extra_reflection_instances(const LocalVector<RenderGeometryInstance *> *p_instances) override {
 		rt_extra_reflection_instances = p_instances;
 	}
+	virtual void set_active_scenario(RID p_scenario) override {
+		volumetric_clouds.set_active_scenario(p_scenario);
+	}
 	_FORCE_INLINE_ uint64_t get_scene_pass() {
 		return scene_pass;
 	}

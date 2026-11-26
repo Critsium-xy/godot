@@ -562,6 +562,7 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rb("shadow_pcf_filter", cd->shadow_pcf_filter);
 	ri("volume_shadow_map_size", cd->volume_shadow_map_size);
 	ri("volume_shadow_slices", cd->volume_shadow_slices);
+	rf("volume_shadow_max_distance", cd->volume_shadow_max_distance);
 	rf("god_rays_intensity", cd->god_rays_intensity);
 	rf("god_rays_density", cd->god_rays_density);
 	rf("god_rays_max_distance", cd->god_rays_max_distance);
@@ -656,6 +657,9 @@ void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const Dictionary &p_pa
 	rb("cast_shadow", vd->cast_shadow);
 	rf("shadow_strength", vd->shadow_strength);
 	rf("shadow_softness", vd->shadow_softness);
+	if (p_params.has("scenario")) {
+		vd->scenario = p_params["scenario"];
+	}
 }
 
 bool VolumetricCloudsRD::is_sky_cloud_active(RID p_cloud_rid) const {
@@ -673,7 +677,13 @@ bool VolumetricCloudsRD::has_visible_cloud_volumes() const {
 	LocalVector<RID> rids = volume_owner.get_owned_list();
 	for (const RID &r : rids) {
 		const CloudVolumeData *vd = volume_owner.get_or_null(r);
-		if (vd && vd->visible && vd->blend_mode == 0 && vd->density > 0.0001f && vd->coverage > 0.0001f) {
+		if (!vd || !vd->visible) {
+			continue;
+		}
+		if (active_scenario.is_valid() && vd->scenario.is_valid() && vd->scenario != active_scenario) {
+			continue;
+		}
+		if (vd->blend_mode == 0 && vd->density > 0.0001f && vd->coverage > 0.0001f) {
 			return true;
 		}
 	}
@@ -691,7 +701,7 @@ bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
 	return (cd->density > 0.0001f && cd->coverage > 0.0001f) || has_visible_cloud_volumes();
 }
 
-int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs) {
+int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance) {
 	r_has_shadow_volumes = false;
 	if (r_out_aabbs) {
 		r_out_aabbs->clear();
@@ -701,6 +711,13 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 	}
 
 	Vector<Plane> frustum_planes;
+	bool use_shadow_dist_cull = p_for_shadow && p_max_shadow_distance > 0.0f && p_render_data && p_render_data->scene_data;
+	AABB shadow_dist_aabb;
+	if (use_shadow_dist_cull) {
+		Vector3 cam_pos = p_render_data->scene_data->cam_transform.origin;
+		Vector3 ext(p_max_shadow_distance, p_max_shadow_distance, p_max_shadow_distance);
+		shadow_dist_aabb = AABB(cam_pos - ext, ext * 2.0f);
+	}
 	if (!p_for_shadow && p_render_data && p_render_data->scene_data) {
 		frustum_planes = p_render_data->scene_data->view_projection[0].get_projection_planes(p_render_data->scene_data->cam_transform);
 	}
@@ -720,6 +737,9 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		if (!vd || !vd->visible) {
 			continue;
 		}
+		if (active_scenario.is_valid() && vd->scenario.is_valid() && vd->scenario != active_scenario) {
+			continue;
+		}
 		if (vd->blend_mode == 0 && (vd->density <= 0.0001f || vd->coverage <= 0.0001f)) {
 			continue;
 		}
@@ -732,9 +752,12 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 
 		Vector3 half_size = Vector3(MAX(vd->size.x, 0.1f), MAX(vd->size.y, 0.1f), MAX(vd->size.z, 0.1f)) * 0.5f;
 		AABB world_aabb;
-		if ((!p_for_shadow && frustum_planes.size() == 6) || (r_out_aabbs != nullptr && vd->blend_mode == 0)) {
+		if ((!p_for_shadow && frustum_planes.size() == 6) || use_shadow_dist_cull || (r_out_aabbs != nullptr && vd->blend_mode == 0)) {
 			AABB local_aabb(-half_size, half_size * 2.0f);
 			world_aabb = vd->transform.xform(local_aabb);
+		}
+		if (use_shadow_dist_cull && !world_aabb.intersects(shadow_dist_aabb)) {
+			continue;
 		}
 		if (!p_for_shadow && frustum_planes.size() == 6) {
 			bool culled = false;
@@ -856,7 +879,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
 	bool has_shadow_volumes = false;
 	LocalVector<AABB> vol_aabbs;
-	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs) : 0;
+	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs, MAX(cd->volume_shadow_max_distance, 50.0f)) : 0;
 	bool need_sky_shadows = has_sky_cloud && cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
 	bool need_god_rays = has_sky_cloud && cd != nullptr && (cd->god_rays_intensity > 0.001f || cd->god_rays_shadow_darkening > 0.001f) && cd->god_rays_density > 0.001f;
 	bool need_vol_shadows = cd != nullptr && has_shadow_volumes && shadow_vol_count > 0 && vol_aabbs.size() > 0;

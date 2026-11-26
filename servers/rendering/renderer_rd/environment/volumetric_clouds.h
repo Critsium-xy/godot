@@ -101,6 +101,7 @@ public:
 		bool shadow_pcf_filter = true;
 		int volume_shadow_map_size = 256;
 		int volume_shadow_slices = 16;
+		float volume_shadow_max_distance = 500.0f;
 		float god_rays_intensity = 0.35f;
 		float god_rays_density = 0.40f;
 		float god_rays_max_distance = 16000.0f;
@@ -127,6 +128,7 @@ public:
 	static constexpr int MAX_CLOUD_VOLUMES = 32;
 
 	struct CloudVolumeData {
+		RID scenario;
 		Transform3D transform;
 		bool visible = false;
 		int shape = 1; // 0 = BOX, 1 = ELLIPSOID, 2 = CYLINDER
@@ -335,6 +337,7 @@ private:
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
 	mutable RID_Owner<CloudVolumeData, true> volume_owner;
+	RID active_scenario;
 
 	// Shaders & pipelines.
 	VolumetricCloudNoiseShaderRD noise_shader;
@@ -402,7 +405,7 @@ private:
 
 	void _ensure_default_noises();
 	void _ensure_refl_octmap();
-	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr);
+	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 
@@ -426,6 +429,7 @@ public:
 	void set_volume_transform(RID p_rid, const Transform3D &p_transform);
 	void set_volume_visible(RID p_rid, bool p_visible);
 	void set_volume_parameters(RID p_rid, const Dictionary &p_params);
+	void set_active_scenario(RID p_scenario) { active_scenario = p_scenario; }
 
 	bool is_sky_cloud_active(RID p_cloud_rid) const;
 	bool has_visible_cloud_volumes() const;
