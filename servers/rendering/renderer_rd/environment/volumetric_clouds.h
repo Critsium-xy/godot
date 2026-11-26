@@ -140,6 +140,11 @@ public:
 		float noise_scale = 1.0f;
 		float detail_erosion = 0.35f;
 		Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		float absorption = 1.0f;
+		float anisotropy = 0.60f;
+		Color emission_color = Color(1.0f, 0.42f, 0.08f, 1.0f);
+		float emission_energy = 0.0f;
+		float emission_threshold = 0.45f;
 		Vector2 wind_direction = Vector2(1.0f, 0.0f);
 		float wind_speed = 2.0f;
 		bool cast_shadow = true;
@@ -155,9 +160,10 @@ public:
 		float density_cov_fade_blend[4]; // x = density, y = coverage, z = edge_fade, w = float(blend_mode)
 		float albedo_scale[4]; // rgb = linear albedo, w = noise_scale
 		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
-		float shadow_params[4]; // x = shadow_softness, yzw = reserved
+		float shadow_optical[4]; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
+		float emission_rgb_energy[4]; // rgb = linear emission * energy, w = emission_energy
 	};
-	static_assert(sizeof(CloudVolumeGPU) == 128);
+	static_assert(sizeof(CloudVolumeGPU) == 144);
 
 	struct CloudShadowParams {
 		bool active = false;

@@ -109,7 +109,7 @@ float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
 		if (any(greaterThan(abs(lp), half_size))) {
 			continue;
 		}
-		float softness = clamp(v.shadow_params.x, 0.0, 1.0);
+		float softness = clamp(v.shadow_optical.x, 0.0, 1.0);
 		float fade = mix(v.density_cov_fade_blend.z, max(v.density_cov_fade_blend.z, 0.65), softness);
 		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, fade);
 		if (shape_w <= 0.001) {
@@ -128,7 +128,8 @@ float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
 		float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0) * shape_w;
 		float d = clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
 		float penumbra = mix(d, d * shape_w, softness);
-		add_dens += penumbra * vol_dens * str * 2.2;
+		float vol_abs = max(v.shadow_optical.y, 0.05);
+		add_dens += penumbra * vol_dens * vol_abs * str * 2.2;
 		max_str = max(max_str, str);
 	}
 	out_max_strength = max_str;

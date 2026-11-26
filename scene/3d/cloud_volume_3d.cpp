@@ -50,6 +50,11 @@ void CloudVolume3D::_sync_params() {
 	d["noise_scale"] = noise_scale;
 	d["detail_erosion"] = detail_erosion;
 	d["albedo_color"] = albedo_color;
+	d["absorption"] = absorption;
+	d["anisotropy"] = anisotropy;
+	d["emission_color"] = emission_color;
+	d["emission_energy"] = emission_energy;
+	d["emission_threshold"] = emission_threshold;
 	d["wind_direction"] = wind_direction;
 	d["wind_speed"] = wind_speed;
 	d["cast_shadow"] = cast_shadow;
@@ -109,6 +114,83 @@ void CloudVolume3D::_notification(int p_what) {
 			_sync_visibility();
 		} break;
 	}
+}
+
+void CloudVolume3D::set_preset(Preset p_preset) {
+	preset = p_preset;
+	switch (p_preset) {
+		case PRESET_CLOUD: {
+			density = 0.06f;
+			coverage = 0.70f;
+			detail_erosion = 0.35f;
+			albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+			absorption = 1.0f;
+			anisotropy = 0.60f;
+			emission_energy = 0.0f;
+			emission_threshold = 0.45f;
+			shadow_strength = 0.85f;
+			shadow_softness = 0.45f;
+		} break;
+		case PRESET_SMOKE: {
+			density = 0.14f;
+			coverage = 0.76f;
+			detail_erosion = 0.50f;
+			albedo_color = Color(0.18f, 0.19f, 0.21f, 1.0f);
+			absorption = 2.2f;
+			anisotropy = 0.25f;
+			emission_energy = 0.0f;
+			emission_threshold = 0.45f;
+			shadow_strength = 0.95f;
+			shadow_softness = 0.30f;
+		} break;
+		case PRESET_FIRE_SMOKE: {
+			density = 0.16f;
+			coverage = 0.75f;
+			detail_erosion = 0.48f;
+			albedo_color = Color(0.16f, 0.15f, 0.15f, 1.0f);
+			absorption = 2.0f;
+			anisotropy = 0.30f;
+			emission_color = Color(1.0f, 0.38f, 0.06f, 1.0f);
+			emission_energy = 8.0f;
+			emission_threshold = 0.55f;
+			shadow_strength = 0.92f;
+			shadow_softness = 0.35f;
+		} break;
+		case PRESET_TOXIC_MIST: {
+			density = 0.05f;
+			coverage = 0.78f;
+			detail_erosion = 0.30f;
+			albedo_color = Color(0.32f, 0.85f, 0.38f, 1.0f);
+			absorption = 0.85f;
+			anisotropy = 0.45f;
+			emission_color = Color(0.25f, 1.0f, 0.35f, 1.0f);
+			emission_energy = 1.2f;
+			emission_threshold = 0.20f;
+			shadow_strength = 0.45f;
+			shadow_softness = 0.70f;
+		} break;
+		case PRESET_STEAM: {
+			density = 0.04f;
+			coverage = 0.65f;
+			detail_erosion = 0.25f;
+			albedo_color = Color(0.95f, 0.96f, 0.98f, 1.0f);
+			absorption = 0.65f;
+			anisotropy = 0.72f;
+			emission_energy = 0.0f;
+			emission_threshold = 0.45f;
+			shadow_strength = 0.35f;
+			shadow_softness = 0.80f;
+		} break;
+		case PRESET_CUSTOM:
+		default:
+			break;
+	}
+	_sync_params();
+	notify_property_list_changed();
+}
+
+CloudVolume3D::Preset CloudVolume3D::get_preset() const {
+	return preset;
 }
 
 void CloudVolume3D::set_shape(Shape p_shape) {
@@ -194,6 +276,51 @@ Color CloudVolume3D::get_albedo_color() const {
 	return albedo_color;
 }
 
+void CloudVolume3D::set_absorption(float p_absorption) {
+	absorption = CLAMP(p_absorption, 0.05f, 10.0f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_absorption() const {
+	return absorption;
+}
+
+void CloudVolume3D::set_anisotropy(float p_anisotropy) {
+	anisotropy = CLAMP(p_anisotropy, -0.8f, 0.95f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_anisotropy() const {
+	return anisotropy;
+}
+
+void CloudVolume3D::set_emission_color(const Color &p_color) {
+	emission_color = p_color;
+	_sync_params();
+}
+
+Color CloudVolume3D::get_emission_color() const {
+	return emission_color;
+}
+
+void CloudVolume3D::set_emission_energy(float p_energy) {
+	emission_energy = MAX(p_energy, 0.0f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_emission_energy() const {
+	return emission_energy;
+}
+
+void CloudVolume3D::set_emission_threshold(float p_threshold) {
+	emission_threshold = CLAMP(p_threshold, 0.0f, 0.95f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_emission_threshold() const {
+	return emission_threshold;
+}
+
 void CloudVolume3D::set_wind_direction(const Vector2 &p_dir) {
 	wind_direction = p_dir;
 	_sync_params();
@@ -240,27 +367,12 @@ float CloudVolume3D::get_shadow_softness() const {
 }
 
 PackedStringArray CloudVolume3D::get_configuration_warnings() const {
-	PackedStringArray warnings = Node3D::get_configuration_warnings();
-	bool has_enabled_cloud = false;
-	if (is_inside_tree()) {
-		Ref<World3D> w3d = get_world_3d();
-		if (w3d.is_valid()) {
-			Ref<Environment> env = w3d->get_environment();
-			if (env.is_null()) {
-				env = w3d->get_fallback_environment();
-			}
-			if (env.is_valid() && env->get_volumetric_cloud().is_valid() && env->get_volumetric_cloud()->is_enabled()) {
-				has_enabled_cloud = true;
-			}
-		}
-	}
-	if (!has_enabled_cloud) {
-		warnings.push_back(RTR("CloudVolume3D requires an enabled VolumetricCloud resource in the active WorldEnvironment to render.\nTip: Set VolumetricCloud.coverage or density to 0 to render only CloudVolume3D without high-altitude sky clouds."));
-	}
-	return warnings;
+	return Node3D::get_configuration_warnings();
 }
 
 void CloudVolume3D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_preset", "preset"), &CloudVolume3D::set_preset);
+	ClassDB::bind_method(D_METHOD("get_preset"), &CloudVolume3D::get_preset);
 	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &CloudVolume3D::set_shape);
 	ClassDB::bind_method(D_METHOD("get_shape"), &CloudVolume3D::get_shape);
 	ClassDB::bind_method(D_METHOD("set_blend_mode", "blend_mode"), &CloudVolume3D::set_blend_mode);
@@ -279,6 +391,16 @@ void CloudVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_detail_erosion"), &CloudVolume3D::get_detail_erosion);
 	ClassDB::bind_method(D_METHOD("set_albedo_color", "albedo_color"), &CloudVolume3D::set_albedo_color);
 	ClassDB::bind_method(D_METHOD("get_albedo_color"), &CloudVolume3D::get_albedo_color);
+	ClassDB::bind_method(D_METHOD("set_absorption", "absorption"), &CloudVolume3D::set_absorption);
+	ClassDB::bind_method(D_METHOD("get_absorption"), &CloudVolume3D::get_absorption);
+	ClassDB::bind_method(D_METHOD("set_anisotropy", "anisotropy"), &CloudVolume3D::set_anisotropy);
+	ClassDB::bind_method(D_METHOD("get_anisotropy"), &CloudVolume3D::get_anisotropy);
+	ClassDB::bind_method(D_METHOD("set_emission_color", "emission_color"), &CloudVolume3D::set_emission_color);
+	ClassDB::bind_method(D_METHOD("get_emission_color"), &CloudVolume3D::get_emission_color);
+	ClassDB::bind_method(D_METHOD("set_emission_energy", "emission_energy"), &CloudVolume3D::set_emission_energy);
+	ClassDB::bind_method(D_METHOD("get_emission_energy"), &CloudVolume3D::get_emission_energy);
+	ClassDB::bind_method(D_METHOD("set_emission_threshold", "emission_threshold"), &CloudVolume3D::set_emission_threshold);
+	ClassDB::bind_method(D_METHOD("get_emission_threshold"), &CloudVolume3D::get_emission_threshold);
 	ClassDB::bind_method(D_METHOD("set_wind_direction", "wind_direction"), &CloudVolume3D::set_wind_direction);
 	ClassDB::bind_method(D_METHOD("get_wind_direction"), &CloudVolume3D::get_wind_direction);
 	ClassDB::bind_method(D_METHOD("set_wind_speed", "wind_speed"), &CloudVolume3D::set_wind_speed);
@@ -290,6 +412,7 @@ void CloudVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &CloudVolume3D::set_shadow_softness);
 	ClassDB::bind_method(D_METHOD("get_shadow_softness"), &CloudVolume3D::get_shadow_softness);
 
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "preset", PROPERTY_HINT_ENUM, "Custom,Cloud,Smoke,Fire & Smoke,Toxic / Magic Mist,Steam"), "set_preset", "get_preset");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shape", PROPERTY_HINT_ENUM, "Box,Ellipsoid,Cylinder"), "set_shape", "get_shape");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Add,Subtract"), "set_blend_mode", "get_blend_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "size", PROPERTY_HINT_NONE, "suffix:m"), "set_size", "get_size");
@@ -301,6 +424,13 @@ void CloudVolume3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "noise_scale", PROPERTY_HINT_RANGE, "0.05,10.0,0.05,or_greater"), "set_noise_scale", "get_noise_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "detail_erosion", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_detail_erosion", "get_detail_erosion");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "albedo_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_albedo_color", "get_albedo_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "absorption", PROPERTY_HINT_RANGE, "0.05,10.0,0.05,or_greater"), "set_absorption", "get_absorption");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "anisotropy", PROPERTY_HINT_RANGE, "-0.8,0.95,0.01"), "set_anisotropy", "get_anisotropy");
+
+	ADD_GROUP("Emission", "emission_");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "emission_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_emission_color", "get_emission_color");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "emission_energy", PROPERTY_HINT_RANGE, "0.0,50.0,0.1,or_greater"), "set_emission_energy", "get_emission_energy");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "emission_threshold", PROPERTY_HINT_RANGE, "0.0,0.95,0.01"), "set_emission_threshold", "get_emission_threshold");
 
 	ADD_GROUP("Shadow", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cast_shadow"), "set_cast_shadow", "get_cast_shadow");
@@ -310,6 +440,13 @@ void CloudVolume3D::_bind_methods() {
 	ADD_GROUP("Wind", "wind_");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "wind_direction"), "set_wind_direction", "get_wind_direction");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wind_speed", PROPERTY_HINT_RANGE, "0.0,50.0,0.1,or_greater,suffix:m/s"), "set_wind_speed", "get_wind_speed");
+
+	BIND_ENUM_CONSTANT(PRESET_CUSTOM);
+	BIND_ENUM_CONSTANT(PRESET_CLOUD);
+	BIND_ENUM_CONSTANT(PRESET_SMOKE);
+	BIND_ENUM_CONSTANT(PRESET_FIRE_SMOKE);
+	BIND_ENUM_CONSTANT(PRESET_TOXIC_MIST);
+	BIND_ENUM_CONSTANT(PRESET_STEAM);
 
 	BIND_ENUM_CONSTANT(SHAPE_BOX);
 	BIND_ENUM_CONSTANT(SHAPE_ELLIPSOID);

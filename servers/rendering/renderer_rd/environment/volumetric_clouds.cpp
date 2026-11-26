@@ -650,6 +650,13 @@ void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const Dictionary &p_pa
 	if (p_params.has("albedo_color")) {
 		vd->albedo_color = Color(p_params["albedo_color"]);
 	}
+	rf("absorption", vd->absorption);
+	rf("anisotropy", vd->anisotropy);
+	if (p_params.has("emission_color")) {
+		vd->emission_color = Color(p_params["emission_color"]);
+	}
+	rf("emission_energy", vd->emission_energy);
+	rf("emission_threshold", vd->emission_threshold);
 	if (p_params.has("wind_direction")) {
 		vd->wind_direction = Vector2(p_params["wind_direction"]);
 	}
@@ -691,14 +698,17 @@ bool VolumetricCloudsRD::has_visible_cloud_volumes() const {
 }
 
 bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
-	if (!initialized || !p_cloud_rid.is_valid()) {
+	if (!initialized) {
+		return false;
+	}
+	if (has_visible_cloud_volumes()) {
+		return true;
+	}
+	if (!p_cloud_rid.is_valid()) {
 		return false;
 	}
 	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
-	if (!cd || !cd->enabled) {
-		return false;
-	}
-	return (cd->density > 0.0001f && cd->coverage > 0.0001f) || has_visible_cloud_volumes();
+	return cd != nullptr && cd->enabled && cd->density > 0.0001f && cd->coverage > 0.0001f;
 }
 
 int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance) {
@@ -810,10 +820,16 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		gv.wind_detail_shadow[1] = wdir.y * vd->wind_speed * t_sec;
 		gv.wind_detail_shadow[2] = CLAMP(vd->detail_erosion, 0.0f, 1.0f);
 		gv.wind_detail_shadow[3] = vd->cast_shadow ? CLAMP(vd->shadow_strength, 0.0f, 1.0f) : 0.0f;
-		gv.shadow_params[0] = CLAMP(vd->shadow_softness, 0.0f, 1.0f);
-		gv.shadow_params[1] = 0.0f;
-		gv.shadow_params[2] = 0.0f;
-		gv.shadow_params[3] = 0.0f;
+		gv.shadow_optical[0] = CLAMP(vd->shadow_softness, 0.0f, 1.0f);
+		gv.shadow_optical[1] = CLAMP(vd->absorption, 0.05f, 10.0f);
+		gv.shadow_optical[2] = CLAMP(vd->anisotropy, -0.8f, 0.95f);
+		gv.shadow_optical[3] = CLAMP(vd->emission_threshold, 0.0f, 0.95f);
+		Color em_lin = vd->emission_color.srgb_to_linear();
+		float em_e = MAX(vd->emission_energy, 0.0f);
+		gv.emission_rgb_energy[0] = em_lin.r * em_e;
+		gv.emission_rgb_energy[1] = em_lin.g * em_e;
+		gv.emission_rgb_energy[2] = em_lin.b * em_e;
+		gv.emission_rgb_energy[3] = em_e;
 
 		if (vd->blend_mode == 0) {
 			add_count++;
@@ -894,7 +910,17 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb = rb->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
 	}
 
-	const CloudData *cd = is_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
+	static const CloudData standalone_cd = []() {
+		CloudData d;
+		d.density = 0.0f;
+		d.coverage = 0.0f;
+		return d;
+	}();
+
+	const CloudData *cd = p_cloud_rid.is_valid() ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
+	if (!cd && has_visible_cloud_volumes()) {
+		cd = &standalone_cd;
+	}
 	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
 	bool has_shadow_volumes = false;
 	LocalVector<AABB> vol_aabbs;
@@ -1522,7 +1548,17 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		return;
 	}
 
-	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	static const CloudData standalone_cd = []() {
+		CloudData d;
+		d.density = 0.0f;
+		d.coverage = 0.0f;
+		return d;
+	}();
+
+	const CloudData *cd = p_cloud_rid.is_valid() ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
+	if (!cd) {
+		cd = &standalone_cd;
+	}
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	if (!rb->has_internal_texture() || !rb->has_depth_texture()) {
 		return;

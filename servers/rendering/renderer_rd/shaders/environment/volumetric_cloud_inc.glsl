@@ -119,7 +119,8 @@ struct CloudVolumeGPU {
 	vec4 density_cov_fade_blend; // x = density, y = coverage, z = edge_fade, w = blend_mode (0=ADD, 1=SUBTRACT)
 	vec4 albedo_scale; // rgb = linear albedo, w = noise_scale
 	vec4 wind_detail_shadow; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
-	vec4 shadow_params; // x = shadow_softness, yzw = reserved
+	vec4 shadow_optical; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
+	vec4 emission_rgb_energy; // rgb = linear emission * energy, w = emission_energy
 };
 
 vec3 vc_vol_to_local_pos(CloudVolumeGPU v, vec3 p) {

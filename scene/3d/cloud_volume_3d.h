@@ -47,9 +47,19 @@ public:
 		BLEND_SUBTRACT = 1,
 	};
 
+	enum Preset {
+		PRESET_CUSTOM = 0,
+		PRESET_CLOUD = 1,
+		PRESET_SMOKE = 2,
+		PRESET_FIRE_SMOKE = 3,
+		PRESET_TOXIC_MIST = 4,
+		PRESET_STEAM = 5,
+	};
+
 private:
 	RID volume_rid;
 
+	Preset preset = PRESET_CLOUD;
 	Shape shape = SHAPE_ELLIPSOID;
 	BlendMode blend_mode = BLEND_ADD;
 	Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
@@ -59,6 +69,11 @@ private:
 	float noise_scale = 1.0f;
 	float detail_erosion = 0.35f;
 	Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+	float absorption = 1.0f;
+	float anisotropy = 0.60f;
+	Color emission_color = Color(1.0f, 0.42f, 0.08f, 1.0f);
+	float emission_energy = 0.0f;
+	float emission_threshold = 0.45f;
 	Vector2 wind_direction = Vector2(1.0f, 0.0f);
 	float wind_speed = 2.0f;
 	bool cast_shadow = true;
@@ -75,6 +90,9 @@ protected:
 	static void _bind_methods();
 
 public:
+	void set_preset(Preset p_preset);
+	Preset get_preset() const;
+
 	void set_shape(Shape p_shape);
 	Shape get_shape() const;
 
@@ -102,6 +120,21 @@ public:
 	void set_albedo_color(const Color &p_color);
 	Color get_albedo_color() const;
 
+	void set_absorption(float p_absorption);
+	float get_absorption() const;
+
+	void set_anisotropy(float p_anisotropy);
+	float get_anisotropy() const;
+
+	void set_emission_color(const Color &p_color);
+	Color get_emission_color() const;
+
+	void set_emission_energy(float p_energy);
+	float get_emission_energy() const;
+
+	void set_emission_threshold(float p_threshold);
+	float get_emission_threshold() const;
+
 	void set_wind_direction(const Vector2 &p_dir);
 	Vector2 get_wind_direction() const;
 
@@ -125,3 +158,4 @@ public:
 
 VARIANT_ENUM_CAST(CloudVolume3D::Shape);
 VARIANT_ENUM_CAST(CloudVolume3D::BlendMode);
+VARIANT_ENUM_CAST(CloudVolume3D::Preset);

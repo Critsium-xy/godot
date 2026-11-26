@@ -24,11 +24,22 @@ layout(set = 0, binding = 12, std430) readonly buffer CloudVolumeBuffer {
 }
 cloud_volumes;
 
-float vc_sample_cloud_volumes_density(vec3 world_pos, bool high_detail, out vec3 out_tint) {
+struct VolSample {
+	float density;
+	vec3 tint;
+	vec3 emission;
+	float absorption;
+	float anisotropy;
+};
+
+VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 	int count = min(vc.cloud_volume_count, 32);
 	float add_dens = 0.0;
 	float sub_dens = 0.0;
 	vec3 tint_sum = vec3(0.0);
+	vec3 emit_sum = vec3(0.0);
+	float abs_sum = 0.0;
+	float aniso_sum = 0.0;
 
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
@@ -72,17 +83,42 @@ float vc_sample_cloud_volumes_density(vec3 world_pos, bool high_detail, out vec3
 			float erosion = (1.0 - det_fbm) * det_ero * mix(0.28, 0.82, 1.0 - d);
 			d = clamp(vc_remap(d, erosion, 1.0, 0.0, 1.0), 0.0, 1.0);
 		}
-		// Crisp cumulus billow shaping so local volumes look like sculpted clouds instead of soft mist.
+		// Crisp cumulus billow shaping so local volumes look like sculpted clouds/smoke instead of soft mist.
 		d = smoothstep(0.0, 0.55, d);
 
 		float contrib = d * vol_dens * 4.5;
 		add_dens += contrib;
 		tint_sum += v.albedo_scale.rgb * contrib;
+		abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
+		aniso_sum += v.shadow_optical.z * contrib;
+
+		if (high_detail && v.emission_rgb_energy.w > 0.001) {
+			float e_thresh = v.shadow_optical.w;
+			float core = smoothstep(e_thresh, min(e_thresh + 0.35, 1.0), d * shape_w);
+			emit_sum += v.emission_rgb_energy.rgb * (core * contrib);
+		}
 	}
 
-	float final_dens = max(add_dens - sub_dens, 0.0);
-	out_tint = (add_dens > 1e-5) ? (tint_sum / add_dens) : vec3(1.0);
-	return final_dens;
+	VolSample res;
+	res.density = max(add_dens - sub_dens, 0.0);
+	if (add_dens > 1e-5) {
+		float inv_add = 1.0 / add_dens;
+		res.tint = tint_sum * inv_add;
+		res.absorption = abs_sum * inv_add;
+		res.anisotropy = aniso_sum * inv_add;
+		res.emission = emit_sum * (res.density * inv_add);
+	} else {
+		res.tint = vec3(1.0);
+		res.absorption = 1.0;
+		res.anisotropy = 0.6;
+		res.emission = vec3(0.0);
+	}
+	return res;
+}
+
+float vc_sample_cloud_volumes_density_only(vec3 world_pos) {
+	VolSample vs = vc_sample_cloud_volumes(world_pos, false);
+	return vs.density * vs.absorption;
 }
 
 vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, out float out_vol_dist) {
@@ -207,19 +243,21 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			rem -= slen;
 		}
 		vec3 pos = ro + rd * t;
-		vec3 tint;
-		float dens = vc_sample_cloud_volumes_density(pos, true, tint);
+		VolSample vs = vc_sample_cloud_volumes(pos, true);
+		float dens = vs.density;
 		if (dens <= 1e-4) {
 			continue;
 		}
 
-		// 4-step lightweight self-shadow march along sun_dir.
+		float local_abs = vc.light_absorption * vs.absorption;
+		float local_phase = mix(vc_hg_phase(cos_theta, vs.anisotropy), vc_hg_phase(cos_theta, vc.back_anisotropy), 0.25);
+
+		// 4-step lightweight self-shadow march along sun_dir (weighted by per-volume absorption).
 		float od_light = 0.0;
-		vec3 dummy_tint;
 		float lt = light_ds_base * 0.5;
 		float lstep = light_ds_base;
 		for (int l = 0; l < 4; ++l) {
-			float ld = vc_sample_cloud_volumes_density(pos + sun_dir * lt, false, dummy_tint);
+			float ld = vc_sample_cloud_volumes_density_only(pos + sun_dir * lt);
 			od_light += ld * lstep;
 			lt += lstep;
 			lstep *= 1.65;
@@ -232,7 +270,8 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float c_att = 1.0;
 		for (int o = 0; o < octaves; ++o) {
 			float b_beer = exp(-od_light * vc.light_absorption * b_att);
-			float p_term = mix(vc_dual_lobe_phase(cos_theta * c_att), phase + silver_peak, (o == 0) ? 1.0 : 0.0);
+			float p_o = mix(vc_hg_phase(cos_theta * c_att, vs.anisotropy), vc_hg_phase(cos_theta * c_att, vc.back_anisotropy), 0.25);
+			float p_term = mix(p_o, local_phase + silver_peak, (o == 0) ? 1.0 : 0.0);
 			ms_scatter += a_att * b_beer * p_term;
 			a_att *= 0.55;
 			b_att *= 0.48;
@@ -244,7 +283,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
 
 		if (has_sec_light) {
-			float sec_od = vc_sample_cloud_volumes_density(pos + sec_dir * light_ds_base, false, dummy_tint) * light_ds_base * 2.5;
+			float sec_od = vc_sample_cloud_volumes_density_only(pos + sec_dir * light_ds_base) * light_ds_base * 2.5;
 			float sec_trans = exp(-sec_od * vc.light_absorption) * 0.65 + exp(-sec_od * vc.light_absorption * 0.35) * 0.35;
 			direct_lit += sec_col * sec_trans * sec_phase * 2.0;
 		}
@@ -259,19 +298,19 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			if (d2 < r * r) {
 				float d = sqrt(max(d2, 1e-4));
 				float att = vc_omni_attenuation(d, 1.0 / r, vc.point_light_color_energy[p].w);
-				float mid_d = vc_sample_cloud_volumes_density(pos + to_l * 0.45, false, dummy_tint);
+				float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l * 0.45);
 				float p_od = mid_d * d * vc.light_absorption * 0.55;
 				float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
 				float p_cos = dot(rd, to_l / d);
-				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, 0.45), 0.65);
+				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
 				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_trans * p_phase * 4.0 * VC_PI);
 			}
 		}
 
 		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6);
-		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * tint;
+		float sigma_t = dens * local_abs;
+		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
 
-		float sigma_t = dens * vc.light_absorption;
 		float step_T = exp(-sigma_t * ds);
 		vec3 step_int = (scatter_col - scatter_col * step_T) / max(sigma_t, 1e-5);
 		float w = transmittance * (1.0 - step_T);
