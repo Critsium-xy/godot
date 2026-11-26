@@ -8,7 +8,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(r16f, set = 0, binding = 1) uniform restrict writeonly image2D shadow_map_out;
+layout(rgba16f, set = 0, binding = 1) uniform restrict writeonly image2D shadow_map_out;
 layout(set = 0, binding = 2) uniform sampler2D weather_tex;
 layout(set = 0, binding = 3) uniform sampler3D shape_tex;
 layout(set = 0, binding = 4) uniform sampler3D detail_tex;
@@ -74,7 +74,7 @@ void main() {
 
 	float sun_up = smoothstep(0.01, 0.14, vc.sun_direction.y);
 	if (sun_up <= 0.001 || sp.strength <= 0.001) {
-		imageStore(shadow_map_out, px, vec4(1.0, 0.0, 0.0, 0.0));
+		imageStore(shadow_map_out, px, vec4(1.0, 1.0, -32000.0, -32000.0));
 		return;
 	}
 
@@ -102,7 +102,10 @@ void main() {
 	}
 
 	// Lightweight ground shadow projection for ground-level CloudVolume3D nodes (aligned to Forward+ dy >= 0.12 slope & disjoint span merging).
+	// Also record caster world-Y bounds (vol_bot_y, vol_top_y) so surfaces above a CloudVolume3D never receive upward-projected shadows.
 	float od_vol = 0.0;
+	float vol_bot_y = -32000.0;
+	float vol_top_y = -32000.0;
 	int vcount = min(vc.cloud_volume_count, 32);
 	if (vcount > 0) {
 		float vol_dy = max(vc.sun_direction.y, 0.12);
@@ -145,6 +148,8 @@ void main() {
 					spans[merged_count++] = spans[i];
 				}
 			}
+			vol_bot_y = clamp((ro + vol_rd * spans[0].x).y, -32000.0, 32000.0);
+			vol_top_y = clamp((ro + vol_rd * spans[merged_count - 1].y).y, -32000.0, 32000.0);
 			float active_len = 0.0;
 			for (int i = 0; i < merged_count; ++i) {
 				active_len += spans[i].y - spans[i].x;
@@ -170,12 +175,14 @@ void main() {
 	}
 
 	float sigma_shadow = (3000.0 / thickness) * 0.018 * vc.light_absorption;
-	float trans = exp(-od_sky * sigma_shadow - od_vol * vc.light_absorption);
+	float trans_sky = exp(-od_sky * sigma_shadow);
+	float trans_vol = exp(-od_vol * vc.light_absorption);
 
 	// Smooth border fade near the outer 8% of the shadow map so coverage never hard-clips.
 	vec2 edge = smoothstep(vec2(0.0), vec2(0.08), uv) * smoothstep(vec2(1.0), vec2(0.92), uv);
 	float mask = sp.strength * sun_up * edge.x * edge.y;
-	float shadow_val = mix(1.0, trans, mask);
+	float s_sky = mix(1.0, trans_sky, mask);
+	float s_vol = mix(1.0, trans_vol, mask);
 
-	imageStore(shadow_map_out, px, vec4(shadow_val, 0.0, 0.0, 0.0));
+	imageStore(shadow_map_out, px, vec4(s_sky, s_vol, vol_bot_y, vol_top_y));
 }

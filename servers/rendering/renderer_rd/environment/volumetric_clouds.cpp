@@ -131,7 +131,7 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 
 	shadow_map_size = p_size;
 	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	tf.texture_type = RD::TEXTURE_TYPE_2D;
 	tf.width = p_size;
 	tf.height = p_size;

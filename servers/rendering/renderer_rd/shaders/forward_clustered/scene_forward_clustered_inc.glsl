@@ -537,18 +537,37 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
 		return 1.0;
 	}
-	float s;
+	vec2 inv_tex = vec2(1.0) / vec2(textureSize(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), 0));
+	vec2 s_rg;
+	vec2 h_ofs;
 	if (use_pcf) {
-		vec2 ofs = vec2(0.85) / vec2(textureSize(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), 0));
-		s = 0.25 * (textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-ofs.x, -ofs.y), 0.0).r +
-						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(ofs.x, -ofs.y), 0.0).r +
-						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-ofs.x, ofs.y), 0.0).r +
-						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(ofs.x, ofs.y), 0.0).r);
+		h_ofs = inv_tex * 0.85;
+		s_rg = 0.25 * (textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-h_ofs.x, -h_ofs.y), 0.0).rg +
+							  textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(h_ofs.x, -h_ofs.y), 0.0).rg +
+							  textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-h_ofs.x, h_ofs.y), 0.0).rg +
+							  textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(h_ofs.x, h_ofs.y), 0.0).rg);
 	} else {
-		s = textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
+		h_ofs = inv_tex * 0.5;
+		s_rg = textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv, 0.0).rg;
 	}
+
 	float alt_fade = smoothstep(cloud_floor, cloud_ceiling, world_pos.y);
-	return mix(s, 1.0, alt_fade);
+	float s_sky = mix(s_rg.r, 1.0, alt_fade);
+
+	float s_vol = 1.0;
+	if (s_rg.g < 0.999) {
+		// Fetch nearest caster height bounds (bot_y, top_y) from the 2x2 neighborhood so bilinear filtering never blends -32000 sentinels,
+		// and surfaces above a CloudVolume3D never receive upward-projected shadows.
+		vec2 h0 = textureLod(sampler2D(cloud_shadow_map, SAMPLER_NEAREST_CLAMP), uv + vec2(-h_ofs.x, -h_ofs.y), 0.0).ba;
+		vec2 h1 = textureLod(sampler2D(cloud_shadow_map, SAMPLER_NEAREST_CLAMP), uv + vec2(h_ofs.x, -h_ofs.y), 0.0).ba;
+		vec2 h2 = textureLod(sampler2D(cloud_shadow_map, SAMPLER_NEAREST_CLAMP), uv + vec2(-h_ofs.x, h_ofs.y), 0.0).ba;
+		vec2 h3 = textureLod(sampler2D(cloud_shadow_map, SAMPLER_NEAREST_CLAMP), uv + vec2(h_ofs.x, h_ofs.y), 0.0).ba;
+		float vol_bot_y = max(max(h0.x, h1.x), max(h2.x, h3.x));
+		float vol_top_y = max(max(h0.y, h1.y), max(h2.y, h3.y));
+		float vol_fade = smoothstep(vol_bot_y, max(vol_top_y, vol_bot_y + 0.5), world_pos.y);
+		s_vol = mix(s_rg.g, 1.0, vol_fade);
+	}
+	return s_sky * s_vol;
 }
 
 #endif
