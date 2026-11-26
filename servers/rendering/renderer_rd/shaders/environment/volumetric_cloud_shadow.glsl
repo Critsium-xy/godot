@@ -44,7 +44,7 @@ float vc_shadow_sample_volumes(vec3 world_pos) {
 		if (any(greaterThan(abs(lp), half_size))) {
 			continue;
 		}
-		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, v.density_cov_fade_blend.z);
+		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, max(v.density_cov_fade_blend.z, 0.45));
 		if (shape_w <= 0.001) {
 			continue;
 		}
@@ -60,8 +60,8 @@ float vc_shadow_sample_volumes(vec3 world_pos) {
 		float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
 		float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0) * shape_w;
 		float d = clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
-		d = smoothstep(0.0, 0.55, d);
-		add_dens += d * vol_dens * 2.5;
+		// Soft penumbra falloff for natural cloud shadows without hard cutoff edges.
+		add_dens += (d * shape_w) * vol_dens * 1.4;
 	}
 	return max(add_dens - sub_dens, 0.0);
 }
