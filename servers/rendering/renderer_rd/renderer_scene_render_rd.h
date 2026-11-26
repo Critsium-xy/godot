@@ -214,6 +214,12 @@ public:
 	virtual void volumetric_cloud_initialize(RID p_rid) override;
 	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) override;
 
+	virtual RID cloud_volume_allocate() override;
+	virtual void cloud_volume_initialize(RID p_rid) override;
+	virtual void cloud_volume_set_transform(RID p_volume, const Transform3D &p_transform) override;
+	virtual void cloud_volume_set_visible(RID p_volume, bool p_visible) override;
+	virtual void cloud_volume_set_parameters(RID p_volume, const Dictionary &p_params) override;
+
 	/* ENVIRONMENT API */
 
 	virtual void environment_glow_set_use_bicubic_upscale(bool p_enable) override;

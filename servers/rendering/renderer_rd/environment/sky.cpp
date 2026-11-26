@@ -1107,7 +1107,7 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	}
 
 	bool sun_scatter_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment) && RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment) > 0.001;
-	bool has_active_clouds = VolumetricCloudsRD::get_singleton() && VolumetricCloudsRD::get_singleton()->is_cloud_active(RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment));
+	bool has_active_clouds = VolumetricCloudsRD::get_singleton() && VolumetricCloudsRD::get_singleton()->is_sky_cloud_active(RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment));
 	sky_scene_state.ubo.directional_light_count = 0;
 	if (shader_data->uses_light || sun_scatter_enabled || has_active_clouds) {
 		const PagedArray<RID> &lights = *p_render_data->lights;

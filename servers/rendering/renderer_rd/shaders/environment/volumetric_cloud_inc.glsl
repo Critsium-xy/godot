@@ -105,11 +105,63 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float god_rays_threshold;
 
 	float god_rays_shadow_darkening;
-	float _pad_god_rays0;
-	float _pad_god_rays1;
-	float _pad_god_rays2;
+	int cloud_volume_count;
+	float sky_cloud_active;
+	float _pad_god_rays;
 }
 vc;
+
+struct CloudVolumeGPU {
+	vec4 inv_xform_row0; // world-to-local row 0 (xyz = basis row 0, w = tx)
+	vec4 inv_xform_row1; // world-to-local row 1 (xyz = basis row 1, w = ty)
+	vec4 inv_xform_row2; // world-to-local row 2 (xyz = basis row 2, w = tz)
+	vec4 half_size_shape; // xyz = half_size, w = shape (0=BOX, 1=ELLIPSOID, 2=CYLINDER)
+	vec4 density_cov_fade_blend; // x = density, y = coverage, z = edge_fade, w = blend_mode (0=ADD, 1=SUBTRACT)
+	vec4 albedo_scale; // rgb = linear albedo, w = noise_scale
+	vec4 wind_detail_shadow; // xy = wind_offset, z = detail_erosion, w = cast_shadow (1.0/0.0)
+};
+
+vec3 vc_vol_to_local_pos(CloudVolumeGPU v, vec3 p) {
+	return vec3(
+			dot(v.inv_xform_row0.xyz, p) + v.inv_xform_row0.w,
+			dot(v.inv_xform_row1.xyz, p) + v.inv_xform_row1.w,
+			dot(v.inv_xform_row2.xyz, p) + v.inv_xform_row2.w);
+}
+
+vec3 vc_vol_to_local_dir(CloudVolumeGPU v, vec3 d) {
+	return vec3(
+			dot(v.inv_xform_row0.xyz, d),
+			dot(v.inv_xform_row1.xyz, d),
+			dot(v.inv_xform_row2.xyz, d));
+}
+
+bool vc_vol_intersect_box(vec3 local_ro, vec3 local_rd, vec3 half_size, out float t0, out float t1) {
+	vec3 inv_d = 1.0 / mix(local_rd, vec3(1e-6), lessThan(abs(local_rd), vec3(1e-6)));
+	vec3 t_a = (-half_size - local_ro) * inv_d;
+	vec3 t_b = (half_size - local_ro) * inv_d;
+	vec3 t_min = min(t_a, t_b);
+	vec3 t_max = max(t_a, t_b);
+	t0 = max(t_min.x, max(t_min.y, t_min.z));
+	t1 = min(t_max.x, min(t_max.y, t_max.z));
+	return t1 > t0;
+}
+
+float vc_vol_shape_weight(vec3 local_p, vec3 half_size, float shape, float edge_fade) {
+	vec3 q = local_p / max(half_size, vec3(0.05));
+	float inside;
+	if (shape < 0.5) {
+		// BOX
+		vec3 d = 1.0 - abs(q);
+		inside = min(d.x, min(d.y, d.z));
+	} else if (shape < 1.5) {
+		// ELLIPSOID
+		inside = 1.0 - length(q);
+	} else {
+		// CYLINDER
+		inside = min(1.0 - length(q.xz), 1.0 - abs(q.y));
+	}
+	return smoothstep(0.0, max(edge_fade, 0.01), inside);
+}
 
 float vc_remap(float v, float lo1, float hi1, float lo2, float hi2) {
 	return lo2 + (v - lo1) * (hi2 - lo2) / max(hi1 - lo1, 1e-6);

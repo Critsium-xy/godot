@@ -103,6 +103,26 @@ void RendererSceneRenderRD::volumetric_cloud_set_parameters(RID p_cloud, const D
 	volumetric_clouds.set_parameters(p_cloud, p_params);
 }
 
+RID RendererSceneRenderRD::cloud_volume_allocate() {
+	return volumetric_clouds.allocate_volume_rid();
+}
+
+void RendererSceneRenderRD::cloud_volume_initialize(RID p_rid) {
+	volumetric_clouds.initialize_volume_rid(p_rid);
+}
+
+void RendererSceneRenderRD::cloud_volume_set_transform(RID p_volume, const Transform3D &p_transform) {
+	volumetric_clouds.set_volume_transform(p_volume, p_transform);
+}
+
+void RendererSceneRenderRD::cloud_volume_set_visible(RID p_volume, bool p_visible) {
+	volumetric_clouds.set_volume_visible(p_volume, p_visible);
+}
+
+void RendererSceneRenderRD::cloud_volume_set_parameters(RID p_volume, const Dictionary &p_params) {
+	volumetric_clouds.set_volume_parameters(p_volume, p_params);
+}
+
 void RendererSceneRenderRD::environment_glow_set_use_bicubic_upscale(bool p_enable) {
 	glow_bicubic_upscale = p_enable;
 }
@@ -1629,6 +1649,8 @@ bool RendererSceneRenderRD::free(RID p_rid) {
 		RendererRD::Fog::get_singleton()->fog_instance_free(p_rid);
 	} else if (volumetric_clouds.owns_rid(p_rid)) {
 		volumetric_clouds.free_rid(p_rid);
+	} else if (volumetric_clouds.owns_volume_rid(p_rid)) {
+		volumetric_clouds.free_volume_rid(p_rid);
 	} else {
 		return false;
 	}

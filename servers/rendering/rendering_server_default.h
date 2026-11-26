@@ -867,6 +867,11 @@ public:
 	FUNC2(volumetric_cloud_set_parameters, RID, const Dictionary &)
 	FUNC2(environment_set_volumetric_cloud, RID, RID)
 
+	FUNCRIDSPLIT(cloud_volume)
+	FUNC2(cloud_volume_set_transform, RID, const Transform3D &)
+	FUNC2(cloud_volume_set_visible, RID, bool)
+	FUNC2(cloud_volume_set_parameters, RID, const Dictionary &)
+
 	/* ENVIRONMENT */
 
 	FUNCRIDSPLIT(environment)

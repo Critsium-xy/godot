@@ -121,6 +121,36 @@ public:
 		uint64_t version = 1;
 	};
 
+	static constexpr int MAX_CLOUD_VOLUMES = 32;
+
+	struct CloudVolumeData {
+		Transform3D transform;
+		bool visible = false;
+		int shape = 1; // 0 = BOX, 1 = ELLIPSOID, 2 = CYLINDER
+		int blend_mode = 0; // 0 = ADD, 1 = SUBTRACT
+		Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
+		float edge_fade = 0.35f;
+		float density = 0.06f;
+		float coverage = 0.70f;
+		float noise_scale = 1.0f;
+		float detail_erosion = 0.35f;
+		Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Vector2 wind_direction = Vector2(1.0f, 0.0f);
+		float wind_speed = 2.0f;
+		bool cast_shadow = true;
+	};
+
+	struct CloudVolumeGPU {
+		float inv_xform_row0[4]; // world-to-local row 0 (xyz = basis row 0, w = tx)
+		float inv_xform_row1[4]; // world-to-local row 1 (xyz = basis row 1, w = ty)
+		float inv_xform_row2[4]; // world-to-local row 2 (xyz = basis row 2, w = tz)
+		float half_size_shape[4]; // xyz = half_size, w = float(shape)
+		float density_cov_fade_blend[4]; // x = density, y = coverage, z = edge_fade, w = float(blend_mode)
+		float albedo_scale[4]; // rgb = linear albedo, w = noise_scale
+		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = cast_shadow (1.0/0.0)
+	};
+	static_assert(sizeof(CloudVolumeGPU) == 112);
+
 	struct CloudShadowParams {
 		bool active = false;
 		RID shadow_map;
@@ -279,10 +309,13 @@ private:
 		float god_rays_threshold;
 
 		float god_rays_shadow_darkening;
-		float _pad_god_rays[3];
+		int32_t cloud_volume_count;
+		float sky_cloud_active;
+		float _pad_god_rays;
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
+	mutable RID_Owner<CloudVolumeData, true> volume_owner;
 
 	// Shaders & pipelines.
 	VolumetricCloudNoiseShaderRD noise_shader;
@@ -314,6 +347,7 @@ private:
 	RID sky_octmap_pipeline;
 
 	RID ubo;
+	RID volume_ssbo;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
 
@@ -349,6 +383,7 @@ private:
 
 	void _ensure_default_noises();
 	void _ensure_refl_octmap();
+	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 
@@ -365,6 +400,16 @@ public:
 	void set_parameters(RID p_rid, const Dictionary &p_params);
 	const CloudData *get_cloud_data(RID p_rid) const { return cloud_owner.get_or_null(p_rid); }
 
+	RID allocate_volume_rid();
+	void initialize_volume_rid(RID p_rid);
+	bool owns_volume_rid(RID p_rid) const { return volume_owner.owns(p_rid); }
+	void free_volume_rid(RID p_rid);
+	void set_volume_transform(RID p_rid, const Transform3D &p_transform);
+	void set_volume_visible(RID p_rid, bool p_visible);
+	void set_volume_parameters(RID p_rid, const Dictionary &p_params);
+
+	bool is_sky_cloud_active(RID p_cloud_rid) const;
+	bool has_visible_cloud_volumes() const;
 	bool is_cloud_active(RID p_cloud_rid) const;
 
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);

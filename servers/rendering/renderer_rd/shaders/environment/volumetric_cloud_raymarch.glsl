@@ -19,6 +19,195 @@ layout(set = 0, binding = 8) uniform sampler2D height_profile_1_tex;
 layout(set = 0, binding = 9) uniform sampler2D height_profile_2_tex;
 layout(set = 0, binding = 10) uniform sampler2D transmittance_lut;
 layout(set = 0, binding = 11) uniform sampler2D cloud_shadow_map;
+layout(set = 0, binding = 12, std430) readonly buffer CloudVolumeBuffer {
+	CloudVolumeGPU data[];
+}
+cloud_volumes;
+
+float vc_sample_cloud_volumes_density(vec3 world_pos, bool high_detail, out vec3 out_tint) {
+	int count = min(vc.cloud_volume_count, 32);
+	float add_dens = 0.0;
+	float sub_dens = 0.0;
+	vec3 tint_sum = vec3(0.0);
+
+	for (int i = 0; i < count; ++i) {
+		CloudVolumeGPU v = cloud_volumes.data[i];
+		vec3 half_size = v.half_size_shape.xyz;
+		vec3 lp = vc_vol_to_local_pos(v, world_pos);
+		if (any(greaterThan(abs(lp), half_size))) {
+			continue;
+		}
+		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, v.density_cov_fade_blend.z);
+		if (shape_w <= 0.001) {
+			continue;
+		}
+
+		float vol_dens = v.density_cov_fade_blend.x;
+		float blend_mode = v.density_cov_fade_blend.w;
+		if (blend_mode > 0.5) {
+			// SUBTRACT: carve smooth hole in overlapping volumes.
+			sub_dens += shape_w * max(vol_dens, 0.05) * 4.0;
+			continue;
+		}
+
+		float cov = v.density_cov_fade_blend.y;
+		float n_scale = max(v.albedo_scale.w, 0.05);
+		vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
+		vec3 shape_uv = wpos / (24.0 * n_scale);
+		vec4 shape_s = textureLod(shape_tex, shape_uv, 0.0);
+		float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
+		float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0);
+		base_c *= shape_w;
+
+		float d = clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+		if (d <= 0.001) {
+			continue;
+		}
+
+		float det_ero = v.wind_detail_shadow.z;
+		if (high_detail && det_ero > 0.001) {
+			vec3 det_uv = wpos / (7.5 * n_scale);
+			vec3 det_s = textureLod(detail_tex, det_uv, 0.0).rgb;
+			float det_fbm = det_s.r * 0.625 + det_s.g * 0.25 + det_s.b * 0.125;
+			float erosion = (1.0 - det_fbm) * det_ero * mix(0.28, 0.82, 1.0 - d);
+			d = clamp(vc_remap(d, erosion, 1.0, 0.0, 1.0), 0.0, 1.0);
+		}
+		// Crisp cumulus billow shaping so local volumes look like sculpted clouds instead of soft mist.
+		d = smoothstep(0.0, 0.55, d);
+
+		float contrib = d * vol_dens * 4.5;
+		add_dens += contrib;
+		tint_sum += v.albedo_scale.rgb * contrib;
+	}
+
+	float final_dens = max(add_dens - sub_dens, 0.0);
+	out_tint = (add_dens > 1e-5) ? (tint_sum / add_dens) : vec3(1.0);
+	return final_dens;
+}
+
+vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, out float out_vol_dist) {
+	out_vol_dist = scene_dist;
+	int count = min(vc.cloud_volume_count, 32);
+	if (count <= 0) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+
+	// Analytical ray-box slab test against all ADD volumes; early-out pixels that miss everything.
+	float t_start = scene_dist;
+	float t_end = 0.0;
+	for (int i = 0; i < count; ++i) {
+		CloudVolumeGPU v = cloud_volumes.data[i];
+		if (v.density_cov_fade_blend.w > 0.5) {
+			continue; // Skip SUBTRACT volumes for bounding span
+		}
+		vec3 lro = vc_vol_to_local_pos(v, ro);
+		vec3 lrd = vc_vol_to_local_dir(v, rd);
+		float t0, t1;
+		if (vc_vol_intersect_box(lro, lrd, v.half_size_shape.xyz, t0, t1)) {
+			t0 = max(t0, 0.0);
+			t1 = min(t1, scene_dist);
+			if (t1 > t0 + 0.01) {
+				t_start = min(t_start, t0);
+				t_end = max(t_end, t1);
+			}
+		}
+	}
+
+	if (t_end <= t_start + 0.01) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+
+	float total_len = t_end - t_start;
+	int steps = clamp(int(ceil(total_len * 0.45)), 16, 32);
+	float ds = total_len / float(steps);
+	float light_ds_base = clamp(total_len * 0.055, 0.5, 25.0);
+
+	// Primary sun/moon light with atmospheric transmittance tint.
+	vec3 sun_dir = vc.sun_direction;
+	vec3 sun_col = vc.sun_color * vc.sun_energy;
+	if (vc.transmittance_lut_active > 0.5) {
+		sun_col *= vc_sample_transmittance(transmittance_lut, max(ro.y, 10.0), sun_dir.y);
+	}
+	float sun_elev = smoothstep(-0.04, 0.08, sun_dir.y);
+	sun_col *= sun_elev;
+
+	// Sky ambient irradiance.
+	vec3 sky_amb = vc.ambient_color;
+	if (vc.sky_lut_active > 0.5) {
+		vec3 sky_up = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0));
+		vec3 sky_hor = vc_sample_sky_lut(sky_lut, normalize(vec3(rd.x, 0.15, rd.z)));
+		sky_amb = mix(sky_amb, (sky_up * 0.55 + sky_hor * 0.45) * 0.9, vc.ambient_sky_affect);
+	}
+
+	float cos_theta = dot(rd, sun_dir);
+	float phase = vc_dual_lobe_phase(cos_theta);
+	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * vc.silver_lining_intensity * 0.65;
+	int octaves = clamp(vc.multi_scatter_octaves, 1, 4);
+
+	vec3 accum = vec3(0.0);
+	float transmittance = 1.0;
+	float dist_sum = 0.0;
+	float weight_sum = 0.0;
+
+	for (int s = 0; s < steps; ++s) {
+		if (transmittance < 0.015) {
+			break;
+		}
+		float t = t_start + (float(s) + jitter) * ds;
+		vec3 pos = ro + rd * t;
+		vec3 tint;
+		float dens = vc_sample_cloud_volumes_density(pos, true, tint);
+		if (dens <= 1e-4) {
+			continue;
+		}
+
+		// 4-step lightweight self-shadow march along sun_dir.
+		float od_light = 0.0;
+		vec3 dummy_tint;
+		float lt = light_ds_base * 0.5;
+		float lstep = light_ds_base;
+		for (int l = 0; l < 4; ++l) {
+			float ld = vc_sample_cloud_volumes_density(pos + sun_dir * lt, false, dummy_tint);
+			od_light += ld * lstep;
+			lt += lstep;
+			lstep *= 1.65;
+		}
+
+		// Multi-scattering Beer-Lambert + Beer-Powder.
+		float ms_scatter = 0.0;
+		float a_att = 1.0;
+		float b_att = 1.0;
+		float c_att = 1.0;
+		for (int o = 0; o < octaves; ++o) {
+			float b_beer = exp(-od_light * vc.light_absorption * b_att);
+			float p_term = mix(vc_dual_lobe_phase(cos_theta * c_att), phase + silver_peak, (o == 0) ? 1.0 : 0.0);
+			ms_scatter += a_att * b_beer * p_term;
+			a_att *= 0.55;
+			b_att *= 0.48;
+			c_att *= 0.65;
+		}
+		float powder = 1.0 - exp(-od_light * 2.0 * vc.light_absorption);
+		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
+
+		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
+		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6);
+		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * tint;
+
+		float sigma_t = dens * vc.light_absorption;
+		float step_T = exp(-sigma_t * ds);
+		vec3 step_int = (scatter_col - scatter_col * step_T) / max(sigma_t, 1e-5);
+		float w = transmittance * (1.0 - step_T);
+		accum += transmittance * step_int * sigma_t;
+		dist_sum += t * w;
+		weight_sum += w;
+		transmittance *= step_T;
+	}
+
+	if (weight_sum > 1e-4) {
+		out_vol_dist = dist_sum / weight_sum;
+	}
+	return vec4(accum, transmittance);
+}
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -45,10 +234,25 @@ void main() {
 
 	float jitter = vc_temporal_jitter(px, vc.frame_index);
 	float cloud_dist = scene_dist;
-	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
-	vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
-	cloud.rgb = cloud.rgb * shafts.a + shafts.rgb;
-	cloud.a *= shafts.a;
+	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
+
+	if (vc.sky_cloud_active > 0.5) {
+		cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
+		vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
+		cloud.rgb = cloud.rgb * shafts.a + shafts.rgb;
+		cloud.a *= shafts.a;
+	}
+
+	if (vc.cloud_volume_count > 0) {
+		float vol_dist = scene_dist;
+		vec4 vol_cloud = vc_march_cloud_volumes(vc.cam_pos, rd, scene_dist, jitter, vol_dist);
+		// Composite near-field CloudVolume3D in front of far-field sky clouds.
+		cloud.rgb = vol_cloud.rgb + cloud.rgb * vol_cloud.a;
+		cloud.a *= vol_cloud.a;
+		if (vol_cloud.a < 0.995) {
+			cloud_dist = min(cloud_dist, vol_dist);
+		}
+	}
 
 	imageStore(raw_color_out, px, cloud);
 	imageStore(raw_depth_out, px, vec4(cloud_dist, scene_dist, 0.0, 0.0));

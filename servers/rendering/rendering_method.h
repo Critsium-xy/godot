@@ -159,6 +159,12 @@ public:
 	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) {}
 	virtual void environment_set_volumetric_cloud(RID p_env, RID p_cloud) {}
 
+	virtual RID cloud_volume_allocate() { return RID(); }
+	virtual void cloud_volume_initialize(RID p_rid) {}
+	virtual void cloud_volume_set_transform(RID p_volume, const Transform3D &p_transform) {}
+	virtual void cloud_volume_set_visible(RID p_volume, bool p_visible) {}
+	virtual void cloud_volume_set_parameters(RID p_volume, const Dictionary &p_params) {}
+
 	/* COMPOSITOR EFFECT API */
 
 	virtual RID compositor_effect_allocate() = 0;
