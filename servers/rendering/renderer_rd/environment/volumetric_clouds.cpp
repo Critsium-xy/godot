@@ -909,7 +909,8 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.sun_color[0] = p_primary_color.r;
 	u.sun_color[1] = p_primary_color.g;
 	u.sun_color[2] = p_primary_color.b;
-	u.coverage = CLAMP(cd->coverage, 0.0f, 1.0f);
+	// Compensate slightly for skipping high-frequency detail erosion in the low-res reflection cache.
+	u.coverage = CLAMP(cd->coverage - CLAMP(cd->detail_erosion, 0.0f, 1.0f) * 0.06f, 0.0f, 1.0f);
 
 	Color amb_lin = cd->ambient_color.srgb_to_linear();
 	u.ambient_color[0] = amb_lin.r;
@@ -923,11 +924,13 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.cloud_scale = sc;
 
 	u.vertical_noise_detail = MAX(cd->vertical_noise_detail, 0.05f);
-	u.detail_erosion = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
+	// Disable high-frequency 3D detail erosion & curl in the 192x192 reflection cache:
+	// eliminates motion shimmering/aliasing AND skips 3D detail texture fetches (faster).
+	u.detail_erosion = 0.0f;
 	u.detail_inversion_height = MAX(cd->detail_inversion_height, 0.0f);
 	u.coverage_density_influence = CLAMP(cd->coverage_density_influence, 0.0f, 1.0f);
 
-	u.curl_strength = MAX(cd->curl_strength, 0.0f);
+	u.curl_strength = 0.0f;
 	u.cloud_type_influence = CLAMP(cd->cloud_type_influence, 0.0f, 1.0f);
 	u.cloud_type_scale = MAX(cd->cloud_type_scale, 0.02f);
 	u.cloud_type_bias = cd->cloud_type_bias;
@@ -952,7 +955,8 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 	u.earth_radius_m = 6371000.0f;
 
-	u.sharpness = CLAMP(cd->sharpness, 0.0f, 1.0f);
+	// Soften cloud edge sharpness in the low-res reflection cache to suppress temporal aliasing.
+	u.sharpness = CLAMP(cd->sharpness, 0.0f, 1.0f) * 0.35f;
 	u.weather_map_as_mask = cd->weather_map_as_mask ? 1.0f : 0.0f;
 	u.weather_map_world_size = MAX(cd->weather_map_world_size, 100.0f);
 	u.ambient_occlusion_strength = CLAMP(cd->ambient_occlusion_strength, 0.0f, 1.0f);
