@@ -53,6 +53,10 @@ class RenderDataRD;
 
 namespace RendererRD {
 
+#ifdef RAYTRACING_ENABLED
+class HWRTScene;
+#endif
+
 class VolumetricCloudsRD {
 public:
 	struct CloudData {
@@ -332,7 +336,7 @@ private:
 		float atmos_earth_radius_km;
 		float atmos_thickness_km;
 		float transmittance_lut_active;
-		float _pad_lighting;
+		uint32_t rt_shadow_flags;
 
 		float point_light_pos_range[16][4];
 		float point_light_color_energy[16][4];
@@ -371,7 +375,8 @@ private:
 
 	VolumetricCloudRaymarchShaderRD raymarch_shader;
 	RID raymarch_shader_version;
-	RID raymarch_pipeline;
+	RID raymarch_pipelines[2]; // 0 = standard PSSM, 1 = HWRT RT shadows
+	bool rt_shadows_supported = false;
 
 	VolumetricCloudTemporalShaderRD temporal_shader;
 	RID temporal_shader_version;
@@ -488,7 +493,16 @@ public:
 			float p_exposure_scale,
 			RID p_cloud_rid);
 
-	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time);
+	struct RTShadowSettings {
+		bool enabled = false;
+		bool colored_translucent = false;
+		uint32_t max_translucent_bounces = 8;
+#ifdef RAYTRACING_ENABLED
+		HWRTScene *hwrt_scene = nullptr;
+#endif
+	};
+
+	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows = nullptr);
 
 	VolumetricCloudsRD();
 	~VolumetricCloudsRD();

@@ -1,8 +1,13 @@
 #[compute]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
+
+#ifdef ENABLE_RT_SHADOWS
+#define HWRT_SCENE_SET 1
+#include "../effects/hwrt_scene_inc.glsl"
+#endif
 
 #include "../light_data_inc.glsl"
 #include "volumetric_cloud_inc.glsl"
@@ -215,6 +220,71 @@ float vc_sample_cloud_volumes_density_only(vec3 world_pos) {
 	return vs.density * vs.absorption;
 }
 
+float vc_get_dir_shadow_opacity(float shadow_opacity, uint rt_shadow_index) {
+#ifdef ENABLE_RT_SHADOWS
+	if (rt_shadow_index != 0xFFFFFFFFu && (rt_shadow_index & 0x80000000u) != 0u) {
+		return float(rt_shadow_index & 0xFFFFu) / 65535.0;
+	}
+#endif
+	return shadow_opacity;
+}
+
+#ifdef ENABLE_RT_SHADOWS
+vec3 vc_trace_rt_shadow(vec3 origin, vec3 dir, bool allow_colored, uint max_bounces) {
+	vec3 transmittance = vec3(1.0);
+	uint translucent_hits = 0u;
+	uint cull_mask = allow_colored ? HWRT_MASK_ALL_SHADOW : HWRT_MASK_OPAQUE_SHADOW;
+	uint ray_flags = allow_colored ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, hwrt_tlas, ray_flags, cull_mask, origin, 0.002, dir, 1e6);
+
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			HWRTInstanceData inst = hwrt_instances.data[inst_idx];
+			HWRTMaterialData mat = hwrt_materials.data[inst.material_index];
+
+			if (bool(mat.flags & HWRT_MAT_FLAG_ALPHA_SCISSOR)) {
+				uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+				vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+				vec4 color_alpha = hwrt_evaluate_albedo_alpha(inst, mat, prim_id, bary);
+				if (color_alpha.a >= mat.alpha_scissor_threshold) {
+					rayQueryConfirmIntersectionEXT(rq);
+					rayQueryTerminateEXT(rq);
+				}
+				continue;
+			}
+
+			if (allow_colored && bool(mat.flags & HWRT_MAT_FLAG_TRANSPARENT)) {
+				if (translucent_hits < max_bounces) {
+					uint prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+					vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+					vec4 color_alpha = hwrt_evaluate_albedo_alpha(inst, mat, prim_id, bary);
+					float alpha = clamp(color_alpha.a, 0.0, 1.0);
+					vec3 tint = clamp(color_alpha.rgb, vec3(0.0), vec3(1.0)) * clamp(mat.uv1_offset_trans.w, 0.0, 1.0);
+					transmittance *= mix(vec3(1.0), tint, alpha);
+					translucent_hits++;
+					if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.004) {
+						rayQueryConfirmIntersectionEXT(rq);
+						rayQueryTerminateEXT(rq);
+					}
+				}
+				continue;
+			}
+
+			rayQueryConfirmIntersectionEXT(rq);
+			rayQueryTerminateEXT(rq);
+		}
+	}
+
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+		return vec3(0.0);
+	}
+	return transmittance;
+}
+#endif
+
 float vc_sample_directional_shadow(vec3 view_pos, int dl_idx) {
 	if (view_pos.z < directional_lights.data[dl_idx].fade_to) {
 		return 1.0;
@@ -352,13 +422,14 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * vc.silver_lining_intensity * 0.65;
 	int octaves = clamp(vc.multi_scatter_octaves, 1, 4);
 
-	// Match primary/secondary directional lights to Godot's PSSM DirectionalLights buffer once per pixel.
+	// Match primary/secondary directional lights to Godot's PSSM / RT DirectionalLights buffer once per pixel.
 	int primary_dl_idx = -1;
 	int secondary_dl_idx = -1;
 	if (vc.directional_light_count > 0u) {
 		uint dl_count = min(vc.directional_light_count, uint(MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS));
 		for (uint i = 0u; i < dl_count; ++i) {
-			if (directional_lights.data[i].shadow_opacity <= 0.001) {
+			float dl_opacity = vc_get_dir_shadow_opacity(directional_lights.data[i].shadow_opacity, directional_lights.data[i].rt_shadow_index);
+			if (dl_opacity <= 0.001) {
 				continue;
 			}
 			vec3 dl_world = normalize(mat3(vc.cam_transform) * directional_lights.data[i].direction);
@@ -369,6 +440,10 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			}
 		}
 	}
+#ifdef ENABLE_RT_SHADOWS
+	bool rt_allow_colored = bool(vc.rt_shadow_flags & 1u);
+	uint rt_max_bounces = max((vc.rt_shadow_flags >> 8u) & 0xFFu, 1u);
+#endif
 
 	vec3 accum = vec3(0.0);
 	float transmittance = 1.0;
@@ -429,24 +504,46 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float powder = 1.0 - exp(-od_light * 2.0 * vc.light_absorption);
 		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
 
-		float sun_geo_shadow = 1.0;
-		float sec_geo_shadow = 1.0;
+		vec3 sun_geo_shadow = vec3(1.0);
+		vec3 sec_geo_shadow = vec3(1.0);
 		if (vs.receive_shadow > 0.001 && (primary_dl_idx >= 0 || secondary_dl_idx >= 0)) {
 			vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
 			if (primary_dl_idx >= 0) {
-				sun_geo_shadow = mix(1.0, vc_sample_directional_shadow(view_pos, primary_dl_idx), vs.receive_shadow);
+				vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+				if (directional_lights.data[primary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
+					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[primary_dl_idx].shadow_opacity, directional_lights.data[primary_dl_idx].rt_shadow_index);
+					vec3 rt_vis = vc_trace_rt_shadow(pos, sun_dir, rt_allow_colored, rt_max_bounces);
+					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
+				} else
+#endif
+				if (directional_lights.data[primary_dl_idx].shadow_opacity > 0.001) {
+					s_vis = vec3(vc_sample_directional_shadow(view_pos, primary_dl_idx));
+				}
+				sun_geo_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 			}
 			if (secondary_dl_idx >= 0) {
-				sec_geo_shadow = mix(1.0, vc_sample_directional_shadow(view_pos, secondary_dl_idx), vs.receive_shadow);
+				vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+				if (directional_lights.data[secondary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
+					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[secondary_dl_idx].shadow_opacity, directional_lights.data[secondary_dl_idx].rt_shadow_index);
+					vec3 rt_vis = vc_trace_rt_shadow(pos, sec_dir, rt_allow_colored, rt_max_bounces);
+					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
+				} else
+#endif
+				if (directional_lights.data[secondary_dl_idx].shadow_opacity > 0.001) {
+					s_vis = vec3(vc_sample_directional_shadow(view_pos, secondary_dl_idx));
+				}
+				sec_geo_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 			}
 		}
 
-		vec3 direct_lit = sun_col * (ms_scatter * powder_mix * 2.4 * sun_geo_shadow);
+		vec3 direct_lit = sun_col * sun_geo_shadow * (ms_scatter * powder_mix * 2.4);
 
 		if (has_sec_light) {
 			float sec_od = vc_sample_cloud_volumes_density_only(pos + sec_dir * light_ds_base) * light_ds_base * 2.5;
 			float sec_trans = exp(-sec_od * vc.light_absorption) * 0.65 + exp(-sec_od * vc.light_absorption * 0.35) * 0.35;
-			direct_lit += sec_col * (sec_trans * sec_phase * 2.0 * sec_geo_shadow);
+			direct_lit += sec_col * sec_geo_shadow * (sec_trans * sec_phase * 2.0);
 		}
 
 		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation + 1-tap midpoint transmittance).
@@ -468,7 +565,8 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			}
 		}
 
-		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6) * mix(0.75, 1.0, sun_geo_shadow);
+		float sun_shadow_luma = max(sun_geo_shadow.r, max(sun_geo_shadow.g, sun_geo_shadow.b));
+		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6) * mix(0.75, 1.0, sun_shadow_luma);
 		float sigma_t = dens * local_abs;
 		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
 

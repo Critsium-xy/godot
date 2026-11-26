@@ -31,6 +31,9 @@
 #include "volumetric_clouds.h"
 
 #include "core/config/project_settings.h"
+#ifdef RAYTRACING_ENABLED
+#include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
+#endif
 #include "servers/rendering/renderer_rd/environment/atmosphere.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -234,12 +237,28 @@ void VolumetricCloudsRD::init() {
 		sky_baked_shader_version = sky_baked_shader.version_create();
 		sky_baked_pipeline = rd->compute_pipeline_create(sky_baked_shader.version_get_shader(sky_baked_shader_version, 0));
 
+		Vector<ShaderRD::VariantDefine> rm_modes;
+		rm_modes.push_back(ShaderRD::VariantDefine(0, "", true));
+		rm_modes.push_back(ShaderRD::VariantDefine(1, "\n#define ENABLE_RT_SHADOWS\n", false));
 		LightStorage *ls = LightStorage::get_singleton();
 		uint32_t max_dir_lights = (ls != nullptr && ls->get_max_directional_lights() > 0) ? ls->get_max_directional_lights() : 8;
 		String rm_defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(max_dir_lights) + "\n";
-		raymarch_shader.initialize(modes, rm_defines);
+#ifdef RAYTRACING_ENABLED
+		rm_defines += "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
+#endif
+		raymarch_shader.initialize(rm_modes, rm_defines);
 		raymarch_shader_version = raymarch_shader.version_create();
-		raymarch_pipeline = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
+		raymarch_pipelines[0] = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
+#ifdef RAYTRACING_ENABLED
+		rt_shadows_supported = HWRTScene::is_supported();
+		if (rt_shadows_supported) {
+			raymarch_shader.enable_group(1);
+			RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
+			if (rt_sh.is_valid()) {
+				raymarch_pipelines[1] = rd->compute_pipeline_create(rt_sh);
+			}
+		}
+#endif
 
 		temporal_shader.initialize(modes);
 		temporal_shader_version = temporal_shader.version_create();
@@ -313,7 +332,9 @@ void VolumetricCloudsRD::cleanup() {
 			free_if(noise_pipelines[i]);
 		}
 		free_if(sky_baked_pipeline);
-		free_if(raymarch_pipeline);
+		for (int i = 0; i < 2; i++) {
+			free_if(raymarch_pipelines[i]);
+		}
 		free_if(temporal_pipeline);
 		for (int i = 0; i < 2; i++) {
 			free_if(shadow_pipelines[i]);
@@ -1660,7 +1681,7 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	rd->draw_command_end_label();
 }
 
-void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time) {
+void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows) {
 	if (!is_cloud_active(p_cloud_rid) || !p_render_data || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
 		return;
 	}
@@ -2009,7 +2030,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.atmos_earth_radius_km = (atmos != nullptr) ? atmos->get_parameters().earth_radius_km : 6371.0f;
 	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
 	u.transmittance_lut_active = use_transmittance_lut ? 1.0f : 0.0f;
-	u._pad_lighting = 0.0f;
+	u.rt_shadow_flags = 0u;
 
 	for (int i = 0; i < point_light_count; i++) {
 		u.point_light_pos_range[i][0] = point_lights[i].pos.x;
@@ -2039,11 +2060,20 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	bool receive_shadows_global = GLOBAL_GET_CACHED(bool, "rendering/environment/local_volume/receive_shadows");
 	RID dir_shadow_rd = (light_storage != nullptr && light_storage->directional_shadow_get_texture().is_valid()) ? light_storage->directional_shadow_get_texture() : default_white_rd;
 	RID dir_light_buf = (light_storage != nullptr) ? light_storage->get_directional_light_buffer() : RID();
-	bool has_dir_shadows = receive_shadows_global && light_storage != nullptr && p_render_data->directional_light_count > 0 && light_storage->directional_shadow_get_texture().is_valid() && dir_light_buf.is_valid();
+	bool use_hwrt_shadows = false;
+#ifdef RAYTRACING_ENABLED
+	if (receive_shadows_global && rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->enabled && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && light_storage != nullptr && p_render_data->directional_light_count > 0 && dir_light_buf.is_valid()) {
+		use_hwrt_shadows = true;
+	}
+#endif
+	bool has_raster_dir_shadows = receive_shadows_global && light_storage != nullptr && p_render_data->directional_light_count > 0 && light_storage->directional_shadow_get_texture().is_valid() && dir_light_buf.is_valid();
 	u.god_rays_shadow_darkening = CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f);
 	u.cloud_volume_count = volume_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;
-	u.directional_light_count = has_dir_shadows ? MIN(p_render_data->directional_light_count, light_storage->get_max_directional_lights()) : 0;
+	u.directional_light_count = (has_raster_dir_shadows || use_hwrt_shadows) ? MIN(p_render_data->directional_light_count, light_storage->get_max_directional_lights()) : 0;
+	if (use_hwrt_shadows) {
+		u.rt_shadow_flags = (p_rt_shadows->colored_translucent ? 1u : 0u) | (CLAMP(p_rt_shadows->max_translucent_bounces, 1u, 32u) << 8u);
+	}
 	_store_transform(cam_xform.affine_inverse(), u.inv_cam_transform);
 
 	RD *rd = RD::get_singleton();
@@ -2172,7 +2202,20 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 
 		// Pass 1: Physical Beer-Lambert Raymarch (low-res).
 		{
-			RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, 0);
+			int rm_variant = 0;
+			RID rt_scene_set;
+#ifdef RAYTRACING_ENABLED
+			if (use_hwrt_shadows && volume_count > 0) {
+				RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
+				if (rt_sh.is_valid()) {
+					rt_scene_set = p_rt_shadows->hwrt_scene->get_scene_uniform_set(rt_sh, 1);
+					if (rt_scene_set.is_valid()) {
+						rm_variant = 1;
+					}
+				}
+			}
+#endif
+			RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, rm_variant);
 			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->raw_color);
 			RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, cb->raw_depth);
@@ -2200,8 +2243,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, dir_light_buf.is_valid() ? dir_light_buf : ubo);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
+			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
 			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16), 0);
+			if (rm_variant == 1 && rt_scene_set.is_valid()) {
+				rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
+			}
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}

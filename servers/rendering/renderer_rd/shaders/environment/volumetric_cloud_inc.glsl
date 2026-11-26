@@ -88,7 +88,7 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float atmos_earth_radius_km;
 	float atmos_thickness_km;
 	float transmittance_lut_active;
-	float _pad_lighting;
+	uint rt_shadow_flags;
 
 	vec4 point_light_pos_range[16]; // xyz = world pos, w = range
 	vec4 point_light_color_energy[16]; // rgb = linear color * energy, w = attenuation

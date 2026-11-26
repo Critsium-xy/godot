@@ -3999,9 +3999,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RID vc_rid = (!is_reflection_probe && p_render_data->environment.is_valid()) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
 	bool clouds_active = !is_reflection_probe && volumetric_clouds.is_cloud_active(vc_rid);
+	RendererRD::VolumetricCloudsRD::RTShadowSettings vc_rt_shadows;
+#ifdef RAYTRACING_ENABLED
+	if (clouds_active && using_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid()) {
+		vc_rt_shadows.enabled = true;
+		vc_rt_shadows.hwrt_scene = hwrt_scene;
+		vc_rt_shadows.colored_translucent = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
+		vc_rt_shadows.max_translucent_bounces = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
+	}
+#endif
 	if (clouds_active && !use_msaa) {
 		RENDER_TIMESTAMP("Volumetric Clouds");
-		volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
+		volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time, &vc_rt_shadows);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
@@ -4055,7 +4064,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		if (clouds_active) {
 			RENDER_TIMESTAMP("Volumetric Clouds");
-			volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
+			volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time, &vc_rt_shadows);
 		}
 	}
 
