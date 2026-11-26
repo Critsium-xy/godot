@@ -2341,6 +2341,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			refl_settings.max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
 			refl_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/normal_bias"), 0.001f, 0.1f);
 			refl_settings.half_resolution = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/half_resolution");
+			refl_settings.bilateral_upsample = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/bilateral_upsample");
 			refl_settings.raytraced_hit_shadows = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/raytraced_hit_shadows");
 			refl_settings.hybrid_ssr = p_use_ssr && GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/hybrid_ssr");
 			refl_settings.resolve_ssr = refl_settings.hybrid_ssr && !rb_data->ss_effects_data.ssr.half_size;
@@ -2358,7 +2359,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 					(uint64_t(refl_settings.raytraced_hit_shadows ? 1 : 0) << 45) |
 					(uint64_t(p_use_rt_reflections_opaque_selective ? 1 : 0) << 46) |
 					(uint64_t(refl_settings.hybrid_ssr ? 1 : 0) << 47) |
-					(uint64_t(refl_settings.skip_denoise ? 1 : 0) << 48);
+					(uint64_t(refl_settings.skip_denoise ? 1 : 0) << 48) |
+					(uint64_t(refl_settings.bilateral_upsample ? 1 : 0) << 49);
 			if (rb_data->ss_effects_data.rt_reflections.prev_settings_hash != refl_hash) {
 				rb_data->ss_effects_data.rt_reflections.prev_settings_hash = refl_hash;
 				rb_data->ss_effects_data.rt_reflections.history_valid = false;

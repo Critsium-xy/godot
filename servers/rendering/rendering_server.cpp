@@ -3755,6 +3755,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/max_distance", PROPERTY_HINT_RANGE, "5.0,500.0,1.0"), 100.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/normal_bias", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
 	GLOBAL_DEF("rendering/raytracing/reflections/half_resolution", false);
+	GLOBAL_DEF("rendering/raytracing/reflections/bilateral_upsample", true);
 	GLOBAL_DEF("rendering/raytracing/reflections/raytraced_hit_shadows", true);
 	GLOBAL_DEF("rendering/raytracing/reflections/hybrid_ssr", false);
 

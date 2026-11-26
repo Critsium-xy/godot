@@ -102,6 +102,7 @@ public:
 		float max_distance = 100.0f;
 		float normal_bias = 0.01f;
 		bool half_resolution = false;
+		bool bilateral_upsample = true;
 		bool raytraced_hit_shadows = true;
 		bool hybrid_ssr = false;
 		bool resolve_ssr = false;
@@ -110,6 +111,7 @@ public:
 
 	struct RenderBuffers {
 		Size2i allocated_size;
+		Size2i allocated_output_size;
 		uint32_t allocated_views = 0;
 		uint32_t history_index = 0;
 		uint32_t frame_index = 0;
@@ -185,6 +187,16 @@ private:
 		uint32_t flags = 0;
 	};
 
+	struct UpsampleUBO {
+		float inv_projection[16] = {};
+		int32_t trace_size[2] = {};
+		int32_t full_size[2] = {};
+		float max_roughness = 0.75f;
+		float pad0 = 0.0f;
+		float pad1 = 0.0f;
+		float pad2 = 0.0f;
+	};
+
 	enum TraceMode {
 		TRACE_MODE_OCTMAP_2D,
 		TRACE_MODE_OCTMAP_ARRAY,
@@ -195,6 +207,7 @@ private:
 		DENOISE_MODE_TEMPORAL,
 		DENOISE_MODE_STORE_GUIDES,
 		DENOISE_MODE_ATROUS,
+		DENOISE_MODE_UPSAMPLE,
 		DENOISE_MODE_MAX,
 	};
 
@@ -210,10 +223,11 @@ private:
 	RID temporal_ubo;
 	RID guide_ubo;
 	RID atrous_ubo;
+	RID upsample_ubo;
 
 	bool initialized = false;
 
-	void _allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_rb_scope, RenderBuffers &r_rt_buffers, const Size2i &p_trace_size);
+	void _allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_rb_scope, RenderBuffers &r_rt_buffers, const Size2i &p_trace_size, const Size2i &p_output_size);
 
 public:
 	bool is_initialized() const { return initialized; }

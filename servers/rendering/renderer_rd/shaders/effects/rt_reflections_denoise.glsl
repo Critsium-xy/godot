@@ -524,3 +524,132 @@ void main() {
 }
 
 #endif // MODE_ATROUS
+
+#ifdef MODE_UPSAMPLE
+
+layout(set = 0, binding = 0) uniform sampler2D input_refl;
+layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
+layout(set = 0, binding = 2) uniform sampler2D normal_roughness_buffer;
+layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D output_refl;
+
+layout(set = 0, binding = 4, std140) uniform UpsampleParams {
+	mat4 inv_projection;
+	ivec2 trace_size;
+	ivec2 full_size;
+	float max_roughness;
+	float pad0;
+	float pad1;
+	float pad2;
+}
+params;
+
+vec3 reconstruct_view_pos(vec2 uv, float depth) {
+	vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+	vec4 v = params.inv_projection * clip;
+	return v.xyz / v.w;
+}
+
+void main() {
+	ivec2 full_px = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(full_px, params.full_size))) {
+		return;
+	}
+
+	float center_depth = texelFetch(depth_buffer, full_px, 0).x;
+	if (center_depth <= 0.0) {
+		imageStore(output_refl, full_px, vec4(0.0));
+		return;
+	}
+
+	vec4 center_nr = texelFetch(normal_roughness_buffer, full_px, 0);
+	float center_rough = decode_roughness(center_nr.w);
+	float fade_start = max(params.max_roughness - 0.12, 0.0);
+	float coverage = 1.0 - smoothstep(fade_start, params.max_roughness, center_rough);
+	if (coverage <= 0.001) {
+		imageStore(output_refl, full_px, vec4(0.0));
+		return;
+	}
+
+	vec2 inv_full = 1.0 / vec2(params.full_size);
+	vec3 center_pos = reconstruct_view_pos((vec2(full_px) + 0.5) * inv_full, center_depth);
+	vec3 center_n = decode_view_normal(center_nr.xyz);
+	float plane_eps = max(abs(center_pos.z) * 0.02, 0.008);
+	float normal_pow = mix(48.0, 12.0, smoothstep(0.04, 0.5, center_rough));
+
+	// Half-res texel p corresponds to full-res pixel p * 2.
+	vec2 half_coord = vec2(full_px) * 0.5;
+	ivec2 base_p = ivec2(floor(half_coord));
+	vec2 f = clamp(half_coord - vec2(base_p), vec2(0.0), vec2(1.0));
+
+	vec3 sum_rad = vec3(0.0);
+	float w_sum = 0.0;
+
+	for (int dy = 0; dy <= 1; dy++) {
+		for (int dx = 0; dx <= 1; dx++) {
+			ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+			vec4 s_refl = texelFetch(input_refl, tp, 0);
+			if (s_refl.a <= 0.001) {
+				continue;
+			}
+
+			ivec2 s_fp = clamp(tp * 2, ivec2(0), params.full_size - ivec2(1));
+			float s_depth = texelFetch(depth_buffer, s_fp, 0).x;
+			if (s_depth <= 0.0) {
+				continue;
+			}
+
+			vec4 s_nr = texelFetch(normal_roughness_buffer, s_fp, 0);
+			float s_rough = decode_roughness(s_nr.w);
+			vec3 s_n = decode_view_normal(s_nr.xyz);
+			vec3 s_pos = reconstruct_view_pos((vec2(s_fp) + 0.5) * inv_full, s_depth);
+
+			float plane_dist = abs(dot(s_pos - center_pos, center_n));
+			float w_z = exp(-plane_dist / plane_eps);
+			float w_n = pow(max(dot(center_n, s_n), 0.0), normal_pow);
+			float w_r = exp(-abs(center_rough - s_rough) * 16.0);
+			float w_bi = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+			float w = max(w_bi, 0.05) * w_z * w_n * w_r;
+
+			vec3 s_rad = s_refl.rgb / max(s_refl.a, 1e-4);
+			sum_rad += s_rad * w;
+			w_sum += w;
+		}
+	}
+
+	// Fallback to 3x3 half-res neighborhood on razor-thin contact seams where all 2x2 taps landed on rough foreground geometry.
+	if (w_sum <= 1e-4) {
+		for (int dy = -1; dy <= 1; dy++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+				vec4 s_refl = texelFetch(input_refl, tp, 0);
+				if (s_refl.a <= 0.001) {
+					continue;
+				}
+				ivec2 s_fp = clamp(tp * 2, ivec2(0), params.full_size - ivec2(1));
+				float s_depth = texelFetch(depth_buffer, s_fp, 0).x;
+				if (s_depth <= 0.0) {
+					continue;
+				}
+				vec4 s_nr = texelFetch(normal_roughness_buffer, s_fp, 0);
+				vec3 s_n = decode_view_normal(s_nr.xyz);
+				vec3 s_pos = reconstruct_view_pos((vec2(s_fp) + 0.5) * inv_full, s_depth);
+				float plane_dist = abs(dot(s_pos - center_pos, center_n));
+				float w_z = exp(-plane_dist / max(plane_eps * 2.0, 0.02));
+				float w_n = pow(max(dot(center_n, s_n), 0.0), 8.0);
+				float w = w_z * w_n;
+				vec3 s_rad = s_refl.rgb / max(s_refl.a, 1e-4);
+				sum_rad += s_rad * w;
+				w_sum += w;
+			}
+		}
+	}
+
+	if (w_sum > 1e-5) {
+		vec3 out_rad = sum_rad / w_sum;
+		imageStore(output_refl, full_px, vec4(out_rad * coverage, coverage));
+	} else {
+		imageStore(output_refl, full_px, vec4(0.0));
+	}
+}
+
+#endif // MODE_UPSAMPLE

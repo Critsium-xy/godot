@@ -64,6 +64,7 @@ RTReflectionsEffect::RTReflectionsEffect() {
 		denoise_modes.push_back("\n#define MODE_TEMPORAL\n");
 		denoise_modes.push_back("\n#define MODE_STORE_GUIDES\n");
 		denoise_modes.push_back("\n#define MODE_ATROUS\n");
+		denoise_modes.push_back("\n#define MODE_UPSAMPLE\n");
 		denoise_shader.initialize(denoise_modes);
 		denoise_shader_version = denoise_shader.version_create();
 		for (int i = 0; i < DENOISE_MODE_MAX; i++) {
@@ -78,12 +79,14 @@ RTReflectionsEffect::RTReflectionsEffect() {
 	temporal_ubo = rd->uniform_buffer_create(sizeof(TemporalUBO));
 	guide_ubo = rd->uniform_buffer_create(sizeof(GuideUBO));
 	atrous_ubo = rd->uniform_buffer_create(sizeof(AtrousUBO));
+	upsample_ubo = rd->uniform_buffer_create(sizeof(UpsampleUBO));
 
 	initialized = trace_pipelines[TRACE_MODE_OCTMAP_2D].is_valid() &&
 			trace_pipelines[TRACE_MODE_OCTMAP_ARRAY].is_valid() &&
 			denoise_pipelines[DENOISE_MODE_TEMPORAL].is_valid() &&
 			denoise_pipelines[DENOISE_MODE_STORE_GUIDES].is_valid() &&
-			denoise_pipelines[DENOISE_MODE_ATROUS].is_valid();
+			denoise_pipelines[DENOISE_MODE_ATROUS].is_valid() &&
+			denoise_pipelines[DENOISE_MODE_UPSAMPLE].is_valid();
 }
 
 RTReflectionsEffect::~RTReflectionsEffect() {
@@ -122,13 +125,16 @@ RTReflectionsEffect::~RTReflectionsEffect() {
 	if (atrous_ubo.is_valid()) {
 		rd->free_rid(atrous_ubo);
 	}
+	if (upsample_ubo.is_valid()) {
+		rd->free_rid(upsample_ubo);
+	}
 }
 
-void RTReflectionsEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_rb_scope, RenderBuffers &r_rt_buffers, const Size2i &p_trace_size) {
+void RTReflectionsEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_rb_scope, RenderBuffers &r_rt_buffers, const Size2i &p_trace_size, const Size2i &p_output_size) {
 	const uint32_t view_count = p_render_buffers->get_view_count();
 
 	if (p_render_buffers->has_texture(p_rb_scope, RB_RT_REFLECTIONS) &&
-			(r_rt_buffers.allocated_size != p_trace_size || r_rt_buffers.allocated_views != view_count)) {
+			(r_rt_buffers.allocated_size != p_trace_size || r_rt_buffers.allocated_output_size != p_output_size || r_rt_buffers.allocated_views != view_count)) {
 		p_render_buffers->clear_context(p_rb_scope);
 		r_rt_buffers.history_valid = false;
 	}
@@ -137,8 +143,8 @@ void RTReflectionsEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_b
 		// Output texture type must match Forward+ binding: TEXTURE_TYPE_2D for mono, TEXTURE_TYPE_2D_ARRAY for multiview.
 		RD::TextureFormat tf_final;
 		tf_final.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		tf_final.width = p_trace_size.width;
-		tf_final.height = p_trace_size.height;
+		tf_final.width = p_output_size.width;
+		tf_final.height = p_output_size.height;
 		tf_final.array_layers = view_count;
 		tf_final.texture_type = view_count > 1 ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D;
 		tf_final.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
@@ -146,6 +152,8 @@ void RTReflectionsEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_b
 		p_render_buffers->create_texture_from_format(p_rb_scope, RB_RT_REFLECTIONS, tf_final);
 
 		RD::TextureFormat tf_arr = tf_final;
+		tf_arr.width = p_trace_size.width;
+		tf_arr.height = p_trace_size.height;
 		tf_arr.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 		p_render_buffers->create_texture_from_format(p_rb_scope, RB_RT_REFLECTIONS_RAW, tf_arr);
 		p_render_buffers->create_texture_from_format(p_rb_scope, RB_RT_REFLECTIONS_HIST_A, tf_arr);
@@ -163,6 +171,7 @@ void RTReflectionsEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_b
 		p_render_buffers->create_texture_from_format(p_rb_scope, RB_RT_REFLECTIONS_MOMENTS_B, tf_moments);
 
 		r_rt_buffers.allocated_size = p_trace_size;
+		r_rt_buffers.allocated_output_size = p_output_size;
 		r_rt_buffers.allocated_views = view_count;
 		r_rt_buffers.history_valid = false;
 	}
@@ -205,9 +214,11 @@ void RTReflectionsEffect::render(
 	const Size2i trace_size = p_settings.half_resolution
 			? Size2i(MAX(1, full_size.x / 2), MAX(1, full_size.y / 2))
 			: full_size;
+	const bool use_bilateral_upsample = p_settings.half_resolution && p_settings.bilateral_upsample && !p_settings.skip_denoise;
+	const Size2i output_size = use_bilateral_upsample ? full_size : trace_size;
 
 	const uint32_t view_count = p_render_buffers->get_view_count();
-	_allocate_buffers(p_render_buffers, p_rb_scope, r_rt_buffers, trace_size);
+	_allocate_buffers(p_render_buffers, p_rb_scope, r_rt_buffers, trace_size, output_size);
 
 	RID nearest_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -437,12 +448,13 @@ void RTReflectionsEffect::render(
 		// 3. Roughness-Adaptive 3-Pass Coarse-to-Fine À-Trous Filter (step 4 -> 2 -> 1)
 		{
 			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
+			RID atrous_out_slice = use_bilateral_upsample ? raw_slice : final_slice;
 			const int32_t steps[3] = { 4, 2, 1 };
 			const float phis[3] = { 4.5f, 3.5f, 2.5f };
 
 			for (int pass = 0; pass < 3; pass++) {
-				RID src_tex = (pass == 0) ? tmp_slice : ((pass == 1) ? final_slice : tmp_slice);
-				RID dst_img = (pass == 0) ? final_slice : ((pass == 1) ? tmp_slice : final_slice);
+				RID src_tex = (pass == 0) ? tmp_slice : ((pass == 1) ? atrous_out_slice : tmp_slice);
+				RID dst_img = (pass == 0) ? atrous_out_slice : ((pass == 1) ? tmp_slice : atrous_out_slice);
 
 				AtrousUBO aubo = {};
 				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
@@ -470,6 +482,34 @@ void RTReflectionsEffect::render(
 				rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 				rd->compute_list_end();
 			}
+		}
+
+		// 3.5. Depth/Normal/Roughness-Guided Bilateral Upsample (Half-Res -> Full-Res)
+		// Prevents bright sky cubemap bleeding along contact seams with rough foreground objects.
+		if (use_bilateral_upsample) {
+			UpsampleUBO uubo = {};
+			MaterialStorage::store_camera(cur_inv_projs[v], uubo.inv_projection);
+			uubo.trace_size[0] = trace_size.x;
+			uubo.trace_size[1] = trace_size.y;
+			uubo.full_size[0] = full_size.x;
+			uubo.full_size[1] = full_size.y;
+			uubo.max_roughness = p_settings.max_roughness;
+
+			rd->buffer_update(upsample_ubo, 0, sizeof(UpsampleUBO), &uubo);
+
+			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_UPSAMPLE);
+			RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, raw_slice }));
+			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, depth_tex }));
+			RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_clamp, normal_tex }));
+			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 3, final_slice);
+			RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, upsample_ubo);
+
+			RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_in, u_depth, u_norm, u_out, u_ubo);
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_UPSAMPLE]);
+			rd->compute_list_bind_uniform_set(cl, uset, 0);
+			rd->compute_list_dispatch_threads(cl, full_size.x, full_size.y, 1);
+			rd->compute_list_end();
 		}
 
 		// 4. Store Normal/Depth Guides for Next Frame's Reprojection
