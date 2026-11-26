@@ -385,7 +385,7 @@ private:
 
 	void _ensure_default_noises();
 	void _ensure_refl_octmap();
-	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes);
+	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 

@@ -654,8 +654,11 @@ bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
 	return (cd->density > 0.0001f && cd->coverage > 0.0001f) || has_visible_cloud_volumes();
 }
 
-int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes) {
+int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs) {
 	r_has_shadow_volumes = false;
+	if (r_out_aabbs) {
+		r_out_aabbs->clear();
+	}
 	if (!initialized || volume_owner.get_rid_count() == 0 || !volume_ssbo.is_valid()) {
 		return 0;
 	}
@@ -688,9 +691,12 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		}
 
 		Vector3 half_size = Vector3(MAX(vd->size.x, 0.1f), MAX(vd->size.y, 0.1f), MAX(vd->size.z, 0.1f)) * 0.5f;
-		if (!p_for_shadow && frustum_planes.size() == 6) {
+		AABB world_aabb;
+		if ((!p_for_shadow && frustum_planes.size() == 6) || (r_out_aabbs != nullptr && vd->blend_mode == 0)) {
 			AABB local_aabb(-half_size, half_size * 2.0f);
-			AABB world_aabb = vd->transform.xform(local_aabb);
+			world_aabb = vd->transform.xform(local_aabb);
+		}
+		if (!p_for_shadow && frustum_planes.size() == 6) {
 			bool culled = false;
 			for (int p = 0; p < 6; p++) {
 				if (frustum_planes[p].distance_to(world_aabb.get_support(-frustum_planes[p].normal)) > 0.0f) {
@@ -746,6 +752,9 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 			add_count++;
 			if (vd->cast_shadow) {
 				r_has_shadow_volumes = true;
+			}
+			if (r_out_aabbs) {
+				r_out_aabbs->push_back(world_aabb);
 			}
 		}
 		count++;
@@ -1363,6 +1372,14 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	PointLightCandidate point_lights[16];
 	int point_light_count = 0;
 
+	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
+	bool dummy_shadow = false;
+	LocalVector<AABB> vol_aabbs;
+	int volume_count = _gather_cloud_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs);
+	if (!has_sky_cloud && volume_count == 0) {
+		return;
+	}
+
 	LightStorage *light_storage = LightStorage::get_singleton();
 	if (light_storage && p_render_data->lights) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
@@ -1399,15 +1416,27 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			} else if (ltype == RSE::LIGHT_OMNI && point_light_count < 16) {
 				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
 				float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-				if (e <= 0.001f || range <= 1.0f) {
+				if (e <= 0.001f || range <= 0.5f) {
 					continue;
 				}
 				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
 				Vector3 pos = lx.origin;
-				// Approximate planetary altitude (meters) to cull ground-level lamps that never reach the cloud layer.
+				// Keep OmniLights that overlap either the high-altitude cloud layer or any visible CloudVolume3D AABB.
 				float horiz_r2 = pos.x * pos.x + pos.z * pos.z;
 				float alt_m = pos.y + horiz_r2 / (2.0f * 6371000.0f);
-				if (alt_m + range < cd->cloud_floor || alt_m - range > cd->cloud_ceiling) {
+				bool hits_sky = has_sky_cloud && (alt_m + range >= cd->cloud_floor && alt_m - range <= cd->cloud_ceiling);
+				bool hits_vol = false;
+				if (!hits_sky && vol_aabbs.size() > 0) {
+					Vector3 rvec(range, range, range);
+					AABB light_aabb(pos - rvec, rvec * 2.0f);
+					for (uint32_t vi = 0; vi < vol_aabbs.size(); vi++) {
+						if (vol_aabbs[vi].intersects(light_aabb)) {
+							hits_vol = true;
+							break;
+						}
+					}
+				}
+				if (!hits_sky && !hits_vol) {
 					continue;
 				}
 				Color c = light_storage->light_get_color(base).srgb_to_linear();
@@ -1645,13 +1674,6 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.god_rays_density = CLAMP(cd->god_rays_density, 0.0f, 4.0f);
 	u.god_rays_max_distance = MAX(cd->god_rays_max_distance, 500.0f);
 	u.god_rays_threshold = CLAMP(cd->god_rays_threshold, 0.0f, 0.85f);
-	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
-	bool dummy_shadow = false;
-	int volume_count = _gather_cloud_volumes(p_render_data, p_time, false, dummy_shadow);
-	if (!has_sky_cloud && volume_count == 0) {
-		return;
-	}
-
 	u.god_rays_shadow_darkening = CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f);
 	u.cloud_volume_count = volume_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;

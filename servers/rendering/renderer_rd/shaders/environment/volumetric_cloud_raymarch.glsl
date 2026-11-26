@@ -190,6 +190,23 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
 
 		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
+
+		// Local OmniLight3D illumination (AABB-culled on CPU; zero cost when no OmniLights overlap visible volumes).
+		int p_count = min(vc.point_light_count, 16);
+		for (int p = 0; p < p_count; ++p) {
+			vec4 pr = vc.point_light_pos_range[p];
+			vec3 to_l = pr.xyz - pos;
+			float d2 = dot(to_l, to_l);
+			float r = max(pr.w, 0.5);
+			if (d2 < r * r) {
+				float d = sqrt(max(d2, 1e-4));
+				float att = pow(clamp(1.0 - d / r, 0.0, 1.0), max(vc.point_light_color_energy[p].w, 0.25));
+				float p_cos = dot(rd, to_l / d);
+				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, 0.45), 0.65);
+				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_phase * 4.5);
+			}
+		}
+
 		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6);
 		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * tint;
 
