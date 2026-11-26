@@ -58,6 +58,7 @@ void LocalVolume3D::_sync_params() {
 	d["wind_direction"] = wind_direction;
 	d["wind_speed"] = wind_speed;
 	d["cast_shadow"] = cast_shadow;
+	d["receive_shadow"] = receive_shadow;
 	d["shadow_strength"] = shadow_strength;
 	d["shadow_softness"] = shadow_softness;
 	d["material"] = material.is_valid() ? material->get_rid() : RID();
@@ -377,6 +378,15 @@ bool LocalVolume3D::get_cast_shadow() const {
 	return cast_shadow;
 }
 
+void LocalVolume3D::set_receive_shadow(bool p_enable) {
+	receive_shadow = p_enable;
+	_sync_params();
+}
+
+bool LocalVolume3D::get_receive_shadow() const {
+	return receive_shadow;
+}
+
 void LocalVolume3D::set_shadow_strength(float p_strength) {
 	shadow_strength = CLAMP(p_strength, 0.0f, 1.0f);
 	preset = PRESET_CUSTOM;
@@ -442,6 +452,8 @@ void LocalVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_wind_speed"), &LocalVolume3D::get_wind_speed);
 	ClassDB::bind_method(D_METHOD("set_cast_shadow", "cast_shadow"), &LocalVolume3D::set_cast_shadow);
 	ClassDB::bind_method(D_METHOD("get_cast_shadow"), &LocalVolume3D::get_cast_shadow);
+	ClassDB::bind_method(D_METHOD("set_receive_shadow", "receive_shadow"), &LocalVolume3D::set_receive_shadow);
+	ClassDB::bind_method(D_METHOD("get_receive_shadow"), &LocalVolume3D::get_receive_shadow);
 	ClassDB::bind_method(D_METHOD("set_shadow_strength", "shadow_strength"), &LocalVolume3D::set_shadow_strength);
 	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &LocalVolume3D::get_shadow_strength);
 	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &LocalVolume3D::set_shadow_softness);
@@ -471,6 +483,7 @@ void LocalVolume3D::_bind_methods() {
 
 	ADD_GROUP("Shadow", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cast_shadow"), "set_cast_shadow", "get_cast_shadow");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "receive_shadow"), "set_receive_shadow", "get_receive_shadow");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_strength", "get_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_softness", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_softness", "get_shadow_softness");
 

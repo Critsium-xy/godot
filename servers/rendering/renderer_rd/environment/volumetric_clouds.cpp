@@ -234,7 +234,10 @@ void VolumetricCloudsRD::init() {
 		sky_baked_shader_version = sky_baked_shader.version_create();
 		sky_baked_pipeline = rd->compute_pipeline_create(sky_baked_shader.version_get_shader(sky_baked_shader_version, 0));
 
-		raymarch_shader.initialize(modes);
+		LightStorage *ls = LightStorage::get_singleton();
+		uint32_t max_dir_lights = (ls != nullptr && ls->get_max_directional_lights() > 0) ? ls->get_max_directional_lights() : 8;
+		String rm_defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(max_dir_lights) + "\n";
+		raymarch_shader.initialize(modes, rm_defines);
 		raymarch_shader_version = raymarch_shader.version_create();
 		raymarch_pipeline = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
 
@@ -690,6 +693,7 @@ void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const Dictionary &p_pa
 	}
 	rf("wind_speed", vd->wind_speed);
 	rb("cast_shadow", vd->cast_shadow);
+	rb("receive_shadow", vd->receive_shadow);
 	rf("shadow_strength", vd->shadow_strength);
 	rf("shadow_softness", vd->shadow_softness);
 	if (p_params.has("material")) {
@@ -932,7 +936,7 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		gv.emission_rgb_energy[2] = em_lin.b * em_e;
 		gv.emission_rgb_energy[3] = em_e;
 		gv.custom_params[0] = float(mat_slot);
-		gv.custom_params[1] = 0.0f;
+		gv.custom_params[1] = vd->receive_shadow ? 1.0f : 0.0f;
 		gv.custom_params[2] = 0.0f;
 		gv.custom_params[3] = 0.0f;
 
@@ -1168,7 +1172,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
 	u.cloud_volume_count = shadow_vol_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;
-	u._pad_god_rays = 0.0f;
+	u.directional_light_count = 0;
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
@@ -2032,10 +2036,15 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.god_rays_density = CLAMP(cd->god_rays_density, 0.0f, 4.0f);
 	u.god_rays_max_distance = MAX(cd->god_rays_max_distance, 500.0f);
 	u.god_rays_threshold = CLAMP(cd->god_rays_threshold, 0.0f, 0.85f);
+	bool receive_shadows_global = GLOBAL_GET_CACHED(bool, "rendering/environment/local_volume/receive_shadows");
+	RID dir_shadow_rd = (light_storage != nullptr && light_storage->directional_shadow_get_texture().is_valid()) ? light_storage->directional_shadow_get_texture() : default_white_rd;
+	RID dir_light_buf = (light_storage != nullptr) ? light_storage->get_directional_light_buffer() : RID();
+	bool has_dir_shadows = receive_shadows_global && light_storage != nullptr && p_render_data->directional_light_count > 0 && light_storage->directional_shadow_get_texture().is_valid() && dir_light_buf.is_valid();
 	u.god_rays_shadow_darkening = CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f);
 	u.cloud_volume_count = volume_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;
-	u._pad_god_rays = 0.0f;
+	u.directional_light_count = has_dir_shadows ? MIN(p_render_data->directional_light_count, light_storage->get_max_directional_lights()) : 0;
+	_store_transform(cam_xform.affine_inverse(), u.inv_cam_transform);
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
@@ -2187,10 +2196,12 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			}
 			RD::Uniform u13(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, ad_ids);
 			RD::Uniform u14(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids);
+			RD::Uniform u15(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, dir_shadow_rd }));
+			RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, dir_light_buf.is_valid() ? dir_light_buf : ubo);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16), 0);
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}

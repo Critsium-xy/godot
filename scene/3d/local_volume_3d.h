@@ -80,6 +80,7 @@ private:
 	Vector2 wind_direction = Vector2(1.0f, 0.0f);
 	float wind_speed = 2.0f;
 	bool cast_shadow = true;
+	bool receive_shadow = true;
 	float shadow_strength = 0.85f;
 	float shadow_softness = 0.45f;
 
@@ -152,6 +153,9 @@ public:
 
 	void set_cast_shadow(bool p_enable);
 	bool get_cast_shadow() const;
+
+	void set_receive_shadow(bool p_enable);
+	bool get_receive_shadow() const;
 
 	void set_shadow_strength(float p_strength);
 	float get_shadow_strength() const;

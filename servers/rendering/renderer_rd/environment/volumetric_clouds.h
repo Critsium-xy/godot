@@ -146,6 +146,7 @@ public:
 		Vector2 wind_direction = Vector2(1.0f, 0.0f);
 		float wind_speed = 2.0f;
 		bool cast_shadow = true;
+		bool receive_shadow = true;
 		float shadow_strength = 0.85f;
 		float shadow_softness = 0.45f;
 
@@ -350,7 +351,9 @@ private:
 		float god_rays_shadow_darkening;
 		int32_t cloud_volume_count;
 		float sky_cloud_active;
-		float _pad_god_rays;
+		uint32_t directional_light_count;
+
+		float inv_cam_transform[16];
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;

@@ -3961,6 +3961,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/shadow_map_size", PROPERTY_HINT_ENUM, "64:64,128:128,256:256,512:512"), 256);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/shadow_slices", PROPERTY_HINT_ENUM, "8:8,16:16,32:32"), 16);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/shadow_max_distance", PROPERTY_HINT_RANGE, "50,10000,10,or_greater,suffix:m"), 500.0);
+	GLOBAL_DEF("rendering/environment/local_volume/receive_shadows", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter"), 0);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/spatial_indexer/update_iterations_per_frame", PROPERTY_HINT_RANGE, "0,1024,1"), 10);

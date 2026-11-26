@@ -4,6 +4,7 @@
 
 #VERSION_DEFINES
 
+#include "../light_data_inc.glsl"
 #include "volumetric_cloud_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -25,6 +26,11 @@ layout(set = 0, binding = 12, std430) readonly buffer CloudVolumeBuffer {
 cloud_volumes;
 layout(set = 0, binding = 13) uniform sampler3D custom_vol_albedo_density[8];
 layout(set = 0, binding = 14) uniform sampler3D custom_vol_emission[8];
+layout(set = 0, binding = 15) uniform sampler2D directional_shadow_atlas;
+layout(set = 0, binding = 16, std140) uniform DirectionalLights {
+	DirectionalLightData data[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+}
+directional_lights;
 
 vec4 vc_sample_custom_ad(int slot, vec3 uvw) {
 	if (slot == 0) {
@@ -70,6 +76,7 @@ struct VolSample {
 	vec3 emission;
 	float absorption;
 	float anisotropy;
+	float receive_shadow;
 };
 
 VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
@@ -80,6 +87,7 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 	vec3 emit_sum = vec3(0.0);
 	float abs_sum = 0.0;
 	float aniso_sum = 0.0;
+	float recv_shadow_sum = 0.0;
 
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
@@ -120,6 +128,7 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 			tint_sum += (ad.rgb * v.albedo_scale.rgb) * contrib;
 			abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
 			aniso_sum += v.shadow_optical.z * contrib;
+			recv_shadow_sum += v.custom_params.y * contrib;
 			if (high_detail) {
 				vec3 em = vc_sample_custom_em(mat_slot, uvw);
 				emit_sum += em * contrib;
@@ -173,6 +182,7 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		tint_sum += v.albedo_scale.rgb * contrib;
 		abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
 		aniso_sum += v.shadow_optical.z * contrib;
+		recv_shadow_sum += v.custom_params.y * contrib;
 
 		if (high_detail && v.emission_rgb_energy.w > 0.001) {
 			float e_thresh = v.shadow_optical.w;
@@ -189,11 +199,13 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		res.absorption = abs_sum * inv_add;
 		res.anisotropy = aniso_sum * inv_add;
 		res.emission = emit_sum * (res.density * inv_add);
+		res.receive_shadow = recv_shadow_sum * inv_add;
 	} else {
 		res.tint = vec3(1.0);
 		res.absorption = 1.0;
 		res.anisotropy = 0.6;
 		res.emission = vec3(0.0);
+		res.receive_shadow = 1.0;
 	}
 	return res;
 }
@@ -201,6 +213,43 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 float vc_sample_cloud_volumes_density_only(vec3 world_pos) {
 	VolSample vs = vc_sample_cloud_volumes(world_pos, false);
 	return vs.density * vs.absorption;
+}
+
+float vc_sample_directional_shadow(vec3 view_pos, int dl_idx) {
+	if (view_pos.z < directional_lights.data[dl_idx].fade_to) {
+		return 1.0;
+	}
+	float depth_z = -view_pos.z;
+	vec4 v = vec4(view_pos, 1.0);
+	vec4 pssm_coord;
+	float z_range;
+
+	if (depth_z < directional_lights.data[dl_idx].shadow_split_offsets.x) {
+		pssm_coord = directional_lights.data[dl_idx].shadow_matrix1 * v;
+		pssm_coord /= pssm_coord.w;
+		z_range = directional_lights.data[dl_idx].shadow_z_range.x;
+	} else if (depth_z < directional_lights.data[dl_idx].shadow_split_offsets.y) {
+		pssm_coord = directional_lights.data[dl_idx].shadow_matrix2 * v;
+		pssm_coord /= pssm_coord.w;
+		z_range = directional_lights.data[dl_idx].shadow_z_range.y;
+	} else if (depth_z < directional_lights.data[dl_idx].shadow_split_offsets.z) {
+		pssm_coord = directional_lights.data[dl_idx].shadow_matrix3 * v;
+		pssm_coord /= pssm_coord.w;
+		z_range = directional_lights.data[dl_idx].shadow_z_range.z;
+	} else {
+		pssm_coord = directional_lights.data[dl_idx].shadow_matrix4 * v;
+		pssm_coord /= pssm_coord.w;
+		z_range = directional_lights.data[dl_idx].shadow_z_range.w;
+	}
+
+	if (any(lessThan(pssm_coord.xy, vec2(0.0))) || any(greaterThan(pssm_coord.xy, vec2(1.0)))) {
+		return 1.0;
+	}
+
+	float depth = textureLod(directional_shadow_atlas, pssm_coord.xy, 0.0).r;
+	float shadow = exp(min(0.0, (pssm_coord.z - depth)) * z_range * 10.0);
+	shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[dl_idx].fade_from, directional_lights.data[dl_idx].fade_to, view_pos.z));
+	return mix(1.0 - directional_lights.data[dl_idx].shadow_opacity, 1.0, shadow);
 }
 
 vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, out float out_vol_dist) {
@@ -303,6 +352,24 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * vc.silver_lining_intensity * 0.65;
 	int octaves = clamp(vc.multi_scatter_octaves, 1, 4);
 
+	// Match primary/secondary directional lights to Godot's PSSM DirectionalLights buffer once per pixel.
+	int primary_dl_idx = -1;
+	int secondary_dl_idx = -1;
+	if (vc.directional_light_count > 0u) {
+		uint dl_count = min(vc.directional_light_count, uint(MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS));
+		for (uint i = 0u; i < dl_count; ++i) {
+			if (directional_lights.data[i].shadow_opacity <= 0.001) {
+				continue;
+			}
+			vec3 dl_world = normalize(mat3(vc.cam_transform) * directional_lights.data[i].direction);
+			if (primary_dl_idx < 0 && dot(dl_world, sun_dir) > 0.995) {
+				primary_dl_idx = int(i);
+			} else if (has_sec_light && secondary_dl_idx < 0 && dot(dl_world, sec_dir) > 0.995) {
+				secondary_dl_idx = int(i);
+			}
+		}
+	}
+
 	vec3 accum = vec3(0.0);
 	float transmittance = 1.0;
 	float dist_sum = 0.0;
@@ -362,12 +429,24 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float powder = 1.0 - exp(-od_light * 2.0 * vc.light_absorption);
 		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
 
-		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
+		float sun_geo_shadow = 1.0;
+		float sec_geo_shadow = 1.0;
+		if (vs.receive_shadow > 0.001 && (primary_dl_idx >= 0 || secondary_dl_idx >= 0)) {
+			vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
+			if (primary_dl_idx >= 0) {
+				sun_geo_shadow = mix(1.0, vc_sample_directional_shadow(view_pos, primary_dl_idx), vs.receive_shadow);
+			}
+			if (secondary_dl_idx >= 0) {
+				sec_geo_shadow = mix(1.0, vc_sample_directional_shadow(view_pos, secondary_dl_idx), vs.receive_shadow);
+			}
+		}
+
+		vec3 direct_lit = sun_col * (ms_scatter * powder_mix * 2.4 * sun_geo_shadow);
 
 		if (has_sec_light) {
 			float sec_od = vc_sample_cloud_volumes_density_only(pos + sec_dir * light_ds_base) * light_ds_base * 2.5;
 			float sec_trans = exp(-sec_od * vc.light_absorption) * 0.65 + exp(-sec_od * vc.light_absorption * 0.35) * 0.35;
-			direct_lit += sec_col * sec_trans * sec_phase * 2.0;
+			direct_lit += sec_col * (sec_trans * sec_phase * 2.0 * sec_geo_shadow);
 		}
 
 		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation + 1-tap midpoint transmittance).
@@ -389,7 +468,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			}
 		}
 
-		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6);
+		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6) * mix(0.75, 1.0, sun_geo_shadow);
 		float sigma_t = dens * local_abs;
 		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
 

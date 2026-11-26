@@ -107,7 +107,9 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float god_rays_shadow_darkening;
 	int cloud_volume_count;
 	float sky_cloud_active;
-	float _pad_god_rays;
+	uint directional_light_count;
+
+	mat4 inv_cam_transform; // world-to-view (cam_transform.affine_inverse())
 }
 vc;
 
@@ -121,7 +123,7 @@ struct CloudVolumeGPU {
 	vec4 wind_detail_shadow; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
 	vec4 shadow_optical; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
 	vec4 emission_rgb_energy; // rgb = linear emission * energy, w = emission_energy
-	vec4 custom_params; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), yzw = reserved
+	vec4 custom_params; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), y = receive_shadow (0/1), zw = reserved
 };
 
 vec3 vc_vol_to_local_pos(CloudVolumeGPU v, vec3 p) {
