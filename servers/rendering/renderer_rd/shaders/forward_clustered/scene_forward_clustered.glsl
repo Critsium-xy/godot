@@ -2201,8 +2201,9 @@ void fragment_shader(in SceneData scene_data) {
 #endif // MULTI_BOUNCE_OCCLUSION_ENABLED
 #ifndef SPECULAR_OCCLUSION_DISABLED
 	{
-		bool use_cone_spec_occlusion = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
+		bool rtao_spec_occ = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO) &&
 				bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RTAO_SPEC_OCCLUSION);
+		bool use_cone_spec_occlusion = rtao_spec_occ;
 #ifdef BENT_NORMAL_MAP_USED
 		use_cone_spec_occlusion = true;
 		vec3 spec_occ_bent_normal = apply_rtao_bent_normal ? normalize(bent_normal_vector + rtao_bent_normal) : bent_normal_vector;
@@ -2210,35 +2211,49 @@ void fragment_shader(in SceneData scene_data) {
 		vec3 spec_occ_bent_normal = rtao_bent_normal;
 #endif
 		if (use_cone_spec_occlusion) {
-			// Apply cone to cone intersection with cosine weighted assumption:
-			// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
-			float cos_a_v = sqrt(clamp(1.0 - ao, 0.0, 1.0));
-			float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
-			float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
-			float cos_b = clamp(dot(spec_occ_bent_normal, reflect(-view, normal)), -1.0, 1.0);
+			// Smooth Lagarde (Frostbite 2014) specular occlusion avoids razor-sharp cone-intersection cutoffs
+			// at low roughness and grazing angles (e.g., glossy floors with SSR + IBL fallback).
+			float spec_NdotV = clamp(dot(normal, view), 0.0001, 1.0);
+			float lagarde_so = clamp(pow(spec_NdotV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
 
-			// Intersection between the spherical caps of the visibility and specular cone.
-			// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
-			// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
-			float r1 = acos(cos_a_v);
-			float r2 = acos(cos_a_s);
-			float d = acos(cos_b);
-			float area = 0.0;
+#ifdef BENT_NORMAL_MAP_USED
+			float cone_blend = 1.0;
+#else
+			float cone_blend = smoothstep(0.25, 0.65, roughness);
+#endif
+			float specular_occlusion = lagarde_so;
+			if (cone_blend > 0.001) {
+				// Apply cone to cone intersection with cosine weighted assumption:
+				// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
+				float cos_a_v = sqrt(clamp(1.0 - ao, 0.0, 1.0));
+				float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
+				float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
+				float cos_b = clamp(dot(spec_occ_bent_normal, reflect(-view, normal)), -1.0, 1.0);
 
-			if (d <= max(r1, r2) - min(r1, r2)) {
-				// One cap is enclosed in the other.
-				area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
-			} else if (d >= r1 + r2) {
-				// No intersection.
-				area = 0.0;
-			} else {
-				float delta = abs(r1 - r2);
-				float x = 1.0 - clamp((d - delta) / max(r1 + r2 - delta, 1e-5), 0.0, 1.0);
-				area = smoothstep(0.0, 1.0, x);
-				area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+				// Intersection between the spherical caps of the visibility and specular cone.
+				// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
+				// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
+				float r1 = acos(cos_a_v);
+				float r2 = acos(cos_a_s);
+				float d = acos(cos_b);
+				float area = 0.0;
+
+				if (d <= max(r1, r2) - min(r1, r2)) {
+					// One cap is enclosed in the other.
+					area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+				} else if (d >= r1 + r2) {
+					// No intersection.
+					area = 0.0;
+				} else {
+					float delta = abs(r1 - r2);
+					float x = 1.0 - clamp((d - delta) / max(r1 + r2 - delta, 1e-5), 0.0, 1.0);
+					area = smoothstep(0.0, 1.0, x);
+					area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+				}
+
+				float cone_so = clamp(area / max(M_TAU * (1.0 - cos_a_s), 1e-5), 0.0, 1.0);
+				specular_occlusion = mix(lagarde_so, cone_so, cone_blend);
 			}
-
-			float specular_occlusion = clamp(area / max(M_TAU * (1.0 - cos_a_s), 1e-5), 0.0, 1.0);
 			if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) {
 				specular_occlusion = mix(1.0, specular_occlusion, hddagi_reflection_coverage);
 			}
