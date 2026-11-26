@@ -893,6 +893,11 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	bool cam_moving = (p_cam_pos - refl_last_cam_pos).length_squared() > 0.25f;
 	refl_last_cam_pos = p_cam_pos;
 	if (!refl_needs_full_init && !cloud_moving && !cam_moving && refl_tile_idx == 0) {
+		if (refl_blend < 1.0f) {
+			// Smoothly finish cross-fading onto the newest completed snapshot once motion stops.
+			refl_blend = MIN(refl_blend + 0.5f, 1.0f);
+			return true;
+		}
 		return false;
 	}
 

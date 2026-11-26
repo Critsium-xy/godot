@@ -375,8 +375,8 @@ public:
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 
-	// Amortized 1-tile/frame update of the 256x256 cloud reflection cache.
-	// Returns true when SkyRD should refresh its radiance octmap (on cloud/sun change or every 60 frames of wind drift).
+	// Amortized 1-tile/frame (4-frame cycle) update of the 192x192 triple-buffered cloud reflection cache.
+	// Returns true when SkyRD should refresh its radiance octmap (on cloud/light change, every 2 frames while moving, or every 8 frames on wind drift).
 	bool update_reflection_cache(
 			RID p_cloud_rid,
 			const Vector3 &p_cam_pos,
@@ -388,7 +388,7 @@ public:
 			const Color &p_secondary_color,
 			float p_secondary_energy);
 
-	// Fast 1-fetch composite of the cached 256x256 cloud reflection map onto SkyRD's radiance octmap.
+	// Fast 4-tap prefiltered cross-fade composite of the cached 192x192 cloud reflection snapshots onto SkyRD's radiance octmap.
 	void composite_to_sky_octmap(
 			RID p_octmap_view,
 			const Size2i &p_octmap_size,
