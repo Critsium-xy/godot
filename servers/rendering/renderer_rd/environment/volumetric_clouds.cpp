@@ -139,17 +139,23 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 	shadow_map = rd->texture_create(tf, RD::TextureView());
 }
 
-void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_vol_shadow_map() {
-	if (vol_shadow_map.is_valid()) {
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_vol_shadow_map(int p_size, int p_slices) {
+	if (vol_shadow_size == p_size && vol_shadow_slices == p_slices && vol_shadow_map.is_valid()) {
 		return;
 	}
 	RD *rd = RD::get_singleton();
+	if (vol_shadow_map.is_valid()) {
+		rd->free_rid(vol_shadow_map);
+		vol_shadow_map = RID();
+	}
+	vol_shadow_size = p_size;
+	vol_shadow_slices = p_slices;
 	RD::TextureFormat tf;
 	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
 	tf.texture_type = RD::TEXTURE_TYPE_3D;
-	tf.width = VOL_SHADOW_SIZE;
-	tf.height = VOL_SHADOW_SIZE;
-	tf.depth = VOL_SHADOW_SLICES;
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.depth = p_slices;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	vol_shadow_map = rd->texture_create(tf, RD::TextureView());
 }
@@ -179,6 +185,8 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
 	render_size = Size2i();
 	sky_baked_size = 0;
 	shadow_map_size = 0;
+	vol_shadow_size = 0;
+	vol_shadow_slices = 0;
 	shadow_params = CloudShadowParams();
 	history_valid = false;
 	sky_baked_needs_full_init = true;
@@ -552,6 +560,8 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
 	rf("shadow_strength", cd->shadow_strength);
 	rb("shadow_pcf_filter", cd->shadow_pcf_filter);
+	ri("volume_shadow_map_size", cd->volume_shadow_map_size);
+	ri("volume_shadow_slices", cd->volume_shadow_slices);
 	rf("god_rays_intensity", cd->god_rays_intensity);
 	rf("god_rays_density", cd->god_rays_density);
 	rf("god_rays_max_distance", cd->god_rays_max_distance);
@@ -1048,10 +1058,12 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.inv_size = 0.0f;
 	}
 
-	// Pass B: Dedicated 3D height-sliced shadow volume (256x256x16 R16F) for ground-level CloudVolume3D nodes.
+	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for ground-level CloudVolume3D nodes.
 	// Auto-tightly-fitted oblique bounds prevent upward shadow projection, banding, and AABB cutoffs.
 	if (need_vol_shadows) {
-		cb->ensure_vol_shadow_map();
+		int vol_map_size = CLAMP(cd->volume_shadow_map_size, 64, 512);
+		int vol_map_slices = CLAMP(cd->volume_shadow_slices, 4, 32);
+		cb->ensure_vol_shadow_map(vol_map_size, vol_map_slices);
 
 		float vol_min_y = vol_aabbs[0].position.y;
 		float vol_max_y = vol_aabbs[0].position.y + vol_aabbs[0].size.y;
@@ -1079,7 +1091,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		}
 
 		float vol_radius = MAX(0.5f * MAX(max_rx - min_rx, max_rz - min_rz) * 1.12f, 5.0f);
-		float vol_texel = (2.0f * vol_radius) / float(VolumetricCloudBuffers::VOL_SHADOW_SIZE);
+		float vol_texel = (2.0f * vol_radius) / float(vol_map_size);
 		Vector2 raw_vc(0.5f * (min_rx + max_rx), 0.5f * (min_rz + max_rz));
 		Vector2 vol_center_xz(Math::floor(raw_vc.x / vol_texel) * vol_texel, Math::floor(raw_vc.y / vol_texel) * vol_texel);
 
@@ -1096,8 +1108,8 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 			vol_radius,
 			vol_min_y,
 			vol_max_y,
-			VolumetricCloudBuffers::VOL_SHADOW_SIZE,
-			VolumetricCloudBuffers::VOL_SHADOW_SLICES,
+			vol_map_size,
+			vol_map_slices,
 			0.0f
 		};
 
@@ -1112,7 +1124,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[1]);
 		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3), 0);
 		rd->compute_list_set_push_constant(cl, &vp, sizeof(vp));
-		rd->compute_list_dispatch(cl, (VolumetricCloudBuffers::VOL_SHADOW_SIZE + 7) / 8, (VolumetricCloudBuffers::VOL_SHADOW_SIZE + 7) / 8, 1);
+		rd->compute_list_dispatch(cl, (vol_map_size + 7) / 8, (vol_map_size + 7) / 8, 1);
 		rd->compute_list_end();
 		rd->draw_command_end_label();
 

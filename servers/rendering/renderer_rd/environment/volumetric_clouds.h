@@ -99,6 +99,8 @@ public:
 		float shadow_coverage_radius = 16000.0f;
 		float shadow_strength = 0.85f;
 		bool shadow_pcf_filter = true;
+		int volume_shadow_map_size = 256;
+		int volume_shadow_slices = 16;
 		float god_rays_intensity = 0.35f;
 		float god_rays_density = 0.40f;
 		float god_rays_max_distance = 16000.0f;
@@ -196,10 +198,10 @@ public:
 		int sky_baked_tile_idx = 0;
 		bool sky_baked_needs_full_init = true;
 
-		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced CloudVolume3D Shadow Volume (256x256x16 R16F).
-		static constexpr int VOL_SHADOW_SIZE = 256;
-		static constexpr int VOL_SHADOW_SLICES = 16;
+		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced CloudVolume3D Shadow Volume (R16F).
 		int shadow_map_size = 0;
+		int vol_shadow_size = 0;
+		int vol_shadow_slices = 0;
 		RID shadow_map;
 		RID vol_shadow_map;
 		CloudShadowParams shadow_params;
@@ -213,7 +215,7 @@ public:
 		void ensure_volumetric_buffers(const Size2i &p_size);
 		void ensure_sky_baked_buffers(int p_size);
 		void ensure_shadow_map(int p_size);
-		void ensure_vol_shadow_map();
+		void ensure_vol_shadow_map(int p_size, int p_slices);
 		void free_buffers();
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}

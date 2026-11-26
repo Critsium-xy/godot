@@ -738,7 +738,8 @@ void main() {
 							float y_span = max(vol_max_y - vol_min_y, 0.5);
 							float vw = clamp((cv_world_pos.y - vol_min_y) / y_span, 0.0, 1.0);
 							float s_vol = textureLod(sampler3D(cloud_vol_shadow_map, linear_sampler), vec3(vuv, vw), 0.0).r;
-							float top_fade = smoothstep(vol_max_y - y_span * 0.0625, vol_max_y, cv_world_pos.y);
+							float inv_slices = 1.0 / max(float(textureSize(sampler3D(cloud_vol_shadow_map, linear_sampler), 0).z), 1.0);
+							float top_fade = smoothstep(vol_max_y - y_span * inv_slices, vol_max_y, cv_world_pos.y);
 							shadow_attenuation *= mix(s_vol, 1.0, top_fade);
 						}
 					}

@@ -80,6 +80,8 @@ void VolumetricCloud::_sync_params() {
 	d["shadow_coverage_radius"] = shadow_coverage_radius;
 	d["shadow_strength"] = shadow_strength;
 	d["shadow_pcf_filter"] = shadow_pcf_filter;
+	d["volume_shadow_map_size"] = volume_shadow_map_size;
+	d["volume_shadow_slices"] = volume_shadow_slices;
 	d["god_rays_intensity"] = god_rays_intensity;
 	d["god_rays_density"] = god_rays_density;
 	d["god_rays_max_distance"] = god_rays_max_distance;
@@ -331,6 +333,18 @@ void VolumetricCloud::set_god_rays_intensity(float p_val) {
 }
 float VolumetricCloud::get_god_rays_intensity() const { return god_rays_intensity; }
 
+void VolumetricCloud::set_volume_shadow_map_size(int p_size) {
+	volume_shadow_map_size = CLAMP(p_size, 64, 512);
+	_sync_params();
+}
+int VolumetricCloud::get_volume_shadow_map_size() const { return volume_shadow_map_size; }
+
+void VolumetricCloud::set_volume_shadow_slices(int p_slices) {
+	volume_shadow_slices = CLAMP(p_slices, 4, 32);
+	_sync_params();
+}
+int VolumetricCloud::get_volume_shadow_slices() const { return volume_shadow_slices; }
+
 void VolumetricCloud::set_god_rays_density(float p_val) {
 	god_rays_density = CLAMP(p_val, 0.0f, 4.0f);
 	_sync_params();
@@ -508,6 +522,10 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &VolumetricCloud::get_shadow_strength);
 	ClassDB::bind_method(D_METHOD("set_shadow_pcf_filter", "enabled"), &VolumetricCloud::set_shadow_pcf_filter);
 	ClassDB::bind_method(D_METHOD("get_shadow_pcf_filter"), &VolumetricCloud::get_shadow_pcf_filter);
+	ClassDB::bind_method(D_METHOD("set_volume_shadow_map_size", "size"), &VolumetricCloud::set_volume_shadow_map_size);
+	ClassDB::bind_method(D_METHOD("get_volume_shadow_map_size"), &VolumetricCloud::get_volume_shadow_map_size);
+	ClassDB::bind_method(D_METHOD("set_volume_shadow_slices", "slices"), &VolumetricCloud::set_volume_shadow_slices);
+	ClassDB::bind_method(D_METHOD("get_volume_shadow_slices"), &VolumetricCloud::get_volume_shadow_slices);
 	ClassDB::bind_method(D_METHOD("set_god_rays_intensity", "intensity"), &VolumetricCloud::set_god_rays_intensity);
 	ClassDB::bind_method(D_METHOD("get_god_rays_intensity"), &VolumetricCloud::get_god_rays_intensity);
 	ClassDB::bind_method(D_METHOD("set_god_rays_density", "density"), &VolumetricCloud::set_god_rays_density);
@@ -590,6 +608,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_coverage_radius", PROPERTY_HINT_RANGE, "50,64000,50,or_greater,suffix:m"), "set_shadow_coverage_radius", "get_shadow_coverage_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_shadow_strength", "get_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_pcf_filter"), "set_shadow_pcf_filter", "get_shadow_pcf_filter");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "volume_shadow_map_size", PROPERTY_HINT_ENUM, "64:64,128:128,256:256,512:512"), "set_volume_shadow_map_size", "get_volume_shadow_map_size");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "volume_shadow_slices", PROPERTY_HINT_ENUM, "8:8,16:16,32:32"), "set_volume_shadow_slices", "get_volume_shadow_slices");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_intensity", PROPERTY_HINT_RANGE, "0,3,0.02,or_greater"), "set_god_rays_intensity", "get_god_rays_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_density", PROPERTY_HINT_RANGE, "0,2,0.02,or_greater"), "set_god_rays_density", "get_god_rays_density");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_max_distance", PROPERTY_HINT_RANGE, "500,40000,250,or_greater,suffix:m"), "set_god_rays_max_distance", "get_god_rays_max_distance");

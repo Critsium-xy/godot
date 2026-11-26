@@ -564,7 +564,8 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 				float y_span = max(vol_max_y - vol_min_y, 0.5);
 				float vw = clamp((world_pos.y - vol_min_y) / y_span, 0.0, 1.0);
 				float s_vol = textureLod(sampler3D(cloud_vol_shadow_map, SAMPLER_LINEAR_CLAMP), vec3(vuv, vw), 0.0).r;
-				float top_fade = smoothstep(vol_max_y - y_span * 0.0625, vol_max_y, world_pos.y);
+				float inv_slices = 1.0 / max(float(textureSize(sampler3D(cloud_vol_shadow_map, SAMPLER_LINEAR_CLAMP), 0).z), 1.0);
+				float top_fade = smoothstep(vol_max_y - y_span * inv_slices, vol_max_y, world_pos.y);
 				total_shadow *= mix(s_vol, 1.0, top_fade);
 			}
 		}
