@@ -656,13 +656,16 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 #endif
 							if (has_shadow_atlas && spot_lights.data[lidx].shadow_opacity > 0.001) {
 								vec4 splane = spot_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0);
-								splane.z -= spot_lights.data[lidx].shadow_bias;
-								float safe_w = abs(splane.w) > 1e-6 ? splane.w : (splane.w >= 0.0 ? 1e-6 : -1e-6);
-								splane /= safe_w;
-								vec3 spos = vec3(splane.xy * spot_lights.data[lidx].atlas_rect.zw + spot_lights.data[lidx].atlas_rect.xy, splane.z);
-								float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
-								float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_r, 1e-5) * 10.0);
-								s_vis = vec3(mix(1.0 - spot_lights.data[lidx].shadow_opacity, 1.0, s));
+								if (splane.w > 1e-6) {
+									splane.z -= spot_lights.data[lidx].shadow_bias;
+									splane /= splane.w;
+									if (all(greaterThanEqual(splane.xy, vec2(0.0))) && all(lessThanEqual(splane.xy, vec2(1.0)))) {
+										vec3 spos = vec3(splane.xy * spot_lights.data[lidx].atlas_rect.zw + spot_lights.data[lidx].atlas_rect.xy, splane.z);
+										float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
+										float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_r, 1e-5) * 10.0);
+										s_vis = vec3(mix(1.0 - spot_lights.data[lidx].shadow_opacity, 1.0, s));
+									}
+								}
 							}
 							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 						}

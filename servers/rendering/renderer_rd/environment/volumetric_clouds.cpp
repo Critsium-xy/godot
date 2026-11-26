@@ -1782,7 +1782,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 					dir_lights[1] = cand;
 					dir_light_count = 2;
 				}
-			} else if (ltype == RSE::LIGHT_OMNI) {
+			} else if (ltype == RSE::LIGHT_OMNI && has_sky_cloud) {
 				if (light_storage->light_is_negative(base)) {
 					continue;
 				}
@@ -1793,22 +1793,10 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				}
 				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
 				Vector3 pos = lx.origin;
-				// Keep OmniLights that overlap either the high-altitude cloud layer or any visible CloudVolume3D AABB.
+				// Keep OmniLights that overlap the high-altitude sky cloud layer (LocalVolume3Ds use LightStorage SSBO indices directly).
 				float horiz_r2 = pos.x * pos.x + pos.z * pos.z;
 				float alt_m = pos.y + horiz_r2 / (2.0f * 6371000.0f);
-				bool hits_sky = has_sky_cloud && (alt_m + range >= cd->cloud_floor && alt_m - range <= cd->cloud_ceiling);
-				bool hits_vol = false;
-				if (!hits_sky && vol_aabbs.size() > 0) {
-					Vector3 rvec(range, range, range);
-					AABB light_aabb(pos - rvec, rvec * 2.0f);
-					for (uint32_t vi = 0; vi < vol_aabbs.size(); vi++) {
-						if (vol_aabbs[vi].intersects(light_aabb)) {
-							hits_vol = true;
-							break;
-						}
-					}
-				}
-				if (!hits_sky && !hits_vol) {
+				if (alt_m + range < cd->cloud_floor || alt_m - range > cd->cloud_ceiling) {
 					continue;
 				}
 				Color c = light_storage->light_get_color(base).srgb_to_linear();
