@@ -3752,7 +3752,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/raytracing/reflections/enabled", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/reflections/default_mode", PROPERTY_HINT_ENUM, "Per-Object (Opt-In),All Opaque Surfaces"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/max_roughness", PROPERTY_HINT_RANGE, "0.05,1.0,0.01"), 0.75);
-	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/max_distance", PROPERTY_HINT_RANGE, "5.0,500.0,1.0"), 100.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/max_distance", PROPERTY_HINT_RANGE, "5.0,5000.0,1.0,or_greater"), 100.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/reflections/normal_bias", PROPERTY_HINT_RANGE, "0.001,0.1,0.001"), 0.01);
 	GLOBAL_DEF("rendering/raytracing/reflections/half_resolution", false);
 	GLOBAL_DEF("rendering/raytracing/reflections/bilateral_upsample", true);

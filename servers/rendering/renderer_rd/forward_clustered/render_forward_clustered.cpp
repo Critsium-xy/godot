@@ -2339,7 +2339,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		RendererRD::RTReflectionsEffect::Settings refl_settings_transparent;
 		if (run_rt_reflections) {
 			refl_settings.max_roughness = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_roughness"), 0.05f, 1.0f);
-			refl_settings.max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+			refl_settings.max_distance = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 5000.0f);
 			refl_settings.normal_bias = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/normal_bias"), 0.001f, 0.1f);
 			refl_settings.half_resolution = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/half_resolution");
 			refl_settings.bilateral_upsample = GLOBAL_GET_CACHED(bool, "rendering/raytracing/reflections/bilateral_upsample");
@@ -4146,7 +4146,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 #ifdef RAYTRACING_ENABLED
 	if (is_rt_scene_debug_draw(get_debug_draw_mode()) && hwrt_scene != nullptr && hwrt_scene->is_valid()) {
 		const uint32_t debug_mode = (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE_LOD) ? 1u : 0u;
-		const float max_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 500.0f);
+		const float max_dist = CLAMP(GLOBAL_GET_CACHED(float, "rendering/raytracing/reflections/max_distance"), 5.0f, 5000.0f);
 		RID debug_tex = hwrt_scene->render_debug(rb, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, debug_mode, max_dist);
 		if (debug_tex.is_valid()) {
 			Size2i rtsize = texture_storage->render_target_get_size(render_target);
