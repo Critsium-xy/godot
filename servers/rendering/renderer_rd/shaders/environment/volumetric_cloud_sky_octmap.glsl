@@ -38,9 +38,11 @@ void main() {
 		return;
 	}
 
-	float jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+	// Use coherent midpoint sampling (0.5) instead of per-texel IGN jitter:
+	// the sky radiance octmap is not temporally denoised, so high-frequency jitter
+	// would bake into static grain on mirror/water reflections.
 	float cloud_dist = 0.0;
-	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, 200000.0, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
+	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, 200000.0, 0.5, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
 
 	if (vc.cam_pos.y < vc.cloud_floor) {
 		float horizon_fade = smoothstep(-0.01, 0.05, rd.y);

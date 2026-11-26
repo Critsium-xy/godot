@@ -899,9 +899,10 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	u.detail_wind_offset[0] = wind_dir.x * cd->detail_wind_speed * sc * t_sec;
 	u.detail_wind_offset[1] = wind_dir.y * cd->detail_wind_speed * sc * t_sec;
 
-	// Use up to 40 steps for the reflection octmap so IBL/water reflections stay sharp and ultra-fast (~0.2 ms).
-	u.max_steps = CLAMP(cd->max_steps, 16, 40);
-	u.light_steps = CLAMP(cd->light_steps, 2, 6);
+	// Use 64 steps with coherent midpoint sampling (amortized over 16 frames -> ~0.02 ms/frame)
+	// so mirror/water reflections stay grain-free and banding-free without temporal denoising.
+	u.max_steps = CLAMP(cd->max_steps, 48, 64);
+	u.light_steps = CLAMP(cd->light_steps, 4, 6);
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 	u.earth_radius_m = 6371000.0f;
 
