@@ -101,31 +101,70 @@ void main() {
 		}
 	}
 
-	// Lightweight ground shadow projection for ground-level CloudVolume3D nodes (unclamped parallel sun line).
+	// Lightweight ground shadow projection for ground-level CloudVolume3D nodes (aligned to Forward+ dy >= 0.12 slope & disjoint span merging).
 	float od_vol = 0.0;
 	int vcount = min(vc.cloud_volume_count, 32);
 	if (vcount > 0) {
-		float v_t0 = 1e20;
-		float v_t1 = -1e20;
+		float vol_dy = max(vc.sun_direction.y, 0.12);
+		vec3 vol_rd = normalize(vec3(vc.sun_direction.x, vol_dy, vc.sun_direction.z));
+		vec2 spans[8];
+		int span_count = 0;
 		for (int i = 0; i < vcount; ++i) {
 			CloudVolumeGPU v = cloud_volumes.data[i];
 			if (v.density_cov_fade_blend.w > 0.5 || v.wind_detail_shadow.w < 0.5) {
 				continue;
 			}
 			vec3 lro = vc_vol_to_local_pos(v, ro);
-			vec3 lrd = vc_vol_to_local_dir(v, rd);
+			vec3 lrd = vc_vol_to_local_dir(v, vol_rd);
 			float t0, t1;
 			if (vc_vol_intersect_box(lro, lrd, v.half_size_shape.xyz, t0, t1)) {
-				v_t0 = min(v_t0, t0);
-				v_t1 = max(v_t1, t1);
+				if (t1 > t0 + 0.01) {
+					if (span_count < 8) {
+						spans[span_count++] = vec2(t0, t1);
+					} else {
+						spans[7] = vec2(min(spans[7].x, t0), max(spans[7].y, t1));
+					}
+				}
 			}
 		}
-		if (v_t1 > v_t0 + 0.01) {
-			const int VOL_SHADOW_STEPS = 12;
-			float vds = (v_t1 - v_t0) / float(VOL_SHADOW_STEPS);
-			for (int i = 0; i < VOL_SHADOW_STEPS; ++i) {
-				float t = v_t0 + (float(i) + 0.5) * vds;
-				od_vol += vc_shadow_sample_volumes(ro + rd * t) * vds;
+		if (span_count > 0) {
+			for (int i = 1; i < span_count; ++i) {
+				vec2 key = spans[i];
+				int j = i - 1;
+				while (j >= 0 && spans[j].x > key.x) {
+					spans[j + 1] = spans[j];
+					j--;
+				}
+				spans[j + 1] = key;
+			}
+			int merged_count = 1;
+			for (int i = 1; i < span_count; ++i) {
+				if (spans[i].x <= spans[merged_count - 1].y + 0.5) {
+					spans[merged_count - 1].y = max(spans[merged_count - 1].y, spans[i].y);
+				} else {
+					spans[merged_count++] = spans[i];
+				}
+			}
+			float active_len = 0.0;
+			for (int i = 0; i < merged_count; ++i) {
+				active_len += spans[i].y - spans[i].x;
+			}
+			if (active_len > 0.01) {
+				const int VOL_SHADOW_STEPS = 12;
+				float vds = active_len / float(VOL_SHADOW_STEPS);
+				for (int i = 0; i < VOL_SHADOW_STEPS; ++i) {
+					float rem = (float(i) + 0.5) * vds;
+					float t = spans[merged_count - 1].y;
+					for (int si = 0; si < merged_count; ++si) {
+						float slen = spans[si].y - spans[si].x;
+						if (rem <= slen || si == merged_count - 1) {
+							t = spans[si].x + min(rem, slen);
+							break;
+						}
+						rem -= slen;
+					}
+					od_vol += vc_shadow_sample_volumes(ro + vol_rd * t) * vds;
+				}
 			}
 		}
 	}

@@ -208,6 +208,9 @@ PackedStringArray CloudVolume3D::get_configuration_warnings() const {
 		Ref<World3D> w3d = get_world_3d();
 		if (w3d.is_valid()) {
 			Ref<Environment> env = w3d->get_environment();
+			if (env.is_null()) {
+				env = w3d->get_fallback_environment();
+			}
 			if (env.is_valid() && env->get_volumetric_cloud().is_valid() && env->get_volumetric_cloud()->is_enabled()) {
 				has_enabled_cloud = true;
 			}

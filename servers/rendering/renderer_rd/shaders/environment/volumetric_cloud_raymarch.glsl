@@ -92,9 +92,9 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
-	// Analytical ray-box slab test against all ADD volumes; early-out pixels that miss everything.
-	float t_start = scene_dist;
-	float t_end = 0.0;
+	// Collect & merge disjoint ray-box hit spans for ADD volumes so empty air between separated volumes wastes zero steps.
+	vec2 spans[8];
+	int span_count = 0;
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
 		if (v.density_cov_fade_blend.w > 0.5) {
@@ -107,19 +107,48 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			t0 = max(t0, 0.0);
 			t1 = min(t1, scene_dist);
 			if (t1 > t0 + 0.01) {
-				t_start = min(t_start, t0);
-				t_end = max(t_end, t1);
+				if (span_count < 8) {
+					spans[span_count++] = vec2(t0, t1);
+				} else {
+					spans[7] = vec2(min(spans[7].x, t0), max(spans[7].y, t1));
+				}
 			}
 		}
 	}
 
-	if (t_end <= t_start + 0.01) {
+	if (span_count == 0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
-	float total_len = t_end - t_start;
-	int steps = clamp(int(ceil(total_len * 0.45)), 16, 32);
-	float ds = total_len / float(steps);
+	// Insertion-sort spans by t0 and merge overlapping intervals.
+	for (int i = 1; i < span_count; ++i) {
+		vec2 key = spans[i];
+		int j = i - 1;
+		while (j >= 0 && spans[j].x > key.x) {
+			spans[j + 1] = spans[j];
+			j--;
+		}
+		spans[j + 1] = key;
+	}
+	int merged_count = 1;
+	for (int i = 1; i < span_count; ++i) {
+		if (spans[i].x <= spans[merged_count - 1].y + 0.5) {
+			spans[merged_count - 1].y = max(spans[merged_count - 1].y, spans[i].y);
+		} else {
+			spans[merged_count++] = spans[i];
+		}
+	}
+
+	float total_len = 0.0;
+	for (int i = 0; i < merged_count; ++i) {
+		total_len += spans[i].y - spans[i].x;
+	}
+	if (total_len <= 0.01) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+
+	int total_steps = clamp(int(ceil(total_len * 0.45)), 16, 32);
+	float ds = total_len / float(total_steps);
 	float light_ds_base = clamp(total_len * 0.055, 0.5, 25.0);
 
 	// Primary sun/moon light with atmospheric transmittance tint.
@@ -130,6 +159,18 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	}
 	float sun_elev = smoothstep(-0.04, 0.08, sun_dir.y);
 	sun_col *= sun_elev;
+
+	// Optional secondary directional light (e.g., Moon).
+	vec3 sec_dir = vc.secondary_light_dir;
+	vec3 sec_col = vc.secondary_light_color * vc.secondary_light_energy;
+	bool has_sec_light = vc.secondary_light_energy > 0.001 && sec_dir.y > -0.04;
+	if (has_sec_light) {
+		if (vc.transmittance_lut_active > 0.5) {
+			sec_col *= vc_sample_transmittance(transmittance_lut, max(ro.y, 10.0), sec_dir.y);
+		}
+		sec_col *= smoothstep(-0.04, 0.08, sec_dir.y);
+	}
+	float sec_phase = has_sec_light ? vc_dual_lobe_phase(dot(rd, sec_dir)) : 0.0;
 
 	// Sky ambient irradiance.
 	vec3 sky_amb = vc.ambient_color;
@@ -149,11 +190,22 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float dist_sum = 0.0;
 	float weight_sum = 0.0;
 
-	for (int s = 0; s < steps; ++s) {
+	for (int s = 0; s < total_steps; ++s) {
 		if (transmittance < 0.015) {
 			break;
 		}
-		float t = t_start + (float(s) + jitter) * ds;
+		// Map uniform active-length coordinate onto the merged disjoint volume spans.
+		float u_dist = (float(s) + jitter) * ds;
+		float t = spans[merged_count - 1].y;
+		float rem = u_dist;
+		for (int si = 0; si < merged_count; ++si) {
+			float slen = spans[si].y - spans[si].x;
+			if (rem <= slen || si == merged_count - 1) {
+				t = spans[si].x + min(rem, slen);
+				break;
+			}
+			rem -= slen;
+		}
 		vec3 pos = ro + rd * t;
 		vec3 tint;
 		float dens = vc_sample_cloud_volumes_density(pos, true, tint);
@@ -191,7 +243,13 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 
 		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
 
-		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation).
+		if (has_sec_light) {
+			float sec_od = vc_sample_cloud_volumes_density(pos + sec_dir * light_ds_base, false, dummy_tint) * light_ds_base * 2.5;
+			float sec_trans = exp(-sec_od * vc.light_absorption) * 0.65 + exp(-sec_od * vc.light_absorption * 0.35) * 0.35;
+			direct_lit += sec_col * sec_trans * sec_phase * 2.0;
+		}
+
+		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation + 1-tap midpoint transmittance).
 		int p_count = min(vc.point_light_count, 16);
 		for (int p = 0; p < p_count; ++p) {
 			vec4 pr = vc.point_light_pos_range[p];
@@ -201,9 +259,12 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			if (d2 < r * r) {
 				float d = sqrt(max(d2, 1e-4));
 				float att = vc_omni_attenuation(d, 1.0 / r, vc.point_light_color_energy[p].w);
+				float mid_d = vc_sample_cloud_volumes_density(pos + to_l * 0.45, false, dummy_tint);
+				float p_od = mid_d * d * vc.light_absorption * 0.55;
+				float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
 				float p_cos = dot(rd, to_l / d);
 				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, 0.45), 0.65);
-				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_phase * 4.0 * VC_PI);
+				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_trans * p_phase * 4.0 * VC_PI);
 			}
 		}
 

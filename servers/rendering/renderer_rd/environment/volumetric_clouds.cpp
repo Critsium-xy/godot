@@ -112,7 +112,7 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_sky_baked_buffers(int p_
 	tf.texture_type = RD::TEXTURE_TYPE_2D;
 	tf.width = p_size;
 	tf.height = p_size;
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 	for (int i = 0; i < 3; i++) {
 		sky_baked_tex[i] = rd->texture_create(tf, RD::TextureView());
@@ -424,7 +424,7 @@ void VolumetricCloudsRD::_ensure_refl_octmap() {
 	tf.texture_type = RD::TEXTURE_TYPE_2D;
 	tf.width = REFL_OCTMAP_SIZE;
 	tf.height = REFL_OCTMAP_SIZE;
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	for (int i = 0; i < 3; i++) {
 		refl_cloud_octmap[i] = rd->texture_create(tf, RD::TextureView());
 	}
@@ -687,6 +687,9 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 			continue;
 		}
 		if (p_for_shadow && !vd->cast_shadow) {
+			continue;
+		}
+		if (Math::is_zero_approx(vd->transform.basis.determinant())) {
 			continue;
 		}
 
@@ -1219,9 +1222,10 @@ bool VolumetricCloudsRD::update_reflection_cache(
 		u.tile_size[1] = REFL_OCTMAP_SIZE;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-		for (int slot = 0; slot < 3; slot++) {
+		// Raymarch once into slot 0 and copy to slots 1 & 2 instead of raymarching 3x.
+		{
 			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, refl_cloud_octmap[slot]);
+			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, refl_cloud_octmap[0]);
 			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
 			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
 			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
@@ -1236,6 +1240,8 @@ bool VolumetricCloudsRD::update_reflection_cache(
 			rd->compute_list_dispatch(cl, (REFL_OCTMAP_SIZE + 7) / 8, (REFL_OCTMAP_SIZE + 7) / 8, 1);
 			rd->compute_list_end();
 		}
+		rd->texture_copy(refl_cloud_octmap[0], refl_cloud_octmap[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
+		rd->texture_copy(refl_cloud_octmap[0], refl_cloud_octmap[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
 		refl_needs_full_init = false;
 		refl_tile_idx = 0;
 		refl_blend = 1.0f;
@@ -1368,6 +1374,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		float range = 0.0f;
 		Color col_energy;
 		float attenuation = 1.0f;
+		float score = 0.0f;
 	};
 	PointLightCandidate point_lights[16];
 	int point_light_count = 0;
@@ -1377,9 +1384,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	LocalVector<AABB> vol_aabbs;
 	int volume_count = _gather_cloud_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs);
 	if (!has_sky_cloud && volume_count == 0) {
+		cb->history_valid = false;
 		return;
 	}
 
+	Vector3 light_cam_pos = p_render_data->scene_data->cam_transform.origin;
 	LightStorage *light_storage = LightStorage::get_singleton();
 	if (light_storage && p_render_data->lights) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
@@ -1413,7 +1422,10 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 					dir_lights[1] = cand;
 					dir_light_count = 2;
 				}
-			} else if (ltype == RSE::LIGHT_OMNI && point_light_count < 16) {
+			} else if (ltype == RSE::LIGHT_OMNI) {
+				if (light_storage->light_is_negative(base)) {
+					continue;
+				}
 				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
 				float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
 				if (e <= 0.001f || range <= 0.5f) {
@@ -1441,7 +1453,22 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				}
 				Color c = light_storage->light_get_color(base).srgb_to_linear();
 				float atten = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
-				point_lights[point_light_count++] = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.0f) };
+				float cam_dist = MAX(pos.distance_to(light_cam_pos), 1.0f);
+				float pl_score = (e * range) / cam_dist;
+				PointLightCandidate pl = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.0f), pl_score };
+				if (point_light_count < 16) {
+					point_lights[point_light_count++] = pl;
+				} else {
+					int worst_idx = 0;
+					for (int pi = 1; pi < 16; pi++) {
+						if (point_lights[pi].score < point_lights[worst_idx].score) {
+							worst_idx = pi;
+						}
+					}
+					if (pl.score > point_lights[worst_idx].score) {
+						point_lights[worst_idx] = pl;
+					}
+				}
 			}
 		}
 	}
@@ -1717,9 +1744,10 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			u.sky_baked_blend = 1.0f;
 			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-			for (int slot = 0; slot < 3; slot++) {
+			// Raymarch once into slot 0 and copy to slots 1 & 2 instead of raymarching 3x.
+			{
 				RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-				RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[slot]);
+				RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->sky_baked_tex[0]);
 				RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
 				RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
 				RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
@@ -1734,6 +1762,8 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				rd->compute_list_dispatch(cl, (baked_res + 7) / 8, (baked_res + 7) / 8, 1);
 				rd->compute_list_end();
 			}
+			rd->texture_copy(cb->sky_baked_tex[0], cb->sky_baked_tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
+			rd->texture_copy(cb->sky_baked_tex[0], cb->sky_baked_tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
 			cb->sky_baked_needs_full_init = false;
 			cb->sky_baked_tile_idx = 0;
 		} else {
