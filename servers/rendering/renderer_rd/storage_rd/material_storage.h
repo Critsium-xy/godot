@@ -570,6 +570,7 @@ public:
 		bool is_transparent = false;
 		bool is_alpha_scissor = false;
 		bool is_double_sided = false;
+		bool is_unshaded = false;
 		bool casts_shadows = true;
 		bool albedo_from_vertex_color = false;
 		bool vertex_color_is_srgb = false;

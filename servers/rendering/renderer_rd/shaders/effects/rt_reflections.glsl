@@ -197,6 +197,15 @@ float trace_secondary_shadow(vec3 origin, vec3 dir, float max_t) {
 	return (rayQueryGetIntersectionTypeEXT(shadow_rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
 }
 
+// Karis / Lazarov analytical EnvBRDF approximation (~6 ALU, 0 texture fetches) matching Forward+ prefiltered_dfg.
+vec2 env_brdf_approx(float roughness, float ndotv) {
+	const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+	const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+	vec4 r = roughness * c0 + c1;
+	float a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+	return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
 vec3 shade_reflected_hit(
 		vec3 hit_pos,
 		vec3 hit_normal,
@@ -208,14 +217,17 @@ vec3 shade_reflected_hit(
 	vec3 diffuse_color = albedo * (1.0 - metallic);
 	vec3 f0 = mix(vec3(0.04), albedo, metallic);
 
-	// 1. Emission + Indirect IBL (diffuse ambient + sky specular on metallic/glossy hit surfaces)
+	// 1. Emission + Indirect IBL (diffuse ambient + analytical DFG & horizon-attenuated sky specular matching Forward+)
 	vec3 total = emission * params.sky_params.w;
 	total += diffuse_color * evaluate_ambient_irradiance(hit_normal);
 
 	vec3 bounce_dir = reflect(-view_dir, hit_normal);
 	float ndotv = clamp(dot(hit_normal, view_dir), 0.001, 1.0);
-	vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-	total += fresnel_ibl * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12));
+	float horizon = clamp(1.0 + dot(bounce_dir, hit_normal), 0.0, 1.0);
+	vec2 ab = env_brdf_approx(roughness, ndotv);
+	float f90 = clamp(50.0 * f0.g, metallic, 1.0);
+	vec3 spec_ibl_weight = max(f0 * ab.x + f90 * ab.y, vec3(0.0));
+	total += spec_ibl_weight * (horizon * horizon) * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12));
 
 	// 2. Direct Lighting from Active Scene Lights
 	bool do_hit_shadows = bool(params.flags & RT_REFL_FLAG_HIT_SHADOWS);
@@ -467,14 +479,18 @@ void main() {
 		float hit_metallic;
 		hwrt_evaluate_surface_material(inst, mat, tri, bary, hit_albedo, hit_emission, hit_roughness, hit_metallic);
 
-		radiance = shade_reflected_hit(
-				hit_pos,
-				hit_normal,
-				-ray_dir,
-				hit_albedo.rgb,
-				hit_emission,
-				hit_roughness,
-				hit_metallic);
+		if (bool(mat.flags & HWRT_MAT_FLAG_UNSHADED)) {
+			radiance = min(max(hit_albedo.rgb, vec3(0.0)), vec3(64.0));
+		} else {
+			radiance = shade_reflected_hit(
+					hit_pos,
+					hit_normal,
+					-ray_dir,
+					hit_albedo.rgb,
+					hit_emission,
+					hit_roughness,
+					hit_metallic);
+		}
 	} else {
 		hit_dist = -1.0;
 		radiance = evaluate_sky_reflection(ray_dir, roughness);

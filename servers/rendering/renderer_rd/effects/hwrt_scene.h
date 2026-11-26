@@ -80,6 +80,7 @@ public:
 		MAT_FLAG_ALBEDO_FROM_VCOLOR = (1u << 3),
 		MAT_FLAG_VCOLOR_SRGB = (1u << 4),
 		MAT_FLAG_EMISSION_MULTIPLY = (1u << 5),
+		MAT_FLAG_UNSHADED = (1u << 6),
 	};
 
 	struct HWRTInstanceDataGPU {

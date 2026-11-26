@@ -367,6 +367,9 @@ uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::Ma
 	if (r_rt_data.emission_multiply) {
 		flags |= MAT_FLAG_EMISSION_MULTIPLY;
 	}
+	if (r_rt_data.is_unshaded) {
+		flags |= MAT_FLAG_UNSHADED;
+	}
 	gpu_mat.flags = flags;
 	gpu_mat.alpha_scissor_threshold = r_rt_data.alpha_scissor_threshold;
 	gpu_mat.emission_energy = r_rt_data.emission_color.a;
