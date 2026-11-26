@@ -120,10 +120,6 @@ private:
 	Ref<Texture3D> shape_noise;
 	Ref<Texture3D> detail_noise;
 
-	// Optional local 3D spherical cloud effectors (max 16).
-	// Each entry is a pair of Vector4: [pos.xyz, radius], [strength (+add / -carve), falloff, 0, 0].
-	PackedVector4Array effectors;
-
 	void _sync_params();
 
 protected:
@@ -290,11 +286,6 @@ public:
 
 	void set_detail_noise(const Ref<Texture3D> &p_tex);
 	Ref<Texture3D> get_detail_noise() const;
-
-	void set_effectors(const PackedVector4Array &p_effectors);
-	PackedVector4Array get_effectors() const;
-	void clear_effectors();
-	void add_effector(const Vector3 &p_position, float p_radius, float p_strength, float p_falloff = 1.0f);
 
 	VolumetricCloud();
 	~VolumetricCloud();

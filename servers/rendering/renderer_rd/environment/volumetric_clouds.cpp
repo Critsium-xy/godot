@@ -544,10 +544,6 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rrid("shape_noise", cd->shape_noise);
 	rrid("detail_noise", cd->detail_noise);
 
-	if (p_params.has("effectors")) {
-		cd->effectors = p_params["effectors"];
-	}
-
 	cd->version++;
 }
 
@@ -726,19 +722,6 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	u.weather_map_world_size = MAX(cd->weather_map_world_size, 100.0f);
 	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
-
-	int eff_count = MIN(int(cd->effectors.size() / 2), 16);
-	u.effector_count = eff_count;
-	for (int i = 0; i < eff_count; i++) {
-		Vector4 pr = cd->effectors[i * 2];
-		Vector4 ep = cd->effectors[i * 2 + 1];
-		u.effector_pos_rad[i][0] = pr.x;
-		u.effector_pos_rad[i][1] = pr.y;
-		u.effector_pos_rad[i][2] = pr.z;
-		u.effector_pos_rad[i][3] = MAX(pr.w, 1.0f);
-		u.effector_params[i][0] = ep.x;
-		u.effector_params[i][1] = MAX(ep.y, 0.05f);
-	}
 
 	// Center shadow map on camera XZ projected onto cloud_floor along sun_dir, snapped to texel grid.
 	float radius = MAX(cd->shadow_coverage_radius, 500.0f);
@@ -980,19 +963,6 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.silver_lining_intensity = CLAMP(cd->silver_lining_intensity, 0.0f, 2.0f);
 	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
-
-	int eff_count = MIN(int(cd->effectors.size() / 2), 16);
-	u.effector_count = eff_count;
-	for (int i = 0; i < eff_count; i++) {
-		Vector4 pr = cd->effectors[i * 2];
-		Vector4 ep = cd->effectors[i * 2 + 1];
-		u.effector_pos_rad[i][0] = pr.x;
-		u.effector_pos_rad[i][1] = pr.y;
-		u.effector_pos_rad[i][2] = pr.z;
-		u.effector_pos_rad[i][3] = MAX(pr.w, 1.0f);
-		u.effector_params[i][0] = ep.x;
-		u.effector_params[i][1] = MAX(ep.y, 0.05f);
-	}
 
 	u.secondary_light_dir[0] = p_secondary_dir.x;
 	u.secondary_light_dir[1] = p_secondary_dir.y;
@@ -1420,21 +1390,6 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.silver_lining_intensity = CLAMP(cd->silver_lining_intensity, 0.0f, 2.0f);
 	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
-
-	int eff_count = MIN(int(cd->effectors.size() / 2), 16);
-	u.effector_count = eff_count;
-	for (int i = 0; i < eff_count; i++) {
-		Vector4 pr = cd->effectors[i * 2];
-		Vector4 ep = cd->effectors[i * 2 + 1];
-		u.effector_pos_rad[i][0] = pr.x;
-		u.effector_pos_rad[i][1] = pr.y;
-		u.effector_pos_rad[i][2] = pr.z;
-		u.effector_pos_rad[i][3] = MAX(pr.w, 1.0f);
-		u.effector_params[i][0] = ep.x;
-		u.effector_params[i][1] = MAX(ep.y, 0.05f);
-		u.effector_params[i][2] = 0.0f;
-		u.effector_params[i][3] = 0.0f;
-	}
 
 	u.secondary_light_dir[0] = sec_dir.x;
 	u.secondary_light_dir[1] = sec_dir.y;

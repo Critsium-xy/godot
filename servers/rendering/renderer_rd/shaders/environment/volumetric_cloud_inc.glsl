@@ -77,10 +77,7 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float silver_lining_intensity;
 	float has_height_profile_1;
 	float has_height_profile_2;
-	int effector_count;
-
-	vec4 effector_pos_rad[16]; // xyz = world pos, w = radius
-	vec4 effector_params[16]; // x = strength (+add / -carve), y = falloff, zw = unused
+	float _pad_hp;
 
 	vec3 secondary_light_dir;
 	float secondary_light_energy;
@@ -274,30 +271,6 @@ float vc_sample_density(
 		local_cov = clamp(mix(vc.coverage, vc.coverage * (0.35 + 1.05 * weather.r), 0.80), 0.0, 1.0);
 	}
 
-	// Evaluate optional local 3D spherical effectors (positive = add hero cloud, negative = carve hole).
-	float effector_add = 0.0;
-	float effector_sub = 0.0;
-	int eff_count = min(vc.effector_count, 16);
-	for (int e = 0; e < eff_count; ++e) {
-		vec4 pr = vc.effector_pos_rad[e];
-		vec3 delta = world_pos - pr.xyz;
-		float rad = max(pr.w, 1.0);
-		float dist2 = dot(delta, delta);
-		if (dist2 < rad * rad) {
-			float t_eff = 1.0 - sqrt(dist2) / rad;
-			float w = pow(clamp(t_eff, 0.0, 1.0), max(vc.effector_params[e].y, 0.05));
-			float strength = vc.effector_params[e].x;
-			if (strength > 0.0) {
-				effector_add += strength * w;
-			} else {
-				effector_sub += (-strength) * w;
-			}
-		}
-	}
-
-	if (effector_add > 0.0) {
-		local_cov = clamp(local_cov + effector_add * 0.85, 0.0, 1.0);
-	}
 	if (local_cov <= 0.001) {
 		return 0.0;
 	}
@@ -324,20 +297,11 @@ float vc_sample_density(
 	vec4 shape_s = textureLod(shape_tex, shape_pos, 0.0);
 	float low_freq_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
 	float base_cloud = vc_remap(shape_s.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0);
-	if (effector_add > 0.0) {
-		// Modulate positive effectors by 3D Perlin-Worley noise so hero clouds look like organic cumulus towers, not spheres.
-		float noise_sculpt = smoothstep(0.18, 0.82, clamp(base_cloud * 0.55 + low_freq_fbm * 0.65, 0.0, 1.0));
-		base_cloud = clamp(base_cloud + effector_add * noise_sculpt * 0.95, 0.0, 1.0);
-	}
 	base_cloud *= height_grad;
 
 	// Weather coverage modulation + Nubis coverage-density coupling.
 	float cloud_with_cov = clamp(vc_remap(base_cloud, 1.0 - local_cov, 1.0, 0.0, 1.0), 0.0, 1.0);
 	cloud_with_cov *= mix(1.0, local_cov, vc.coverage_density_influence);
-
-	if (effector_sub > 0.0) {
-		cloud_with_cov = max(cloud_with_cov - effector_sub, 0.0);
-	}
 
 	if (cloud_with_cov <= 0.001) {
 		return 0.0;

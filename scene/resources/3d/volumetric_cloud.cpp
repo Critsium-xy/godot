@@ -98,7 +98,6 @@ void VolumetricCloud::_sync_params() {
 	d["height_profile_2"] = height_profile_2.is_valid() ? height_profile_2->get_rid() : RID();
 	d["shape_noise"] = shape_noise.is_valid() ? shape_noise->get_rid() : RID();
 	d["detail_noise"] = detail_noise.is_valid() ? detail_noise->get_rid() : RID();
-	d["effectors"] = effectors;
 
 	RS::get_singleton()->volumetric_cloud_set_parameters(cloud_rid, d);
 }
@@ -421,30 +420,6 @@ void VolumetricCloud::set_detail_noise(const Ref<Texture3D> &p_tex) {
 }
 Ref<Texture3D> VolumetricCloud::get_detail_noise() const { return detail_noise; }
 
-void VolumetricCloud::set_effectors(const PackedVector4Array &p_effectors) {
-	effectors = p_effectors;
-	if (effectors.size() > 32) {
-		effectors.resize(32);
-	}
-	_sync_params();
-}
-PackedVector4Array VolumetricCloud::get_effectors() const { return effectors; }
-
-void VolumetricCloud::clear_effectors() {
-	effectors.clear();
-	_sync_params();
-}
-
-void VolumetricCloud::add_effector(const Vector3 &p_position, float p_radius, float p_strength, float p_falloff) {
-	if (effectors.size() >= 32) {
-		WARN_PRINT("VolumetricCloud: Maximum of 16 effectors reached.");
-		return;
-	}
-	effectors.push_back(Vector4(p_position.x, p_position.y, p_position.z, MAX(p_radius, 1.0f)));
-	effectors.push_back(Vector4(p_strength, MAX(p_falloff, 0.05f), 0.0f, 0.0f));
-	_sync_params();
-}
-
 void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_enabled", "enabled"), &VolumetricCloud::set_enabled);
 	ClassDB::bind_method(D_METHOD("is_enabled"), &VolumetricCloud::is_enabled);
@@ -561,11 +536,6 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_detail_noise", "texture"), &VolumetricCloud::set_detail_noise);
 	ClassDB::bind_method(D_METHOD("get_detail_noise"), &VolumetricCloud::get_detail_noise);
 
-	ClassDB::bind_method(D_METHOD("set_effectors", "effectors"), &VolumetricCloud::set_effectors);
-	ClassDB::bind_method(D_METHOD("get_effectors"), &VolumetricCloud::get_effectors);
-	ClassDB::bind_method(D_METHOD("clear_effectors"), &VolumetricCloud::clear_effectors);
-	ClassDB::bind_method(D_METHOD("add_effector", "position", "radius", "strength", "falloff"), &VolumetricCloud::add_effector, DEFVAL(1.0f));
-
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "render_mode", PROPERTY_HINT_ENUM, "Sky-Baked (Low Cost),Volumetric (Real-Time 3D)"), "set_render_mode", "get_render_mode");
 
@@ -633,7 +603,6 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "height_profile_2", PROPERTY_HINT_RESOURCE_TYPE, Texture2D::get_class_static()), "set_height_profile_2", "get_height_profile_2");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "shape_noise", PROPERTY_HINT_RESOURCE_TYPE, Texture3D::get_class_static()), "set_shape_noise", "get_shape_noise");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "detail_noise", PROPERTY_HINT_RESOURCE_TYPE, Texture3D::get_class_static()), "set_detail_noise", "get_detail_noise");
-	ADD_PROPERTY(PropertyInfo(Variant::PACKED_VECTOR4_ARRAY, "effectors"), "set_effectors", "get_effectors");
 
 	BIND_ENUM_CONSTANT(RENDER_MODE_SKY_BAKED);
 	BIND_ENUM_CONSTANT(RENDER_MODE_VOLUMETRIC);

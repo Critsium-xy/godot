@@ -118,8 +118,6 @@ public:
 		RID shape_noise;
 		RID detail_noise;
 
-		PackedVector4Array effectors;
-
 		uint64_t version = 1;
 	};
 
@@ -253,10 +251,7 @@ private:
 		float silver_lining_intensity;
 		float has_height_profile_1;
 		float has_height_profile_2;
-		int32_t effector_count;
-
-		float effector_pos_rad[16][4];
-		float effector_params[16][4];
+		float _pad_hp;
 
 		float secondary_light_dir[3];
 		float secondary_light_energy;
