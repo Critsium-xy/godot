@@ -290,6 +290,7 @@ void VolumetricCloudsRD::cleanup() {
 		free_if(default_shape_3d);
 		free_if(default_detail_3d);
 		free_if(default_weather_2d);
+		free_if(refl_cloud_octmap);
 	}
 
 	if (noise_shader_version.is_valid()) {
@@ -407,6 +408,22 @@ void VolumetricCloudsRD::_ensure_default_noises() {
 
 	rd->draw_command_end_label();
 	noises_generated = true;
+}
+
+void VolumetricCloudsRD::_ensure_refl_octmap() {
+	if (refl_cloud_octmap.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.width = REFL_OCTMAP_SIZE;
+	tf.height = REFL_OCTMAP_SIZE;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	refl_cloud_octmap = rd->texture_create(tf, RD::TextureView());
+	refl_needs_full_init = true;
+	refl_tile_idx = 0;
 }
 
 RID VolumetricCloudsRD::allocate_rid() {
@@ -769,11 +786,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	cb->shadow_params.light_dir = sun_dir;
 }
 
-void VolumetricCloudsRD::composite_to_sky_octmap(
-		RID p_octmap_view,
-		const Size2i &p_octmap_size,
-		float p_border_size_y,
-		float p_exposure_scale,
+bool VolumetricCloudsRD::update_reflection_cache(
 		RID p_cloud_rid,
 		const Vector3 &p_cam_pos,
 		double p_time,
@@ -783,18 +796,23 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 		const Vector3 &p_secondary_dir,
 		const Color &p_secondary_color,
 		float p_secondary_energy) {
-	if (!is_cloud_active(p_cloud_rid) || !p_octmap_view.is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
-		return;
+	if (!is_cloud_active(p_cloud_rid)) {
+		bool was_active = refl_last_cloud_rid.is_valid();
+		refl_last_cloud_rid = RID();
+		refl_last_cloud_version = 0;
+		refl_dirty_counter = 0;
+		return was_active;
 	}
 	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
 	if (!cd) {
-		return;
+		return false;
 	}
 
 	_ensure_default_noises();
+	_ensure_refl_octmap();
 
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
-	ERR_FAIL_NULL(tex_storage);
+	ERR_FAIL_NULL_V(tex_storage, false);
 	RID weather_rd = default_weather_2d;
 	RID shape_rd = default_shape_3d;
 	RID detail_rd = default_detail_3d;
@@ -803,38 +821,36 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	RID hp2_rd = default_white_rd;
 	bool has_hp1 = false;
 	bool has_hp2 = false;
-	if (tex_storage) {
-		if (cd->weather_map.is_valid() && tex_storage->owns_texture(cd->weather_map)) {
-			RID t = tex_storage->texture_get_rd_texture(cd->weather_map);
-			if (t.is_valid()) {
-				weather_rd = t;
-			}
+	if (cd->weather_map.is_valid() && tex_storage->owns_texture(cd->weather_map)) {
+		RID t = tex_storage->texture_get_rd_texture(cd->weather_map);
+		if (t.is_valid()) {
+			weather_rd = t;
 		}
-		if (cd->height_profile_1.is_valid() && tex_storage->owns_texture(cd->height_profile_1)) {
-			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_1);
-			if (t.is_valid()) {
-				hp1_rd = t;
-				has_hp1 = true;
-			}
+	}
+	if (cd->height_profile_1.is_valid() && tex_storage->owns_texture(cd->height_profile_1)) {
+		RID t = tex_storage->texture_get_rd_texture(cd->height_profile_1);
+		if (t.is_valid()) {
+			hp1_rd = t;
+			has_hp1 = true;
 		}
-		if (cd->height_profile_2.is_valid() && tex_storage->owns_texture(cd->height_profile_2)) {
-			RID t = tex_storage->texture_get_rd_texture(cd->height_profile_2);
-			if (t.is_valid()) {
-				hp2_rd = t;
-				has_hp2 = true;
-			}
+	}
+	if (cd->height_profile_2.is_valid() && tex_storage->owns_texture(cd->height_profile_2)) {
+		RID t = tex_storage->texture_get_rd_texture(cd->height_profile_2);
+		if (t.is_valid()) {
+			hp2_rd = t;
+			has_hp2 = true;
 		}
-		if (cd->shape_noise.is_valid() && tex_storage->owns_texture(cd->shape_noise)) {
-			RID t = tex_storage->texture_get_rd_texture(cd->shape_noise);
-			if (t.is_valid()) {
-				shape_rd = t;
-			}
+	}
+	if (cd->shape_noise.is_valid() && tex_storage->owns_texture(cd->shape_noise)) {
+		RID t = tex_storage->texture_get_rd_texture(cd->shape_noise);
+		if (t.is_valid()) {
+			shape_rd = t;
 		}
-		if (cd->detail_noise.is_valid() && tex_storage->owns_texture(cd->detail_noise)) {
-			RID t = tex_storage->texture_get_rd_texture(cd->detail_noise);
-			if (t.is_valid()) {
-				detail_rd = t;
-			}
+	}
+	if (cd->detail_noise.is_valid() && tex_storage->owns_texture(cd->detail_noise)) {
+		RID t = tex_storage->texture_get_rd_texture(cd->detail_noise);
+		if (t.is_valid()) {
+			detail_rd = t;
 		}
 	}
 
@@ -843,6 +859,21 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	RID sky_lut_rd = use_sky_lut ? atmos->get_sky_view_lut_rd() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	bool use_transmittance_lut = atmos != nullptr && atmos->is_active() && atmos->get_transmittance_lut_rd().is_valid();
 	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : default_white_rd;
+
+	bool params_or_sun_changed = (refl_last_cloud_rid != p_cloud_rid || refl_last_cloud_version != cd->version || (1.0f - refl_last_sun_dir.dot(p_primary_dir)) > 1e-4f);
+	if (params_or_sun_changed) {
+		refl_needs_full_init = true;
+		refl_last_cloud_rid = p_cloud_rid;
+		refl_last_cloud_version = cd->version;
+		refl_last_sun_dir = p_primary_dir;
+		refl_tile_idx = 0;
+		refl_dirty_counter = 0;
+	}
+
+	bool cloud_moving = cd->wind_speed > 0.01f;
+	if (!refl_needs_full_init && !cloud_moving) {
+		return false;
+	}
 
 	Vector2 wind_dir = cd->wind_direction.length_squared() > 1e-6f ? cd->wind_direction.normalized() : Vector2(1.0f, 0.0f);
 	float t_sec = float(p_time);
@@ -899,10 +930,9 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	u.detail_wind_offset[0] = wind_dir.x * cd->detail_wind_speed * sc * t_sec;
 	u.detail_wind_offset[1] = wind_dir.y * cd->detail_wind_speed * sc * t_sec;
 
-	// Use 64 steps with coherent midpoint sampling (amortized over 16 frames -> ~0.02 ms/frame)
-	// so mirror/water reflections stay grain-free and banding-free without temporal denoising.
-	u.max_steps = CLAMP(cd->max_steps, 48, 64);
-	u.light_steps = CLAMP(cd->light_steps, 4, 6);
+	// Lightweight 28-step march on 256x256 (amortized 1/16 tile per frame = ~0.03 ms/frame!).
+	u.max_steps = 28;
+	u.light_steps = 4;
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 	u.earth_radius_m = 6371000.0f;
 
@@ -940,9 +970,74 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
 	u.transmittance_lut_active = use_transmittance_lut ? 1.0f : 0.0f;
 
+	u.sky_baked_size[0] = REFL_OCTMAP_SIZE;
+	u.sky_baked_size[1] = REFL_OCTMAP_SIZE;
+
+	constexpr int GRID_DIM = 4; // 4x4 = 16 tiles of 64x64 pixels
+	constexpr int TILE_W = REFL_OCTMAP_SIZE / GRID_DIM;
+	bool should_dirty_sky = false;
+
+	if (refl_needs_full_init) {
+		u.tile_offset[0] = 0;
+		u.tile_offset[1] = 0;
+		u.tile_size[0] = REFL_OCTMAP_SIZE;
+		u.tile_size[1] = REFL_OCTMAP_SIZE;
+		refl_needs_full_init = false;
+		refl_tile_idx = 0;
+		should_dirty_sky = true;
+	} else {
+		int tx = refl_tile_idx % GRID_DIM;
+		int ty = refl_tile_idx / GRID_DIM;
+		u.tile_offset[0] = tx * TILE_W;
+		u.tile_offset[1] = ty * TILE_W;
+		u.tile_size[0] = TILE_W;
+		u.tile_size[1] = TILE_W;
+		refl_tile_idx = (refl_tile_idx + 1) % (GRID_DIM * GRID_DIM);
+		refl_dirty_counter++;
+		if (refl_dirty_counter >= 60) {
+			refl_dirty_counter = 0;
+			should_dirty_sky = true;
+		}
+	}
+
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+
+	rd->draw_command_begin_label("VolumetricCloud: Update 256x256 Reflection Cache");
+	RID baked_sh = sky_baked_shader.version_get_shader(sky_baked_shader_version, 0);
+	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, refl_cloud_octmap);
+	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
+	RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
+	RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+	RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+	RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
+
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
+	rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8), 0);
+	rd->compute_list_dispatch(cl, (u.tile_size[0] + 7) / 8, (u.tile_size[1] + 7) / 8, 1);
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+
+	return should_dirty_sky;
+}
+
+void VolumetricCloudsRD::composite_to_sky_octmap(
+		RID p_octmap_view,
+		const Size2i &p_octmap_size,
+		float p_border_size_y,
+		float p_exposure_scale,
+		RID p_cloud_rid) {
+	if (!is_cloud_active(p_cloud_rid) || !p_octmap_view.is_valid() || !refl_cloud_octmap.is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 
 	struct SkyOctmapPushConstant {
 		int32_t map_size[2];
@@ -954,21 +1049,14 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 		p_exposure_scale
 	};
 
-	rd->draw_command_begin_label("VolumetricCloud: Composite to Sky Radiance Octmap");
+	rd->draw_command_begin_label("VolumetricCloud: Composite Reflection Cache to Sky Octmap");
 	RID sh = sky_octmap_shader.version_get_shader(sky_octmap_shader_version, 0);
-	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_octmap_view);
-	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
-	RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
-	RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, shape_rd }));
-	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_repeat_sampler, detail_rd }));
-	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
-	RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
-	RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
+	RD::Uniform u0(RD::UNIFORM_TYPE_IMAGE, 0, p_octmap_view);
+	RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, refl_cloud_octmap }));
 
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, sky_octmap_pipeline);
-	rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8), 0);
+	rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1), 0);
 	rd->compute_list_set_push_constant(cl, &so, sizeof(so));
 	rd->compute_list_dispatch(cl, (p_octmap_size.x + 7) / 8, (p_octmap_size.y + 7) / 8, 1);
 	rd->compute_list_end();

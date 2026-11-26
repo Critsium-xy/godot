@@ -37,8 +37,9 @@ void main() {
 		return;
 	}
 
-	// Deterministic spatial jitter (no temporal flicker across the 64-frame cycle).
-	float jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+	// Use coherent midpoint (0.5) for low-res reflection cache (<=256) so mirror/water reflections
+	// have zero static grain; use deterministic IGN jitter for full-res Sky-Baked clouds.
+	float jitter = (vc.sky_baked_size.x <= 256) ? 0.5 : fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
 	float cloud_dist = 0.0;
 	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, 200000.0, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
 

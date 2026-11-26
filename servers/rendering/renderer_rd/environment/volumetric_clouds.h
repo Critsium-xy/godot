@@ -329,7 +329,18 @@ private:
 	bool noises_generated = false;
 	bool initialized = false;
 
+	// Decoupled 256x256 16-frame amortized cloud reflection cache for SkyRD IBL / RT reflections (~0.03 ms/frame).
+	static constexpr int REFL_OCTMAP_SIZE = 256;
+	RID refl_cloud_octmap;
+	int refl_tile_idx = 0;
+	bool refl_needs_full_init = true;
+	RID refl_last_cloud_rid;
+	uint64_t refl_last_cloud_version = 0;
+	Vector3 refl_last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+	uint32_t refl_dirty_counter = 0;
+
 	void _ensure_default_noises();
+	void _ensure_refl_octmap();
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 
@@ -351,11 +362,9 @@ public:
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 
-	void composite_to_sky_octmap(
-			RID p_octmap_view,
-			const Size2i &p_octmap_size,
-			float p_border_size_y,
-			float p_exposure_scale,
+	// Amortized 1-tile/frame update of the 256x256 cloud reflection cache.
+	// Returns true when SkyRD should refresh its radiance octmap (on cloud/sun change or every 60 frames of wind drift).
+	bool update_reflection_cache(
 			RID p_cloud_rid,
 			const Vector3 &p_cam_pos,
 			double p_time,
@@ -365,6 +374,14 @@ public:
 			const Vector3 &p_secondary_dir,
 			const Color &p_secondary_color,
 			float p_secondary_energy);
+
+	// Fast 1-fetch composite of the cached 256x256 cloud reflection map onto SkyRD's radiance octmap.
+	void composite_to_sky_octmap(
+			RID p_octmap_view,
+			const Size2i &p_octmap_size,
+			float p_border_size_y,
+			float p_exposure_scale,
+			RID p_cloud_rid);
 
 	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time);
 
