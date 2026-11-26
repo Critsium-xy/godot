@@ -875,7 +875,7 @@ void RenderForwardClustered::_render_list_with_draw_list(RenderListParameters *p
 	RD::get_singleton()->draw_list_end();
 }
 
-uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, bool p_pancake_shadows, bool p_transparent_ssr) {
+uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, bool p_pancake_shadows, bool p_transparent_ssr, bool p_cloud_trans_occlusion) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	Ref<RenderSceneBuffersRD> rd = p_render_data->render_buffers;
@@ -927,6 +927,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[1] = 1.0f;
 	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[2] = 0.0f;
 	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[3] = 0.0f;
+	scene_state.ubo.cloud_trans_params[0] = 0.0f;
+	scene_state.ubo.cloud_trans_params[1] = 0.0f;
+	scene_state.ubo.cloud_trans_params[2] = 0.0f;
+	scene_state.ubo.cloud_trans_params[3] = 0.0f;
 
 	if (rd.is_valid()) {
 		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_data->reflection_probe.is_null()) {
@@ -951,6 +955,12 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[1] = cs.light_dir.y;
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[2] = cs.light_dir.z;
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[3] = cs.vol_max_y;
+			}
+			if (p_cloud_trans_occlusion) {
+				RendererRD::VolumetricCloudsRD::TransparentOcclusionData to = RendererRD::VolumetricCloudsRD::get_singleton()->get_transparent_occlusion_data(rd);
+				if (to.active) {
+					scene_state.ubo.cloud_trans_params[0] = 1.0f;
+				}
 			}
 		}
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -3999,7 +4009,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
-	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr);
+	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr, !is_reflection_probe);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
@@ -5757,6 +5767,31 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RID texture = cloud_vol_shadow_tex.is_valid() ? cloud_vol_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 		u.append_id(texture);
 		uniforms.push_back(u);
+	}
+	{
+		RID cloud_trans_col;
+		RID cloud_trans_dep;
+		if (p_render_list == RENDER_LIST_ALPHA && RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
+			RendererRD::VolumetricCloudsRD::TransparentOcclusionData to = RendererRD::VolumetricCloudsRD::get_singleton()->get_transparent_occlusion_data(rb);
+			if (to.active) {
+				cloud_trans_col = to.color_tex;
+				cloud_trans_dep = to.depth_tex;
+			}
+		}
+		{
+			RD::Uniform u;
+			u.binding = 47;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(cloud_trans_col.is_valid() ? cloud_trans_col : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 48;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(cloud_trans_dep.is_valid() ? cloud_trans_dep : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+			uniforms.push_back(u);
+		}
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{

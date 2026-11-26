@@ -361,6 +361,7 @@ struct ImplementationData {
 	vec4 cloud_shadow_light_dir_ceiling; // xyz = world light dir toward sun/moon, w = cloud_ceiling
 	vec4 cloud_vol_shadow_bounds; // xy = vol_center_xz, z = vol_inv_size (0 = disabled), w = vol_min_y
 	vec4 cloud_vol_shadow_light_dir_max_y; // xyz = world light dir toward sun/moon, w = vol_max_y
+	vec4 cloud_trans_params; // x = transparent occlusion active (1.0/0.0), yzw = reserved
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -517,6 +518,8 @@ layout(set = 1, binding = 44) uniform texture2D rt_reflection_transparent_depth_
 
 layout(set = 1, binding = 45) uniform texture2D cloud_shadow_map;
 layout(set = 1, binding = 46) uniform texture3D cloud_vol_shadow_map;
+layout(set = 1, binding = 47) uniform texture2D cloud_trans_color_tex;
+layout(set = 1, binding = 48) uniform texture2D cloud_trans_depth_tex;
 
 float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 	float total_shadow = 1.0;

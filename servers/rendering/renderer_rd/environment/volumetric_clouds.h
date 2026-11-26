@@ -435,8 +435,15 @@ public:
 	bool has_visible_cloud_volumes() const;
 	bool is_cloud_active(RID p_cloud_rid) const;
 
+	struct TransparentOcclusionData {
+		bool active = false;
+		RID color_tex; // rgb = cloud radiance, a = transmittance T
+		RID depth_tex; // r = weighted cloud_dist (m), g = scene_dist (m)
+	};
+
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	TransparentOcclusionData get_transparent_occlusion_data(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 
 	// Amortized 1-tile/frame (4-frame cycle) update of the 192x192 triple-buffered cloud reflection cache.
 	// Returns true when SkyRD should refresh its radiance octmap (on cloud/light change, every 2 frames while moving, or every 8 frames on wind drift).

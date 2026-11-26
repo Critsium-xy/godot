@@ -865,6 +865,25 @@ VolumetricCloudsRD::CloudShadowParams VolumetricCloudsRD::get_shadow_params(cons
 	return cb->shadow_params;
 }
 
+VolumetricCloudsRD::TransparentOcclusionData VolumetricCloudsRD::get_transparent_occlusion_data(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		return TransparentOcclusionData();
+	}
+	Ref<VolumetricCloudBuffers> cb = p_render_buffers->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	if (cb.is_null() || !cb->history_valid) {
+		return TransparentOcclusionData();
+	}
+	int idx = cb->history_index;
+	if (!cb->history_color[idx].is_valid() || !cb->history_depth[idx].is_valid()) {
+		return TransparentOcclusionData();
+	}
+	TransparentOcclusionData d;
+	d.active = true;
+	d.color_tex = cb->history_color[idx];
+	d.depth_tex = cb->history_depth[idx];
+	return d;
+}
+
 void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time) {
 	if (!p_render_data || p_render_data->render_buffers.is_null()) {
 		return;

@@ -3283,6 +3283,25 @@ void fragment_shader(in SceneData scene_data) {
 	frag_color.rgb = frag_color.rgb * fog.a + fog.rgb;
 #endif //!FOG_DISABLED
 
+	// Energy-conserving volumetric cloud occlusion for transparent surfaces located behind clouds / CloudVolume3D.
+	if (implementation_data.cloud_trans_params.x > 0.5) {
+		vec4 cloud_c = textureLod(sampler2D(cloud_trans_color_tex, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+		if (cloud_c.a < 0.999) {
+			float frag_dist = length(vertex);
+			float cloud_dist = textureLod(sampler2D(cloud_trans_depth_tex, SAMPLER_NEAREST_CLAMP), screen_uv, 0.0).r;
+			float band = max(cloud_dist * 0.08, 2.0);
+			float behind = smoothstep(cloud_dist - band, cloud_dist + band, frag_dist);
+			if (behind > 0.001) {
+				float t_eff = mix(1.0, cloud_c.a, behind);
+#ifdef FOG_DISABLED
+				frag_color.rgb *= t_eff;
+#else
+				frag_color.rgb = frag_color.rgb * t_eff + cloud_c.rgb * behind;
+#endif
+			}
+		}
+	}
+
 #if defined(PREMUL_ALPHA_USED) && !defined(MODE_RENDER_DEPTH)
 	frag_color.rgb *= premul_alpha;
 #endif //PREMUL_ALPHA_USED
