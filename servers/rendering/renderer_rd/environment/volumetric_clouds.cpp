@@ -30,6 +30,7 @@
 
 #include "volumetric_clouds.h"
 
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -567,9 +568,6 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
 	rf("shadow_strength", cd->shadow_strength);
 	rb("shadow_pcf_filter", cd->shadow_pcf_filter);
-	ri("volume_shadow_map_size", cd->volume_shadow_map_size);
-	ri("volume_shadow_slices", cd->volume_shadow_slices);
-	rf("volume_shadow_max_distance", cd->volume_shadow_max_distance);
 	rf("god_rays_intensity", cd->god_rays_intensity);
 	rf("god_rays_density", cd->god_rays_density);
 	rf("god_rays_max_distance", cd->god_rays_max_distance);
@@ -1032,7 +1030,8 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	bool has_shadow_volumes = false;
 	LocalVector<AABB> vol_aabbs;
 	RID shadow_custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
-	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs, MAX(cd->volume_shadow_max_distance, 50.0f), shadow_custom_ad, nullptr) : 0;
+	float vol_shadow_max_dist = MAX(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/shadow_max_distance"), 50.0f);
+	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs, vol_shadow_max_dist, shadow_custom_ad, nullptr) : 0;
 	bool need_sky_shadows = has_sky_cloud && cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
 	bool need_god_rays = has_sky_cloud && cd != nullptr && (cd->god_rays_intensity > 0.001f || cd->god_rays_shadow_darkening > 0.001f) && cd->god_rays_density > 0.001f;
 	bool need_vol_shadows = cd != nullptr && has_shadow_volumes && shadow_vol_count > 0 && vol_aabbs.size() > 0;
@@ -1234,11 +1233,11 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.inv_size = 0.0f;
 	}
 
-	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for ground-level CloudVolume3D nodes.
+	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for LocalVolume3D nodes (configured via Project Settings).
 	// Auto-tightly-fitted oblique bounds prevent upward shadow projection, banding, and AABB cutoffs.
 	if (need_vol_shadows) {
-		int vol_map_size = CLAMP(cd->volume_shadow_map_size, 64, 512);
-		int vol_map_slices = CLAMP(cd->volume_shadow_slices, 4, 32);
+		int vol_map_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_map_size"), 64, 512);
+		int vol_map_slices = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_slices"), 4, 32);
 		cb->ensure_vol_shadow_map(vol_map_size, vol_map_slices);
 
 		float vol_min_y = vol_aabbs[0].position.y;
@@ -1289,7 +1288,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 			0.0f
 		};
 
-		rd->draw_command_begin_label("CloudVolume3D: 3D Height-Sliced Shadow Map");
+		rd->draw_command_begin_label("LocalVolume3D: 3D Height-Sliced Shadow Map");
 		RID sh = shadow_shader.version_get_shader(shadow_shader_version, 1);
 		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->vol_shadow_map);
@@ -1885,7 +1884,8 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : default_white_rd;
 
 	Size2i full_size = rb->get_internal_size();
-	int scale_div = (cd->resolution_scale == 1) ? 4 : 2;
+	int res_scale = has_sky_cloud ? cd->resolution_scale : GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/resolution_scale");
+	int scale_div = (res_scale == 1) ? 4 : 2;
 	Size2i low_size(MAX(full_size.x / scale_div, 1), MAX(full_size.y / scale_div, 1));
 
 	// Camera & reprojection matrices (with Vulkan Y-flip & reverse-Z depth correction).

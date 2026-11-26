@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  cloud_volume_gizmo_plugin.cpp                                         */
+/*  local_volume_gizmo_plugin.cpp                                         */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,15 +28,15 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "cloud_volume_gizmo_plugin.h"
+#include "local_volume_gizmo_plugin.h"
 
 #include "editor/editor_node.h"
 #include "editor/editor_string_names.h"
 #include "editor/scene/3d/gizmos/gizmo_3d_helper.h"
 #include "editor/settings/editor_settings.h"
-#include "scene/3d/cloud_volume_3d.h"
+#include "scene/3d/local_volume_3d.h"
 
-CloudVolumeGizmoPlugin::CloudVolumeGizmoPlugin() {
+LocalVolumeGizmoPlugin::LocalVolumeGizmoPlugin() {
 	helper.instantiate();
 	Color gizmo_color = Color(0.75f, 0.90f, 1.0f, 0.85f);
 	create_material("shape_material", gizmo_color);
@@ -44,32 +44,32 @@ CloudVolumeGizmoPlugin::CloudVolumeGizmoPlugin() {
 	create_handle_material("handles");
 }
 
-bool CloudVolumeGizmoPlugin::has_gizmo(Node3D *p_spatial) {
-	return (Object::cast_to<CloudVolume3D>(p_spatial) != nullptr);
+bool LocalVolumeGizmoPlugin::has_gizmo(Node3D *p_spatial) {
+	return (Object::cast_to<LocalVolume3D>(p_spatial) != nullptr);
 }
 
-String CloudVolumeGizmoPlugin::get_gizmo_name() const {
-	return "CloudVolume3D";
+String LocalVolumeGizmoPlugin::get_gizmo_name() const {
+	return "LocalVolume3D";
 }
 
-int CloudVolumeGizmoPlugin::get_priority() const {
+int LocalVolumeGizmoPlugin::get_priority() const {
 	return -1;
 }
 
-String CloudVolumeGizmoPlugin::get_handle_name(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
+String LocalVolumeGizmoPlugin::get_handle_name(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
 	return helper->box_get_handle_name(p_id);
 }
 
-Variant CloudVolumeGizmoPlugin::get_handle_value(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
+Variant LocalVolumeGizmoPlugin::get_handle_value(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
 	return Vector3(p_gizmo->get_node_3d()->call("get_size"));
 }
 
-void CloudVolumeGizmoPlugin::begin_handle_action(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) {
+void LocalVolumeGizmoPlugin::begin_handle_action(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) {
 	helper->initialize_handle_action(get_handle_value(p_gizmo, p_id, p_secondary), p_gizmo->get_node_3d()->get_global_transform());
 }
 
-void CloudVolumeGizmoPlugin::set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) {
-	CloudVolume3D *cv = Object::cast_to<CloudVolume3D>(p_gizmo->get_node_3d());
+void LocalVolumeGizmoPlugin::set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) {
+	LocalVolume3D *cv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
 	Vector3 size = cv->get_size();
 
 	Vector3 sg[2];
@@ -81,12 +81,12 @@ void CloudVolumeGizmoPlugin::set_handle(const EditorNode3DGizmo *p_gizmo, int p_
 	cv->set_global_position(position);
 }
 
-void CloudVolumeGizmoPlugin::commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel) {
-	helper->box_commit_handle(TTR("Change CloudVolume3D Size"), p_cancel, p_gizmo->get_node_3d());
+void LocalVolumeGizmoPlugin::commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel) {
+	helper->box_commit_handle(TTR("Change LocalVolume3D Size"), p_cancel, p_gizmo->get_node_3d());
 }
 
-void CloudVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
-	CloudVolume3D *cv = Object::cast_to<CloudVolume3D>(p_gizmo->get_node_3d());
+void LocalVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
+	LocalVolume3D *cv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
 	p_gizmo->clear();
 
 	const Ref<Material> material = get_material("shape_material", p_gizmo);
@@ -95,9 +95,9 @@ void CloudVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
 	const Vector3 half = size * 0.5f;
 
 	Vector<Vector3> lines;
-	const CloudVolume3D::Shape shape = cv->get_shape();
+	const LocalVolume3D::Shape shape = cv->get_shape();
 
-	if (shape == CloudVolume3D::SHAPE_BOX) {
+	if (shape == LocalVolume3D::SHAPE_BOX) {
 		AABB aabb(-half, size);
 		for (int i = 0; i < 12; i++) {
 			Vector3 a, b;
@@ -105,7 +105,7 @@ void CloudVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
 			lines.push_back(a);
 			lines.push_back(b);
 		}
-	} else if (shape == CloudVolume3D::SHAPE_ELLIPSOID) {
+	} else if (shape == LocalVolume3D::SHAPE_ELLIPSOID) {
 		constexpr int SEGS = 32;
 		for (int i = 0; i < SEGS; i++) {
 			float a0 = (float(i) / SEGS) * Math::TAU;

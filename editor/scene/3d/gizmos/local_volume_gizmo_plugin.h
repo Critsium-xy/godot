@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  cloud_volume_gizmo_plugin.h                                           */
+/*  local_volume_gizmo_plugin.h                                           */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -34,8 +34,8 @@
 
 class Gizmo3DHelper;
 
-class CloudVolumeGizmoPlugin : public EditorNode3DGizmoPlugin {
-	GDCLASS(CloudVolumeGizmoPlugin, EditorNode3DGizmoPlugin);
+class LocalVolumeGizmoPlugin : public EditorNode3DGizmoPlugin {
+	GDCLASS(LocalVolumeGizmoPlugin, EditorNode3DGizmoPlugin);
 
 	Ref<Gizmo3DHelper> helper;
 
@@ -51,5 +51,5 @@ public:
 	void set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) override;
 	void commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel = false) override;
 
-	CloudVolumeGizmoPlugin();
+	LocalVolumeGizmoPlugin();
 };

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  cloud_volume_3d.h                                                     */
+/*  local_volume_3d.h                                                     */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -33,8 +33,8 @@
 #include "scene/3d/node_3d.h"
 #include "scene/resources/material.h"
 
-class CloudVolume3D : public Node3D {
-	GDCLASS(CloudVolume3D, Node3D);
+class LocalVolume3D : public Node3D {
+	GDCLASS(LocalVolume3D, Node3D);
 
 public:
 	enum Shape {
@@ -161,10 +161,10 @@ public:
 
 	PackedStringArray get_configuration_warnings() const override;
 
-	CloudVolume3D();
-	~CloudVolume3D();
+	LocalVolume3D();
+	~LocalVolume3D();
 };
 
-VARIANT_ENUM_CAST(CloudVolume3D::Shape);
-VARIANT_ENUM_CAST(CloudVolume3D::BlendMode);
-VARIANT_ENUM_CAST(CloudVolume3D::Preset);
+VARIANT_ENUM_CAST(LocalVolume3D::Shape);
+VARIANT_ENUM_CAST(LocalVolume3D::BlendMode);
+VARIANT_ENUM_CAST(LocalVolume3D::Preset);

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  cloud_volume_3d.cpp                                                   */
+/*  local_volume_3d.cpp                                                   */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,7 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "cloud_volume_3d.h"
+#include "local_volume_3d.h"
 
 #include "core/object/class_db.h"
 #include "scene/resources/3d/volumetric_cloud.h"
@@ -36,7 +36,7 @@
 #include "scene/resources/environment.h"
 #include "servers/rendering/rendering_server.h"
 
-void CloudVolume3D::_sync_params() {
+void LocalVolume3D::_sync_params() {
 	if (!volume_rid.is_valid()) {
 		return;
 	}
@@ -65,14 +65,14 @@ void CloudVolume3D::_sync_params() {
 	RS::get_singleton()->cloud_volume_set_parameters(volume_rid, d);
 }
 
-void CloudVolume3D::_sync_transform() {
+void LocalVolume3D::_sync_transform() {
 	if (!volume_rid.is_valid() || !is_inside_tree()) {
 		return;
 	}
 	RS::get_singleton()->cloud_volume_set_transform(volume_rid, get_global_transform());
 }
 
-void CloudVolume3D::_sync_visibility() {
+void LocalVolume3D::_sync_visibility() {
 	if (!volume_rid.is_valid()) {
 		return;
 	}
@@ -80,7 +80,7 @@ void CloudVolume3D::_sync_visibility() {
 	RS::get_singleton()->cloud_volume_set_visible(volume_rid, vis);
 }
 
-void CloudVolume3D::_sync_scenario(bool p_entered) {
+void LocalVolume3D::_sync_scenario(bool p_entered) {
 	if (!volume_rid.is_valid()) {
 		return;
 	}
@@ -96,7 +96,7 @@ void CloudVolume3D::_sync_scenario(bool p_entered) {
 	RS::get_singleton()->cloud_volume_set_parameters(volume_rid, d);
 }
 
-void CloudVolume3D::_notification(int p_what) {
+void LocalVolume3D::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_WORLD: {
 			_sync_scenario(true);
@@ -118,7 +118,7 @@ void CloudVolume3D::_notification(int p_what) {
 	}
 }
 
-void CloudVolume3D::set_preset(Preset p_preset) {
+void LocalVolume3D::set_preset(Preset p_preset) {
 	preset = p_preset;
 	switch (p_preset) {
 		case PRESET_CLOUD: {
@@ -191,250 +191,250 @@ void CloudVolume3D::set_preset(Preset p_preset) {
 	notify_property_list_changed();
 }
 
-CloudVolume3D::Preset CloudVolume3D::get_preset() const {
+LocalVolume3D::Preset LocalVolume3D::get_preset() const {
 	return preset;
 }
 
-void CloudVolume3D::set_material(const Ref<Material> &p_material) {
+void LocalVolume3D::set_material(const Ref<Material> &p_material) {
 	material = p_material;
 	_sync_params();
 }
 
-Ref<Material> CloudVolume3D::get_material() const {
+Ref<Material> LocalVolume3D::get_material() const {
 	return material;
 }
 
-void CloudVolume3D::set_bake_resolution(int p_resolution) {
+void LocalVolume3D::set_bake_resolution(int p_resolution) {
 	bake_resolution = CLAMP(p_resolution, 16, 128);
 	_sync_params();
 }
 
-int CloudVolume3D::get_bake_resolution() const {
+int LocalVolume3D::get_bake_resolution() const {
 	return bake_resolution;
 }
 
-void CloudVolume3D::set_shape(Shape p_shape) {
+void LocalVolume3D::set_shape(Shape p_shape) {
 	shape = p_shape;
 	_sync_params();
 	update_gizmos();
 }
 
-CloudVolume3D::Shape CloudVolume3D::get_shape() const {
+LocalVolume3D::Shape LocalVolume3D::get_shape() const {
 	return shape;
 }
 
-void CloudVolume3D::set_blend_mode(BlendMode p_mode) {
+void LocalVolume3D::set_blend_mode(BlendMode p_mode) {
 	blend_mode = p_mode;
 	_sync_params();
 }
 
-CloudVolume3D::BlendMode CloudVolume3D::get_blend_mode() const {
+LocalVolume3D::BlendMode LocalVolume3D::get_blend_mode() const {
 	return blend_mode;
 }
 
-void CloudVolume3D::set_size(const Vector3 &p_size) {
+void LocalVolume3D::set_size(const Vector3 &p_size) {
 	size = Vector3(MAX(p_size.x, 0.1f), MAX(p_size.y, 0.1f), MAX(p_size.z, 0.1f));
 	_sync_params();
 	update_gizmos();
 }
 
-Vector3 CloudVolume3D::get_size() const {
+Vector3 LocalVolume3D::get_size() const {
 	return size;
 }
 
-void CloudVolume3D::set_edge_fade(float p_fade) {
+void LocalVolume3D::set_edge_fade(float p_fade) {
 	edge_fade = CLAMP(p_fade, 0.01f, 1.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_edge_fade() const {
+float LocalVolume3D::get_edge_fade() const {
 	return edge_fade;
 }
 
-void CloudVolume3D::set_density(float p_density) {
+void LocalVolume3D::set_density(float p_density) {
 	density = MAX(p_density, 0.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_density() const {
+float LocalVolume3D::get_density() const {
 	return density;
 }
 
-void CloudVolume3D::set_coverage(float p_coverage) {
+void LocalVolume3D::set_coverage(float p_coverage) {
 	coverage = CLAMP(p_coverage, 0.0f, 1.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_coverage() const {
+float LocalVolume3D::get_coverage() const {
 	return coverage;
 }
 
-void CloudVolume3D::set_noise_scale(float p_scale) {
+void LocalVolume3D::set_noise_scale(float p_scale) {
 	noise_scale = MAX(p_scale, 0.05f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_noise_scale() const {
+float LocalVolume3D::get_noise_scale() const {
 	return noise_scale;
 }
 
-void CloudVolume3D::set_detail_erosion(float p_erosion) {
+void LocalVolume3D::set_detail_erosion(float p_erosion) {
 	detail_erosion = CLAMP(p_erosion, 0.0f, 1.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_detail_erosion() const {
+float LocalVolume3D::get_detail_erosion() const {
 	return detail_erosion;
 }
 
-void CloudVolume3D::set_albedo_color(const Color &p_color) {
+void LocalVolume3D::set_albedo_color(const Color &p_color) {
 	albedo_color = p_color;
 	_sync_params();
 }
 
-Color CloudVolume3D::get_albedo_color() const {
+Color LocalVolume3D::get_albedo_color() const {
 	return albedo_color;
 }
 
-void CloudVolume3D::set_absorption(float p_absorption) {
+void LocalVolume3D::set_absorption(float p_absorption) {
 	absorption = CLAMP(p_absorption, 0.05f, 10.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_absorption() const {
+float LocalVolume3D::get_absorption() const {
 	return absorption;
 }
 
-void CloudVolume3D::set_anisotropy(float p_anisotropy) {
+void LocalVolume3D::set_anisotropy(float p_anisotropy) {
 	anisotropy = CLAMP(p_anisotropy, -0.8f, 0.95f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_anisotropy() const {
+float LocalVolume3D::get_anisotropy() const {
 	return anisotropy;
 }
 
-void CloudVolume3D::set_emission_color(const Color &p_color) {
+void LocalVolume3D::set_emission_color(const Color &p_color) {
 	emission_color = p_color;
 	_sync_params();
 }
 
-Color CloudVolume3D::get_emission_color() const {
+Color LocalVolume3D::get_emission_color() const {
 	return emission_color;
 }
 
-void CloudVolume3D::set_emission_energy(float p_energy) {
+void LocalVolume3D::set_emission_energy(float p_energy) {
 	emission_energy = MAX(p_energy, 0.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_emission_energy() const {
+float LocalVolume3D::get_emission_energy() const {
 	return emission_energy;
 }
 
-void CloudVolume3D::set_emission_threshold(float p_threshold) {
+void LocalVolume3D::set_emission_threshold(float p_threshold) {
 	emission_threshold = CLAMP(p_threshold, 0.0f, 0.95f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_emission_threshold() const {
+float LocalVolume3D::get_emission_threshold() const {
 	return emission_threshold;
 }
 
-void CloudVolume3D::set_wind_direction(const Vector2 &p_dir) {
+void LocalVolume3D::set_wind_direction(const Vector2 &p_dir) {
 	wind_direction = p_dir;
 	_sync_params();
 }
 
-Vector2 CloudVolume3D::get_wind_direction() const {
+Vector2 LocalVolume3D::get_wind_direction() const {
 	return wind_direction;
 }
 
-void CloudVolume3D::set_wind_speed(float p_speed) {
+void LocalVolume3D::set_wind_speed(float p_speed) {
 	wind_speed = MAX(p_speed, 0.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_wind_speed() const {
+float LocalVolume3D::get_wind_speed() const {
 	return wind_speed;
 }
 
-void CloudVolume3D::set_cast_shadow(bool p_enable) {
+void LocalVolume3D::set_cast_shadow(bool p_enable) {
 	cast_shadow = p_enable;
 	_sync_params();
 }
 
-bool CloudVolume3D::get_cast_shadow() const {
+bool LocalVolume3D::get_cast_shadow() const {
 	return cast_shadow;
 }
 
-void CloudVolume3D::set_shadow_strength(float p_strength) {
+void LocalVolume3D::set_shadow_strength(float p_strength) {
 	shadow_strength = CLAMP(p_strength, 0.0f, 1.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_shadow_strength() const {
+float LocalVolume3D::get_shadow_strength() const {
 	return shadow_strength;
 }
 
-void CloudVolume3D::set_shadow_softness(float p_softness) {
+void LocalVolume3D::set_shadow_softness(float p_softness) {
 	shadow_softness = CLAMP(p_softness, 0.0f, 1.0f);
 	_sync_params();
 }
 
-float CloudVolume3D::get_shadow_softness() const {
+float LocalVolume3D::get_shadow_softness() const {
 	return shadow_softness;
 }
 
-PackedStringArray CloudVolume3D::get_configuration_warnings() const {
+PackedStringArray LocalVolume3D::get_configuration_warnings() const {
 	return Node3D::get_configuration_warnings();
 }
 
-void CloudVolume3D::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("set_preset", "preset"), &CloudVolume3D::set_preset);
-	ClassDB::bind_method(D_METHOD("get_preset"), &CloudVolume3D::get_preset);
-	ClassDB::bind_method(D_METHOD("set_material", "material"), &CloudVolume3D::set_material);
-	ClassDB::bind_method(D_METHOD("get_material"), &CloudVolume3D::get_material);
-	ClassDB::bind_method(D_METHOD("set_bake_resolution", "resolution"), &CloudVolume3D::set_bake_resolution);
-	ClassDB::bind_method(D_METHOD("get_bake_resolution"), &CloudVolume3D::get_bake_resolution);
-	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &CloudVolume3D::set_shape);
-	ClassDB::bind_method(D_METHOD("get_shape"), &CloudVolume3D::get_shape);
-	ClassDB::bind_method(D_METHOD("set_blend_mode", "blend_mode"), &CloudVolume3D::set_blend_mode);
-	ClassDB::bind_method(D_METHOD("get_blend_mode"), &CloudVolume3D::get_blend_mode);
-	ClassDB::bind_method(D_METHOD("set_size", "size"), &CloudVolume3D::set_size);
-	ClassDB::bind_method(D_METHOD("get_size"), &CloudVolume3D::get_size);
-	ClassDB::bind_method(D_METHOD("set_edge_fade", "edge_fade"), &CloudVolume3D::set_edge_fade);
-	ClassDB::bind_method(D_METHOD("get_edge_fade"), &CloudVolume3D::get_edge_fade);
-	ClassDB::bind_method(D_METHOD("set_density", "density"), &CloudVolume3D::set_density);
-	ClassDB::bind_method(D_METHOD("get_density"), &CloudVolume3D::get_density);
-	ClassDB::bind_method(D_METHOD("set_coverage", "coverage"), &CloudVolume3D::set_coverage);
-	ClassDB::bind_method(D_METHOD("get_coverage"), &CloudVolume3D::get_coverage);
-	ClassDB::bind_method(D_METHOD("set_noise_scale", "noise_scale"), &CloudVolume3D::set_noise_scale);
-	ClassDB::bind_method(D_METHOD("get_noise_scale"), &CloudVolume3D::get_noise_scale);
-	ClassDB::bind_method(D_METHOD("set_detail_erosion", "detail_erosion"), &CloudVolume3D::set_detail_erosion);
-	ClassDB::bind_method(D_METHOD("get_detail_erosion"), &CloudVolume3D::get_detail_erosion);
-	ClassDB::bind_method(D_METHOD("set_albedo_color", "albedo_color"), &CloudVolume3D::set_albedo_color);
-	ClassDB::bind_method(D_METHOD("get_albedo_color"), &CloudVolume3D::get_albedo_color);
-	ClassDB::bind_method(D_METHOD("set_absorption", "absorption"), &CloudVolume3D::set_absorption);
-	ClassDB::bind_method(D_METHOD("get_absorption"), &CloudVolume3D::get_absorption);
-	ClassDB::bind_method(D_METHOD("set_anisotropy", "anisotropy"), &CloudVolume3D::set_anisotropy);
-	ClassDB::bind_method(D_METHOD("get_anisotropy"), &CloudVolume3D::get_anisotropy);
-	ClassDB::bind_method(D_METHOD("set_emission_color", "emission_color"), &CloudVolume3D::set_emission_color);
-	ClassDB::bind_method(D_METHOD("get_emission_color"), &CloudVolume3D::get_emission_color);
-	ClassDB::bind_method(D_METHOD("set_emission_energy", "emission_energy"), &CloudVolume3D::set_emission_energy);
-	ClassDB::bind_method(D_METHOD("get_emission_energy"), &CloudVolume3D::get_emission_energy);
-	ClassDB::bind_method(D_METHOD("set_emission_threshold", "emission_threshold"), &CloudVolume3D::set_emission_threshold);
-	ClassDB::bind_method(D_METHOD("get_emission_threshold"), &CloudVolume3D::get_emission_threshold);
-	ClassDB::bind_method(D_METHOD("set_wind_direction", "wind_direction"), &CloudVolume3D::set_wind_direction);
-	ClassDB::bind_method(D_METHOD("get_wind_direction"), &CloudVolume3D::get_wind_direction);
-	ClassDB::bind_method(D_METHOD("set_wind_speed", "wind_speed"), &CloudVolume3D::set_wind_speed);
-	ClassDB::bind_method(D_METHOD("get_wind_speed"), &CloudVolume3D::get_wind_speed);
-	ClassDB::bind_method(D_METHOD("set_cast_shadow", "cast_shadow"), &CloudVolume3D::set_cast_shadow);
-	ClassDB::bind_method(D_METHOD("get_cast_shadow"), &CloudVolume3D::get_cast_shadow);
-	ClassDB::bind_method(D_METHOD("set_shadow_strength", "shadow_strength"), &CloudVolume3D::set_shadow_strength);
-	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &CloudVolume3D::get_shadow_strength);
-	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &CloudVolume3D::set_shadow_softness);
-	ClassDB::bind_method(D_METHOD("get_shadow_softness"), &CloudVolume3D::get_shadow_softness);
+void LocalVolume3D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_preset", "preset"), &LocalVolume3D::set_preset);
+	ClassDB::bind_method(D_METHOD("get_preset"), &LocalVolume3D::get_preset);
+	ClassDB::bind_method(D_METHOD("set_material", "material"), &LocalVolume3D::set_material);
+	ClassDB::bind_method(D_METHOD("get_material"), &LocalVolume3D::get_material);
+	ClassDB::bind_method(D_METHOD("set_bake_resolution", "resolution"), &LocalVolume3D::set_bake_resolution);
+	ClassDB::bind_method(D_METHOD("get_bake_resolution"), &LocalVolume3D::get_bake_resolution);
+	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &LocalVolume3D::set_shape);
+	ClassDB::bind_method(D_METHOD("get_shape"), &LocalVolume3D::get_shape);
+	ClassDB::bind_method(D_METHOD("set_blend_mode", "blend_mode"), &LocalVolume3D::set_blend_mode);
+	ClassDB::bind_method(D_METHOD("get_blend_mode"), &LocalVolume3D::get_blend_mode);
+	ClassDB::bind_method(D_METHOD("set_size", "size"), &LocalVolume3D::set_size);
+	ClassDB::bind_method(D_METHOD("get_size"), &LocalVolume3D::get_size);
+	ClassDB::bind_method(D_METHOD("set_edge_fade", "edge_fade"), &LocalVolume3D::set_edge_fade);
+	ClassDB::bind_method(D_METHOD("get_edge_fade"), &LocalVolume3D::get_edge_fade);
+	ClassDB::bind_method(D_METHOD("set_density", "density"), &LocalVolume3D::set_density);
+	ClassDB::bind_method(D_METHOD("get_density"), &LocalVolume3D::get_density);
+	ClassDB::bind_method(D_METHOD("set_coverage", "coverage"), &LocalVolume3D::set_coverage);
+	ClassDB::bind_method(D_METHOD("get_coverage"), &LocalVolume3D::get_coverage);
+	ClassDB::bind_method(D_METHOD("set_noise_scale", "noise_scale"), &LocalVolume3D::set_noise_scale);
+	ClassDB::bind_method(D_METHOD("get_noise_scale"), &LocalVolume3D::get_noise_scale);
+	ClassDB::bind_method(D_METHOD("set_detail_erosion", "detail_erosion"), &LocalVolume3D::set_detail_erosion);
+	ClassDB::bind_method(D_METHOD("get_detail_erosion"), &LocalVolume3D::get_detail_erosion);
+	ClassDB::bind_method(D_METHOD("set_albedo_color", "albedo_color"), &LocalVolume3D::set_albedo_color);
+	ClassDB::bind_method(D_METHOD("get_albedo_color"), &LocalVolume3D::get_albedo_color);
+	ClassDB::bind_method(D_METHOD("set_absorption", "absorption"), &LocalVolume3D::set_absorption);
+	ClassDB::bind_method(D_METHOD("get_absorption"), &LocalVolume3D::get_absorption);
+	ClassDB::bind_method(D_METHOD("set_anisotropy", "anisotropy"), &LocalVolume3D::set_anisotropy);
+	ClassDB::bind_method(D_METHOD("get_anisotropy"), &LocalVolume3D::get_anisotropy);
+	ClassDB::bind_method(D_METHOD("set_emission_color", "emission_color"), &LocalVolume3D::set_emission_color);
+	ClassDB::bind_method(D_METHOD("get_emission_color"), &LocalVolume3D::get_emission_color);
+	ClassDB::bind_method(D_METHOD("set_emission_energy", "emission_energy"), &LocalVolume3D::set_emission_energy);
+	ClassDB::bind_method(D_METHOD("get_emission_energy"), &LocalVolume3D::get_emission_energy);
+	ClassDB::bind_method(D_METHOD("set_emission_threshold", "emission_threshold"), &LocalVolume3D::set_emission_threshold);
+	ClassDB::bind_method(D_METHOD("get_emission_threshold"), &LocalVolume3D::get_emission_threshold);
+	ClassDB::bind_method(D_METHOD("set_wind_direction", "wind_direction"), &LocalVolume3D::set_wind_direction);
+	ClassDB::bind_method(D_METHOD("get_wind_direction"), &LocalVolume3D::get_wind_direction);
+	ClassDB::bind_method(D_METHOD("set_wind_speed", "wind_speed"), &LocalVolume3D::set_wind_speed);
+	ClassDB::bind_method(D_METHOD("get_wind_speed"), &LocalVolume3D::get_wind_speed);
+	ClassDB::bind_method(D_METHOD("set_cast_shadow", "cast_shadow"), &LocalVolume3D::set_cast_shadow);
+	ClassDB::bind_method(D_METHOD("get_cast_shadow"), &LocalVolume3D::get_cast_shadow);
+	ClassDB::bind_method(D_METHOD("set_shadow_strength", "shadow_strength"), &LocalVolume3D::set_shadow_strength);
+	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &LocalVolume3D::get_shadow_strength);
+	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &LocalVolume3D::set_shadow_softness);
+	ClassDB::bind_method(D_METHOD("get_shadow_softness"), &LocalVolume3D::get_shadow_softness);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "preset", PROPERTY_HINT_ENUM, "Custom,Cloud,Smoke,Fire & Smoke,Toxic / Magic Mist,Steam"), "set_preset", "get_preset");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "FogMaterial,ShaderMaterial"), "set_material", "get_material");
@@ -482,13 +482,13 @@ void CloudVolume3D::_bind_methods() {
 	BIND_ENUM_CONSTANT(BLEND_SUBTRACT);
 }
 
-CloudVolume3D::CloudVolume3D() {
+LocalVolume3D::LocalVolume3D() {
 	set_notify_transform(true);
 	volume_rid = RS::get_singleton()->cloud_volume_create();
 	_sync_params();
 }
 
-CloudVolume3D::~CloudVolume3D() {
+LocalVolume3D::~LocalVolume3D() {
 	if (volume_rid.is_valid()) {
 		RS::get_singleton()->free_rid(volume_rid);
 	}
