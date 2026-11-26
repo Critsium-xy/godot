@@ -1107,8 +1107,9 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	}
 
 	bool sun_scatter_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment) && RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment) > 0.001;
+	bool has_active_clouds = VolumetricCloudsRD::get_singleton() && VolumetricCloudsRD::get_singleton()->is_cloud_active(RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment));
 	sky_scene_state.ubo.directional_light_count = 0;
-	if (shader_data->uses_light || sun_scatter_enabled) {
+	if (shader_data->uses_light || sun_scatter_enabled || has_active_clouds) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
 		// Run through the list of lights in the scene and pick out the Directional Lights.
 		// This can't be done in RenderSceneRenderRD::_setup lights because that needs to be called
@@ -1214,12 +1215,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		}
 	}
 
-	// Amortized 256x256 cloud reflection cache update (~0.03 ms/frame) for IBL / SSR / RT reflections / RTGI.
+	// Amortized 192x192 triple-buffered cloud reflection cache update (~0.04 ms/frame) for IBL / SSR / RT reflections / RTGI.
 	if (sky && p_render_data->reflection_probe.is_null() && VolumetricCloudsRD::get_singleton()) {
 		RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment);
 		Vector3 p_dir = Vector3(0.0f, 0.707f, 0.707f);
-		Color p_col = Color(1.0f, 0.96f, 0.90f);
-		float p_energy = 1.0f;
+		Color p_col = Color(0.0f, 0.0f, 0.0f);
+		float p_energy = 0.0f;
 		float p_score = -1.0f;
 
 		Vector3 s_dir = Vector3(0.0f, -1.0f, 0.0f);
@@ -1227,9 +1228,10 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		float s_energy = 0.0f;
 		float s_score = -1.0f;
 
+		int active_dir_count = 0;
 		for (uint32_t i = 0; i < sky_scene_state.last_frame_directional_light_count; i++) {
 			const SkyDirectionalLightData &dl = sky_scene_state.last_frame_directional_lights[i];
-			if (!dl.enabled) {
+			if (!dl.enabled || dl.energy <= 0.0f) {
 				continue;
 			}
 			Vector3 d = Vector3(dl.direction[0], dl.direction[1], dl.direction[2]).normalized();
@@ -1238,7 +1240,13 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 			float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
 			float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
 			float sc = e * up * lum;
-			if (sc > p_score) {
+			if (active_dir_count == 0) {
+				p_dir = d;
+				p_col = c;
+				p_energy = e;
+				p_score = sc;
+				active_dir_count = 1;
+			} else if (sc > p_score) {
 				s_dir = p_dir;
 				s_col = p_col;
 				s_energy = p_energy;
@@ -1247,11 +1255,13 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 				p_col = c;
 				p_energy = e;
 				p_score = sc;
-			} else if (sc > s_score) {
+				active_dir_count = 2;
+			} else if (active_dir_count == 1 || sc > s_score) {
 				s_dir = d;
 				s_col = c;
 				s_energy = e;
 				s_score = sc;
+				active_dir_count = 2;
 			}
 		}
 

@@ -868,12 +868,23 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	bool use_transmittance_lut = atmos != nullptr && atmos->is_active() && atmos->get_transmittance_lut_rd().is_valid();
 	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : default_white_rd;
 
-	bool params_or_sun_changed = (refl_last_cloud_rid != p_cloud_rid || refl_last_cloud_version != cd->version || (1.0f - refl_last_sun_dir.dot(p_primary_dir)) > 1e-4f);
+	bool light_changed = (1.0f - refl_last_sun_dir.dot(p_primary_dir)) > 1e-4f ||
+			Math::abs(refl_last_primary_energy - p_primary_energy) > 1e-3f ||
+			!refl_last_primary_color.is_equal_approx(p_primary_color) ||
+			(1.0f - refl_last_secondary_dir.dot(p_secondary_dir)) > 1e-4f ||
+			Math::abs(refl_last_secondary_energy - p_secondary_energy) > 1e-3f ||
+			!refl_last_secondary_color.is_equal_approx(p_secondary_color);
+	bool params_or_sun_changed = (refl_last_cloud_rid != p_cloud_rid || refl_last_cloud_version != cd->version || light_changed);
 	if (params_or_sun_changed) {
 		refl_needs_full_init = true;
 		refl_last_cloud_rid = p_cloud_rid;
 		refl_last_cloud_version = cd->version;
 		refl_last_sun_dir = p_primary_dir;
+		refl_last_primary_color = p_primary_color;
+		refl_last_primary_energy = p_primary_energy;
+		refl_last_secondary_dir = p_secondary_dir;
+		refl_last_secondary_color = p_secondary_color;
+		refl_last_secondary_energy = p_secondary_energy;
 		refl_tile_idx = 0;
 		refl_dirty_counter = 0;
 	}
@@ -1218,8 +1229,8 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	}
 
 	Vector3 sun_dir = (dir_light_count > 0) ? dir_lights[0].dir : Vector3(0.0f, 0.707f, 0.707f);
-	Color sun_col = (dir_light_count > 0) ? dir_lights[0].col : Color(1.0f, 0.96f, 0.90f);
-	float sun_energy = (dir_light_count > 0) ? dir_lights[0].energy : 1.0f;
+	Color sun_col = (dir_light_count > 0) ? dir_lights[0].col : Color(0.0f, 0.0f, 0.0f);
+	float sun_energy = (dir_light_count > 0) ? dir_lights[0].energy : 0.0f;
 
 	Vector3 sec_dir = (dir_light_count > 1) ? dir_lights[1].dir : Vector3(0.0f, -1.0f, 0.0f);
 	Color sec_col = (dir_light_count > 1) ? dir_lights[1].col : Color(0.0f, 0.0f, 0.0f);

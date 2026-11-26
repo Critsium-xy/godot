@@ -342,6 +342,11 @@ private:
 	RID refl_last_cloud_rid;
 	uint64_t refl_last_cloud_version = 0;
 	Vector3 refl_last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+	Color refl_last_primary_color = Color(-1.0f, -1.0f, -1.0f);
+	float refl_last_primary_energy = -1.0f;
+	Vector3 refl_last_secondary_dir = Vector3(2.0f, 2.0f, 2.0f);
+	Color refl_last_secondary_color = Color(-1.0f, -1.0f, -1.0f);
+	float refl_last_secondary_energy = -1.0f;
 	Vector3 refl_cycle_cam_pos;
 	double refl_cycle_time = 0.0;
 	Vector3 refl_last_cam_pos;
