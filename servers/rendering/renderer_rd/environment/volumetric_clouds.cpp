@@ -728,7 +728,7 @@ bool VolumetricCloudsRD::has_visible_cloud_volumes() const {
 		if (active_scenario.is_valid() && vd->scenario.is_valid() && vd->scenario != active_scenario) {
 			continue;
 		}
-		if (vd->blend_mode == 0 && vd->density > 0.0001f && vd->coverage > 0.0001f) {
+		if (vd->blend_mode == 0 && vd->density > 0.0001f && (vd->material.is_valid() || vd->coverage > 0.0001f)) {
 			return true;
 		}
 	}

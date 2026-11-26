@@ -1472,5 +1472,9 @@ bool Fog::bake_fog_material_to_local_3d(RID p_material, const Transform3D &p_tra
 	RD::get_singleton()->compute_list_dispatch_threads(cl, p_resolution, p_resolution, p_resolution);
 	RD::get_singleton()->compute_list_end();
 
+	if (shader_data->uses_time) {
+		RenderingServerDefault::redraw_request();
+	}
+
 	return true;
 }

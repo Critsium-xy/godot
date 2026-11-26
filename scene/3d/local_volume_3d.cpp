@@ -253,6 +253,7 @@ float LocalVolume3D::get_edge_fade() const {
 
 void LocalVolume3D::set_density(float p_density) {
 	density = MAX(p_density, 0.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -262,6 +263,7 @@ float LocalVolume3D::get_density() const {
 
 void LocalVolume3D::set_coverage(float p_coverage) {
 	coverage = CLAMP(p_coverage, 0.0f, 1.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -280,6 +282,7 @@ float LocalVolume3D::get_noise_scale() const {
 
 void LocalVolume3D::set_detail_erosion(float p_erosion) {
 	detail_erosion = CLAMP(p_erosion, 0.0f, 1.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -289,6 +292,7 @@ float LocalVolume3D::get_detail_erosion() const {
 
 void LocalVolume3D::set_albedo_color(const Color &p_color) {
 	albedo_color = p_color;
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -298,6 +302,7 @@ Color LocalVolume3D::get_albedo_color() const {
 
 void LocalVolume3D::set_absorption(float p_absorption) {
 	absorption = CLAMP(p_absorption, 0.05f, 10.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -307,6 +312,7 @@ float LocalVolume3D::get_absorption() const {
 
 void LocalVolume3D::set_anisotropy(float p_anisotropy) {
 	anisotropy = CLAMP(p_anisotropy, -0.8f, 0.95f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -316,6 +322,7 @@ float LocalVolume3D::get_anisotropy() const {
 
 void LocalVolume3D::set_emission_color(const Color &p_color) {
 	emission_color = p_color;
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -325,6 +332,7 @@ Color LocalVolume3D::get_emission_color() const {
 
 void LocalVolume3D::set_emission_energy(float p_energy) {
 	emission_energy = MAX(p_energy, 0.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -334,6 +342,7 @@ float LocalVolume3D::get_emission_energy() const {
 
 void LocalVolume3D::set_emission_threshold(float p_threshold) {
 	emission_threshold = CLAMP(p_threshold, 0.0f, 0.95f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -370,6 +379,7 @@ bool LocalVolume3D::get_cast_shadow() const {
 
 void LocalVolume3D::set_shadow_strength(float p_strength) {
 	shadow_strength = CLAMP(p_strength, 0.0f, 1.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 
@@ -379,6 +389,7 @@ float LocalVolume3D::get_shadow_strength() const {
 
 void LocalVolume3D::set_shadow_softness(float p_softness) {
 	shadow_softness = CLAMP(p_softness, 0.0f, 1.0f);
+	preset = PRESET_CUSTOM;
 	_sync_params();
 }
 

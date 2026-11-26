@@ -3997,19 +3997,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
-	if (!is_reflection_probe) {
-		RID vc_rid = p_render_data->environment.is_valid() ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
-		if (volumetric_clouds.is_cloud_active(vc_rid)) {
-			RENDER_TIMESTAMP("Volumetric Clouds");
-			volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
-		}
+	RID vc_rid = (!is_reflection_probe && p_render_data->environment.is_valid()) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
+	bool clouds_active = !is_reflection_probe && volumetric_clouds.is_cloud_active(vc_rid);
+	if (clouds_active && !use_msaa) {
+		RENDER_TIMESTAMP("Volumetric Clouds");
+		volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
-	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr, !is_reflection_probe);
+	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr, !is_reflection_probe && !use_msaa);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
@@ -4031,7 +4030,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
 		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
-		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth);
+		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth || clouds_active);
 		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && rb->has_velocity_buffer(true);
 
 		RENDER_TIMESTAMP("Resolve Color");
@@ -4053,6 +4052,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RENDER_TIMESTAMP("< Resolve MSAA (Post-Transparent)");
 		RD::get_singleton()->draw_command_end_label();
+
+		if (clouds_active) {
+			RENDER_TIMESTAMP("Volumetric Clouds");
+			volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time);
+		}
 	}
 
 	RD::get_singleton()->draw_command_begin_label("Copy Framebuffer for Screen-Space Lighting");
