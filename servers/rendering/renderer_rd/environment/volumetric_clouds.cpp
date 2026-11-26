@@ -1441,7 +1441,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 				}
 				Color c = light_storage->light_get_color(base).srgb_to_linear();
 				float atten = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
-				point_lights[point_light_count++] = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.05f) };
+				point_lights[point_light_count++] = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.0f) };
 			}
 		}
 	}

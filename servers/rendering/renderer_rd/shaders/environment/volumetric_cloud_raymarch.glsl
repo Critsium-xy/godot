@@ -191,7 +191,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 
 		vec3 direct_lit = sun_col * ms_scatter * powder_mix * 2.4;
 
-		// Local OmniLight3D illumination (AABB-culled on CPU; zero cost when no OmniLights overlap visible volumes).
+		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation).
 		int p_count = min(vc.point_light_count, 16);
 		for (int p = 0; p < p_count; ++p) {
 			vec4 pr = vc.point_light_pos_range[p];
@@ -200,10 +200,10 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			float r = max(pr.w, 0.5);
 			if (d2 < r * r) {
 				float d = sqrt(max(d2, 1e-4));
-				float att = pow(clamp(1.0 - d / r, 0.0, 1.0), max(vc.point_light_color_energy[p].w, 0.25));
+				float att = vc_omni_attenuation(d, 1.0 / r, vc.point_light_color_energy[p].w);
 				float p_cos = dot(rd, to_l / d);
 				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, 0.45), 0.65);
-				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_phase * 4.5);
+				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_phase * 4.0 * VC_PI);
 			}
 		}
 

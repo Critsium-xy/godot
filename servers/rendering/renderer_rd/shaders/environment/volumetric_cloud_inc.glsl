@@ -167,6 +167,16 @@ float vc_remap(float v, float lo1, float hi1, float lo2, float hi2) {
 	return lo2 + (v - lo1) * (hi2 - lo2) / max(hi1 - lo1, 1e-6);
 }
 
+// Matches Godot Forward+ / VolumetricFog get_omni_attenuation exactly.
+float vc_omni_attenuation(float dist, float inv_range, float decay) {
+	float nd = dist * inv_range;
+	nd *= nd;
+	nd *= nd; // nd^4
+	nd = max(1.0 - nd, 0.0);
+	nd *= nd; // nd^2
+	return nd * pow(max(dist, 0.05), -max(decay, 0.0));
+}
+
 // Interleaved Gradient Noise + Golden Ratio low-discrepancy temporal sequence.
 float vc_temporal_jitter(ivec2 pixel, uint frame) {
 	float ign = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
@@ -492,14 +502,13 @@ vec3 vc_evaluate_lighting(
 		if (dist2 < range * range) {
 			float dist = sqrt(max(dist2, 1.0));
 			vec3 ldir = to_light / dist;
-			float norm_d = clamp(1.0 - dist / range, 0.0, 1.0);
-			float atten = pow(norm_d, vc.point_light_color_energy[p].w);
+			float atten = vc_omni_attenuation(dist, 1.0 / range, vc.point_light_color_energy[p].w);
 			// Single midpoint transmittance probe gives realistic volumetric glow inside cloud cavities.
 			float mid_d = vc_sample_density(pos + to_light * 0.45, false, weather_tex, shape_tex, detail_tex, hp1_tex, hp2_tex);
 			float p_od = mid_d * dist * sigma_t * 0.55;
 			float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
 			float p_phase = mix(VC_INV_4PI, vc_hg_phase(dot(rd, ldir), 0.35), 0.45);
-			point_lit += vc.point_light_color_energy[p].rgb * atten * p_trans * p_phase * 12.0;
+			point_lit += vc.point_light_color_energy[p].rgb * atten * p_trans * (p_phase * 4.0 * VC_PI);
 		}
 	}
 
