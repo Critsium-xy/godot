@@ -23,6 +23,46 @@ layout(set = 0, binding = 12, std430) readonly buffer CloudVolumeBuffer {
 	CloudVolumeGPU data[];
 }
 cloud_volumes;
+layout(set = 0, binding = 13) uniform sampler3D custom_vol_albedo_density[8];
+layout(set = 0, binding = 14) uniform sampler3D custom_vol_emission[8];
+
+vec4 vc_sample_custom_ad(int slot, vec3 uvw) {
+	if (slot == 0) {
+		return textureLod(custom_vol_albedo_density[0], uvw, 0.0);
+	} else if (slot == 1) {
+		return textureLod(custom_vol_albedo_density[1], uvw, 0.0);
+	} else if (slot == 2) {
+		return textureLod(custom_vol_albedo_density[2], uvw, 0.0);
+	} else if (slot == 3) {
+		return textureLod(custom_vol_albedo_density[3], uvw, 0.0);
+	} else if (slot == 4) {
+		return textureLod(custom_vol_albedo_density[4], uvw, 0.0);
+	} else if (slot == 5) {
+		return textureLod(custom_vol_albedo_density[5], uvw, 0.0);
+	} else if (slot == 6) {
+		return textureLod(custom_vol_albedo_density[6], uvw, 0.0);
+	}
+	return textureLod(custom_vol_albedo_density[7], uvw, 0.0);
+}
+
+vec3 vc_sample_custom_em(int slot, vec3 uvw) {
+	if (slot == 0) {
+		return textureLod(custom_vol_emission[0], uvw, 0.0).rgb;
+	} else if (slot == 1) {
+		return textureLod(custom_vol_emission[1], uvw, 0.0).rgb;
+	} else if (slot == 2) {
+		return textureLod(custom_vol_emission[2], uvw, 0.0).rgb;
+	} else if (slot == 3) {
+		return textureLod(custom_vol_emission[3], uvw, 0.0).rgb;
+	} else if (slot == 4) {
+		return textureLod(custom_vol_emission[4], uvw, 0.0).rgb;
+	} else if (slot == 5) {
+		return textureLod(custom_vol_emission[5], uvw, 0.0).rgb;
+	} else if (slot == 6) {
+		return textureLod(custom_vol_emission[6], uvw, 0.0).rgb;
+	}
+	return textureLod(custom_vol_emission[7], uvw, 0.0).rgb;
+}
 
 struct VolSample {
 	float density;
@@ -48,13 +88,55 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		if (any(greaterThan(abs(lp), half_size))) {
 			continue;
 		}
+		float vol_dens = v.density_cov_fade_blend.x;
+		float blend_mode = v.density_cov_fade_blend.w;
+		int mat_slot = int(round(v.custom_params.x));
+		if (mat_slot >= 0 && mat_slot < 8) {
+			// Baked FogMaterial / shader_type fog local 3D field.
+			vec3 uvw = clamp(lp / max(half_size * 2.0, vec3(0.1)) + 0.5, vec3(0.0), vec3(1.0));
+			vec4 ad = vc_sample_custom_ad(mat_slot, uvw);
+			float d = max(ad.a, 0.0);
+			if (blend_mode > 0.5) {
+				sub_dens += d * max(vol_dens, 0.05) * 4.0;
+				continue;
+			}
+			if (d <= 0.001) {
+				continue;
+			}
+			float det_ero = v.wind_detail_shadow.z;
+			if (high_detail && det_ero > 0.001) {
+				float n_scale = max(v.albedo_scale.w, 0.05);
+				vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
+				vec3 det_s = textureLod(detail_tex, wpos / (7.5 * n_scale), 0.0).rgb;
+				float det_fbm = det_s.r * 0.625 + det_s.g * 0.25 + det_s.b * 0.125;
+				float erosion = (1.0 - det_fbm) * det_ero * mix(0.20, 0.65, 1.0 - clamp(d, 0.0, 1.0));
+				d = max(d - erosion, 0.0);
+				if (d <= 0.001) {
+					continue;
+				}
+			}
+			float contrib = d * max(vol_dens, 0.01) * 4.5;
+			add_dens += contrib;
+			tint_sum += (ad.rgb * v.albedo_scale.rgb) * contrib;
+			abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
+			aniso_sum += v.shadow_optical.z * contrib;
+			if (high_detail) {
+				vec3 em = vc_sample_custom_em(mat_slot, uvw);
+				emit_sum += em * contrib;
+				if (v.emission_rgb_energy.w > 0.001) {
+					float e_thresh = v.shadow_optical.w;
+					float core = smoothstep(e_thresh, min(e_thresh + 0.35, 1.0), clamp(d, 0.0, 1.0));
+					emit_sum += v.emission_rgb_energy.rgb * (core * contrib);
+				}
+			}
+			continue;
+		}
+
 		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, v.density_cov_fade_blend.z);
 		if (shape_w <= 0.001) {
 			continue;
 		}
 
-		float vol_dens = v.density_cov_fade_blend.x;
-		float blend_mode = v.density_cov_fade_blend.w;
 		if (blend_mode > 0.5) {
 			// SUBTRACT: carve smooth hole in overlapping volumes.
 			sub_dens += shape_w * max(vol_dens, 0.05) * 4.0;

@@ -60,6 +60,8 @@ void CloudVolume3D::_sync_params() {
 	d["cast_shadow"] = cast_shadow;
 	d["shadow_strength"] = shadow_strength;
 	d["shadow_softness"] = shadow_softness;
+	d["material"] = material.is_valid() ? material->get_rid() : RID();
+	d["bake_resolution"] = bake_resolution;
 	RS::get_singleton()->cloud_volume_set_parameters(volume_rid, d);
 }
 
@@ -191,6 +193,24 @@ void CloudVolume3D::set_preset(Preset p_preset) {
 
 CloudVolume3D::Preset CloudVolume3D::get_preset() const {
 	return preset;
+}
+
+void CloudVolume3D::set_material(const Ref<Material> &p_material) {
+	material = p_material;
+	_sync_params();
+}
+
+Ref<Material> CloudVolume3D::get_material() const {
+	return material;
+}
+
+void CloudVolume3D::set_bake_resolution(int p_resolution) {
+	bake_resolution = CLAMP(p_resolution, 16, 128);
+	_sync_params();
+}
+
+int CloudVolume3D::get_bake_resolution() const {
+	return bake_resolution;
 }
 
 void CloudVolume3D::set_shape(Shape p_shape) {
@@ -373,6 +393,10 @@ PackedStringArray CloudVolume3D::get_configuration_warnings() const {
 void CloudVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_preset", "preset"), &CloudVolume3D::set_preset);
 	ClassDB::bind_method(D_METHOD("get_preset"), &CloudVolume3D::get_preset);
+	ClassDB::bind_method(D_METHOD("set_material", "material"), &CloudVolume3D::set_material);
+	ClassDB::bind_method(D_METHOD("get_material"), &CloudVolume3D::get_material);
+	ClassDB::bind_method(D_METHOD("set_bake_resolution", "resolution"), &CloudVolume3D::set_bake_resolution);
+	ClassDB::bind_method(D_METHOD("get_bake_resolution"), &CloudVolume3D::get_bake_resolution);
 	ClassDB::bind_method(D_METHOD("set_shape", "shape"), &CloudVolume3D::set_shape);
 	ClassDB::bind_method(D_METHOD("get_shape"), &CloudVolume3D::get_shape);
 	ClassDB::bind_method(D_METHOD("set_blend_mode", "blend_mode"), &CloudVolume3D::set_blend_mode);
@@ -413,6 +437,8 @@ void CloudVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_shadow_softness"), &CloudVolume3D::get_shadow_softness);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "preset", PROPERTY_HINT_ENUM, "Custom,Cloud,Smoke,Fire & Smoke,Toxic / Magic Mist,Steam"), "set_preset", "get_preset");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "FogMaterial,ShaderMaterial"), "set_material", "get_material");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "bake_resolution", PROPERTY_HINT_ENUM, "32:32,48:48,64:64,96:96,128:128"), "set_bake_resolution", "get_bake_resolution");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shape", PROPERTY_HINT_ENUM, "Box,Ellipsoid,Cylinder"), "set_shape", "get_shape");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Add,Subtract"), "set_blend_mode", "get_blend_mode");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "size", PROPERTY_HINT_NONE, "suffix:m"), "set_size", "get_size");

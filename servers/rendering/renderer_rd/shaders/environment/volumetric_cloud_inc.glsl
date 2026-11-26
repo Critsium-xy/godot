@@ -121,6 +121,7 @@ struct CloudVolumeGPU {
 	vec4 wind_detail_shadow; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
 	vec4 shadow_optical; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
 	vec4 emission_rgb_energy; // rgb = linear emission * energy, w = emission_energy
+	vec4 custom_params; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), yzw = reserved
 };
 
 vec3 vc_vol_to_local_pos(CloudVolumeGPU v, vec3 p) {

@@ -126,6 +126,7 @@ public:
 	};
 
 	static constexpr int MAX_CLOUD_VOLUMES = 32;
+	static constexpr int MAX_CUSTOM_MATERIAL_SLOTS = 8;
 
 	struct CloudVolumeData {
 		RID scenario;
@@ -150,6 +151,19 @@ public:
 		bool cast_shadow = true;
 		float shadow_strength = 0.85f;
 		float shadow_softness = 0.45f;
+
+		// Optional custom FogMaterial / ShaderMaterial (shader_type fog) baked into local object-space 3D textures.
+		RID material;
+		int bake_resolution = 64;
+		RID baked_albedo_density_3d;
+		RID baked_emission_3d;
+		int baked_res = 0;
+		RID baked_material;
+		uint64_t baked_version = 0;
+		double baked_time = -1.0;
+		Transform3D baked_transform;
+		Vector3 baked_size;
+		int baked_shape = -1;
 	};
 
 	struct CloudVolumeGPU {
@@ -162,8 +176,9 @@ public:
 		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
 		float shadow_optical[4]; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
 		float emission_rgb_energy[4]; // rgb = linear emission * energy, w = emission_energy
+		float custom_params[4]; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), yzw = reserved
 	};
-	static_assert(sizeof(CloudVolumeGPU) == 144);
+	static_assert(sizeof(CloudVolumeGPU) == 160);
 
 	struct CloudShadowParams {
 		bool active = false;
@@ -411,7 +426,8 @@ private:
 
 	void _ensure_default_noises();
 	void _ensure_refl_octmap();
-	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f);
+	void _free_volume_baked_textures(CloudVolumeData *p_vd);
+	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 

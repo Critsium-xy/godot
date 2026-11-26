@@ -31,6 +31,7 @@
 #pragma once
 
 #include "scene/3d/node_3d.h"
+#include "scene/resources/material.h"
 
 class CloudVolume3D : public Node3D {
 	GDCLASS(CloudVolume3D, Node3D);
@@ -60,6 +61,8 @@ private:
 	RID volume_rid;
 
 	Preset preset = PRESET_CLOUD;
+	Ref<Material> material;
+	int bake_resolution = 64;
 	Shape shape = SHAPE_ELLIPSOID;
 	BlendMode blend_mode = BLEND_ADD;
 	Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
@@ -92,6 +95,12 @@ protected:
 public:
 	void set_preset(Preset p_preset);
 	Preset get_preset() const;
+
+	void set_material(const Ref<Material> &p_material);
+	Ref<Material> get_material() const;
+
+	void set_bake_resolution(int p_resolution);
+	int get_bake_resolution() const;
 
 	void set_shape(Shape p_shape);
 	Shape get_shape() const;

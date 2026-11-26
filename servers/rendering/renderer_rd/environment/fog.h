@@ -86,7 +86,9 @@ private:
 			SHADER_GROUP_NO_ATOMICS,
 			SHADER_GROUP_VULKAN_MEMORY_MODEL,
 			SHADER_GROUP_VULKAN_MEMORY_MODEL_NO_ATOMICS,
+			SHADER_GROUP_LOCAL_BAKE,
 		};
+		static constexpr int VOLUMETRIC_FOG_LOCAL_BAKE_VARIANT = 4;
 
 		enum FogSet {
 			FOG_SET_BASE,
@@ -220,10 +222,12 @@ private:
 		RID version;
 
 		PipelineDeferredRD pipeline;
+		PipelineDeferredRD local_bake_pipeline;
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
 
 		Vector<uint32_t> ubo_offsets;
 		uint32_t ubo_size = 0;
+		uint64_t code_version = 1;
 
 		String code;
 
@@ -242,7 +246,8 @@ private:
 	struct FogMaterialData : public RendererRD::MaterialStorage::MaterialData {
 		FogShaderData *shader_data = nullptr;
 		RID uniform_set;
-		bool uniform_set_updated;
+		bool uniform_set_updated = false;
+		uint64_t param_version = 1;
 
 		virtual void set_render_priority(int p_priority) {}
 		virtual void set_next_pass(RID p_pass) {}
@@ -403,6 +408,10 @@ public:
 		float cloud_vol_shadow_light_dir_max_y[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
+
+	// Check material validity/version and optionally bake a shader_type fog / FogMaterial into local object-space 3D textures.
+	bool get_fog_material_bake_info(RID p_material, uint64_t &r_version, bool &r_uses_time) const;
+	bool bake_fog_material_to_local_3d(RID p_material, const Transform3D &p_transform, const Vector3 &p_size, int p_cloud_shape, RID p_albedo_density_3d, RID p_emission_3d, int p_resolution, double p_time);
 };
 
 } // namespace RendererRD

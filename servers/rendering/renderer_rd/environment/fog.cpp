@@ -175,6 +175,7 @@ Vector3 Fog::fog_volume_get_size(RID p_fog_volume) const {
 
 bool Fog::FogMaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	uniform_set_updated = true;
+	param_version++;
 
 	return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, Fog::get_singleton()->volumetric_fog.shader.version_get_shader(shader_data->version, _get_fog_variant()), VolumetricFogShader::FogSet::FOG_SET_MATERIAL, true, true);
 }
@@ -230,9 +231,11 @@ void Fog::init_fog_shader(uint32_t p_max_directional_lights, int p_roughness_lay
 		volumetric_fog_modes.push_back(ShaderRD::VariantDefine(VolumetricFogShader::SHADER_GROUP_NO_ATOMICS, "#define NO_IMAGE_ATOMICS\n", false));
 		volumetric_fog_modes.push_back(ShaderRD::VariantDefine(VolumetricFogShader::SHADER_GROUP_VULKAN_MEMORY_MODEL, "#define USE_VULKAN_MEMORY_MODEL\n", false));
 		volumetric_fog_modes.push_back(ShaderRD::VariantDefine(VolumetricFogShader::SHADER_GROUP_VULKAN_MEMORY_MODEL_NO_ATOMICS, "#define USE_VULKAN_MEMORY_MODEL\n#define NO_IMAGE_ATOMICS\n", false));
+		volumetric_fog_modes.push_back(ShaderRD::VariantDefine(VolumetricFogShader::SHADER_GROUP_LOCAL_BAKE, "#define MODE_LOCAL_BAKE\n", false));
 
 		volumetric_fog.shader.initialize(volumetric_fog_modes, defines);
 		volumetric_fog.shader.enable_group(_get_fog_shader_group());
+		volumetric_fog.shader.enable_group(VolumetricFogShader::SHADER_GROUP_LOCAL_BAKE);
 
 		material_storage->shader_set_data_request_function(RendererRD::MaterialStorage::SHADER_TYPE_FOG, _create_fog_shader_funcs);
 		material_storage->material_set_data_request_function(RendererRD::MaterialStorage::SHADER_TYPE_FOG, _create_fog_material_funcs);
@@ -428,6 +431,7 @@ void Fog::FogShaderData::set_code(const String &p_code) {
 		version = fog_singleton->volumetric_fog.shader.version_create();
 	} else {
 		pipeline.free();
+		local_bake_pipeline.free();
 	}
 
 	fog_singleton->volumetric_fog.shader.version_set_compute_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
@@ -438,7 +442,9 @@ void Fog::FogShaderData::set_code(const String &p_code) {
 	texture_uniforms = gen_code.texture_uniforms;
 
 	pipeline.create_compute_pipeline(fog_singleton->volumetric_fog.shader.version_get_shader(version, _get_fog_variant()));
+	local_bake_pipeline.create_compute_pipeline(fog_singleton->volumetric_fog.shader.version_get_shader(version, VolumetricFogShader::VOLUMETRIC_FOG_LOCAL_BAKE_VARIANT));
 
+	code_version++;
 	valid = true;
 }
 
@@ -463,6 +469,7 @@ Pair<ShaderRD *, RID> Fog::FogShaderData::get_native_shader_and_version() const 
 
 Fog::FogShaderData::~FogShaderData() {
 	pipeline.free();
+	local_bake_pipeline.free();
 
 	Fog *fog_singleton = Fog::get_singleton();
 	ERR_FAIL_NULL(fog_singleton);
@@ -1383,4 +1390,87 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	RENDER_TIMESTAMP("< Volumetric Fog");
 	RD::get_singleton()->draw_command_end_label();
 	RD::get_singleton()->draw_command_end_label();
+}
+
+bool Fog::get_fog_material_bake_info(RID p_material, uint64_t &r_version, bool &r_uses_time) const {
+	if (!p_material.is_valid()) {
+		return false;
+	}
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	if (!material_storage) {
+		return false;
+	}
+	FogMaterialData *material = static_cast<FogMaterialData *>(material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_FOG));
+	if (!material || !material->shader_data || !material->shader_data->valid) {
+		return false;
+	}
+	r_version = (material->shader_data->code_version << 32) ^ material->param_version;
+	r_uses_time = material->shader_data->uses_time;
+	return true;
+}
+
+bool Fog::bake_fog_material_to_local_3d(RID p_material, const Transform3D &p_transform, const Vector3 &p_size, int p_cloud_shape, RID p_albedo_density_3d, RID p_emission_3d, int p_resolution, double p_time) {
+	if (!p_material.is_valid() || !p_albedo_density_3d.is_valid() || !p_emission_3d.is_valid() || p_resolution <= 0) {
+		return false;
+	}
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	if (!material_storage || !volumetric_fog.volume_ubo.is_valid() || !volumetric_fog.base_uniform_set.is_valid()) {
+		return false;
+	}
+	FogMaterialData *material = static_cast<FogMaterialData *>(material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_FOG));
+	if (!material || !material->shader_data || !material->shader_data->valid) {
+		return false;
+	}
+	FogShaderData *shader_data = material->shader_data;
+	RID local_shader = volumetric_fog.shader.version_get_shader(shader_data->version, VolumetricFogShader::VOLUMETRIC_FOG_LOCAL_BAKE_VARIANT);
+	if (!local_shader.is_valid()) {
+		return false;
+	}
+
+	VolumetricFogShader::VolumeUBO volume_ubo = {};
+	volume_ubo.time = float(p_time);
+	volume_ubo.fog_volume_size[0] = p_resolution;
+	volume_ubo.fog_volume_size[1] = p_resolution;
+	volume_ubo.fog_volume_size[2] = p_resolution;
+	MaterialStorage::store_transform(p_transform, volume_ubo.transform);
+	RD::get_singleton()->buffer_update(volumetric_fog.volume_ubo, 0, sizeof(VolumetricFogShader::VolumeUBO), &volume_ubo);
+
+	// Map CloudVolume3D::Shape (0=BOX, 1=ELLIPSOID, 2=CYLINDER) to FogVolume SDF shape (0=ELLIPSOID, 1=CONE, 2=CYLINDER, 3=BOX).
+	uint32_t fog_shape = 0;
+	if (p_cloud_shape == 0) {
+		fog_shape = 3; // BOX
+	} else if (p_cloud_shape == 2) {
+		fog_shape = 2; // CYLINDER
+	} else {
+		fog_shape = 0; // ELLIPSOID
+	}
+
+	VolumetricFogShader::FogPushConstant push_constant = {};
+	push_constant.position[0] = p_transform.origin.x;
+	push_constant.position[1] = p_transform.origin.y;
+	push_constant.position[2] = p_transform.origin.z;
+	push_constant.size[0] = MAX(p_size.x, 0.1f);
+	push_constant.size[1] = MAX(p_size.y, 0.1f);
+	push_constant.size[2] = MAX(p_size.z, 0.1f);
+	push_constant.shape = fog_shape;
+	MaterialStorage::store_transform(p_transform.affine_inverse(), push_constant.transform);
+
+	RD::Uniform u_em(RD::UNIFORM_TYPE_IMAGE, 1, p_emission_3d);
+	RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, volumetric_fog.volume_ubo);
+	RD::Uniform u_ad(RD::UNIFORM_TYPE_IMAGE, 3, p_albedo_density_3d);
+	RID local_uset = UniformSetCacheRD::get_singleton()->get_cache(local_shader, VolumetricFogShader::FogSet::FOG_SET_UNIFORMS, u_em, u_ubo, u_ad);
+
+	RD::ComputeListID cl = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(cl, shader_data->local_bake_pipeline.get_rid());
+	RD::get_singleton()->compute_list_bind_uniform_set(cl, volumetric_fog.base_uniform_set, VolumetricFogShader::FogSet::FOG_SET_BASE);
+	RD::get_singleton()->compute_list_bind_uniform_set(cl, local_uset, VolumetricFogShader::FogSet::FOG_SET_UNIFORMS);
+	if (material->uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(material->uniform_set)) {
+		RD::get_singleton()->compute_list_bind_uniform_set(cl, material->uniform_set, VolumetricFogShader::FogSet::FOG_SET_MATERIAL);
+		material->set_as_used();
+	}
+	RD::get_singleton()->compute_list_set_push_constant(cl, &push_constant, sizeof(VolumetricFogShader::FogPushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(cl, p_resolution, p_resolution, p_resolution);
+	RD::get_singleton()->compute_list_end();
+
+	return true;
 }

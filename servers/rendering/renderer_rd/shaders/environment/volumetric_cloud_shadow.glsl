@@ -81,6 +81,26 @@ layout(set = 0, binding = 3, std430) readonly buffer CloudVolumeBuffer {
 	CloudVolumeGPU data[];
 }
 cloud_volumes;
+layout(set = 0, binding = 4) uniform sampler3D custom_vol_albedo_density[8];
+
+float vc_shadow_sample_custom_d(int slot, vec3 uvw) {
+	if (slot == 0) {
+		return textureLod(custom_vol_albedo_density[0], uvw, 0.0).a;
+	} else if (slot == 1) {
+		return textureLod(custom_vol_albedo_density[1], uvw, 0.0).a;
+	} else if (slot == 2) {
+		return textureLod(custom_vol_albedo_density[2], uvw, 0.0).a;
+	} else if (slot == 3) {
+		return textureLod(custom_vol_albedo_density[3], uvw, 0.0).a;
+	} else if (slot == 4) {
+		return textureLod(custom_vol_albedo_density[4], uvw, 0.0).a;
+	} else if (slot == 5) {
+		return textureLod(custom_vol_albedo_density[5], uvw, 0.0).a;
+	} else if (slot == 6) {
+		return textureLod(custom_vol_albedo_density[6], uvw, 0.0).a;
+	}
+	return textureLod(custom_vol_albedo_density[7], uvw, 0.0).a;
+}
 
 layout(push_constant, std430) uniform VolShadowPushConstant {
 	vec2 center_xz;
@@ -109,13 +129,26 @@ float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
 		if (any(greaterThan(abs(lp), half_size))) {
 			continue;
 		}
+		float vol_dens = v.density_cov_fade_blend.x;
+		int mat_slot = int(round(v.custom_params.x));
+		if (mat_slot >= 0 && mat_slot < 8) {
+			vec3 uvw = clamp(lp / max(half_size * 2.0, vec3(0.1)) + 0.5, vec3(0.0), vec3(1.0));
+			float d = max(vc_shadow_sample_custom_d(mat_slot, uvw), 0.0);
+			if (v.density_cov_fade_blend.w > 0.5) {
+				sub_dens += d * max(vol_dens, 0.05) * 4.0;
+				continue;
+			}
+			float vol_abs = max(v.shadow_optical.y, 0.05);
+			add_dens += d * max(vol_dens, 0.01) * vol_abs * str * 2.2;
+			max_str = max(max_str, str);
+			continue;
+		}
 		float softness = clamp(v.shadow_optical.x, 0.0, 1.0);
 		float fade = mix(v.density_cov_fade_blend.z, max(v.density_cov_fade_blend.z, 0.65), softness);
 		float shape_w = vc_vol_shape_weight(lp, half_size, v.half_size_shape.w, fade);
 		if (shape_w <= 0.001) {
 			continue;
 		}
-		float vol_dens = v.density_cov_fade_blend.x;
 		if (v.density_cov_fade_blend.w > 0.5) {
 			sub_dens += shape_w * max(vol_dens, 0.05) * 4.0;
 			continue;

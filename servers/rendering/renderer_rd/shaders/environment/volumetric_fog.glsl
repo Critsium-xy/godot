@@ -38,7 +38,9 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
-#ifdef NO_IMAGE_ATOMICS
+#ifdef MODE_LOCAL_BAKE
+layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image3D local_emission_out;
+#elif defined(NO_IMAGE_ATOMICS)
 layout(set = 1, binding = 1) volatile buffer emissive_only_map_buffer {
 	uint emissive_only_map[];
 };
@@ -68,7 +70,9 @@ layout(set = 1, binding = 2, std140) uniform SceneParams {
 }
 scene_params;
 
-#ifdef NO_IMAGE_ATOMICS
+#ifdef MODE_LOCAL_BAKE
+layout(rgba16f, set = 1, binding = 3) uniform restrict writeonly image3D local_albedo_density_out;
+#elif defined(NO_IMAGE_ATOMICS)
 layout(set = 1, binding = 3) volatile buffer density_only_map_buffer {
 	uint density_only_map[];
 };
@@ -117,6 +121,68 @@ const vec3 halton_map[TEMPORAL_FRAMES] = vec3[](
 		vec3(0.03125, 0.59259259, 0.32));
 
 void main() {
+#ifdef MODE_LOCAL_BAKE
+	ivec3 pos = ivec3(gl_GlobalInvocationID.xyz);
+	if (any(greaterThanEqual(pos, scene_params.fog_volume_size))) {
+		return;
+	}
+
+	vec3 uvw = (vec3(pos) + 0.5) / vec3(scene_params.fog_volume_size);
+	vec3 half_size = params.size * 0.5;
+	vec4 local_pos = vec4((uvw - 0.5) * params.size, 1.0);
+	vec4 world = scene_params.transform * local_pos;
+
+	float density = 0.0;
+	vec3 emission = vec3(0.0);
+	vec3 albedo = vec3(1.0);
+
+	float sdf = -1.0;
+	if (params.shape == 0) {
+		float k0 = length(local_pos.xyz / max(half_size, vec3(0.001)));
+		float k1 = length(local_pos.xyz / max(half_size * half_size, vec3(0.0001)));
+		sdf = k0 * (k0 - 1.0) / max(k1, 1e-5);
+	} else if (params.shape == 1) {
+		float inv_height = 1.0 / max(0.001, half_size.y);
+		float radius = 1.0 / max(0.001, (min(half_size.x, half_size.z) * 0.5));
+		float hypotenuse = sqrt(radius * radius + inv_height * inv_height);
+		vec2 c = vec2(radius / hypotenuse, inv_height / hypotenuse);
+		float q = length(local_pos.xz);
+		sdf = max(dot(c, vec2(q, local_pos.y - half_size.y)), -half_size.y - local_pos.y);
+	} else if (params.shape == 2) {
+		vec2 d = abs(vec2(length(local_pos.xz), local_pos.y)) - vec2(min(half_size.x, half_size.z), half_size.y);
+		sdf = min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+	} else if (params.shape == 3) {
+		vec3 q = abs(local_pos.xyz) - half_size;
+		sdf = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+	}
+
+	float cull_mask = 1.0;
+	if (params.shape <= 3) {
+#ifndef SDF_USED
+		cull_mask = 1.0 - smoothstep(-0.1, 0.0, sdf);
+#endif
+	}
+
+	if (cull_mask > 0.0) {
+		{
+#CODE : FOG
+		}
+		density *= cull_mask;
+	}
+
+#ifndef ALBEDO_USED
+	albedo = vec3(1.0);
+#endif
+#ifndef EMISSION_USED
+	emission = vec3(0.0);
+#endif
+#ifndef DENSITY_USED
+	density = 0.0;
+#endif
+
+	imageStore(local_albedo_density_out, pos, vec4(max(albedo, vec3(0.0)), density));
+	imageStore(local_emission_out, pos, vec4(max(emission, vec3(0.0)), 0.0));
+#else // !MODE_LOCAL_BAKE
 	vec3 fog_cell_size = 1.0 / vec3(scene_params.fog_volume_size);
 
 	ivec3 pos = ivec3(gl_GlobalInvocationID.xyz) + params.corner;
@@ -300,4 +366,5 @@ void main() {
 		}
 #endif // DENSITY_USED
 	}
+#endif // MODE_LOCAL_BAKE
 }
