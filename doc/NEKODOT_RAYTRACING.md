@@ -213,8 +213,8 @@ RTGI（Phase 4）是一套完全独立于体素化的硬件实时全局光照管
 - **激活与互斥规则**：
   - 由 `rendering/raytracing/gi/enabled` 与 `rendering/raytracing/gi/activation_mode` 控制：
     - `0: Always`：开启即对所有 3D 场景生效；
-    - `1: Replace DynamicGI (HDDAGI)`：仅当场景 `Environment.hddagi_enabled = true` 时自动替换，无光追硬件自动回退软件 HDDAGI。
-  - **RTGI 激活时自动屏蔽跳过其他动态 GI 方案**（HDDAGI CPU 剔除与体素化 / HDDAGI Screen Probes / VoxelGI / SSIL），避免重复开销与过曝；已烘焙 `LightmapGI` 表面保持原有烘焙结果。
+    - `1: Replace SDFGI`：仅当场景 `Environment.sdfgi_enabled = true` 时自动替换，无光追硬件自动回退软件 SDFGI。
+  - **RTGI 激活时自动屏蔽跳过其他动态 GI 方案**（SDFGI CPU 剔除与体素化 / VoxelGI / SSIL），避免重复开销与过曝；已烘焙 `LightmapGI` 表面保持原有烘焙结果。
   - **与 RTAO 完全独立**：RTAO 的开关、半径与强度完全由用户自行控制，RTGI 不干预 RTAO。
 - **无漂移采样 + ReSTIR GI 时空蓄水池重采样**：
   - 主候选追踪采用 **Burley (2020) Hash-based Owen-Scrambled 2D Sobol** 采样器，每像素独立随机化消除全屏相位平移“流动感”，并将候选样本写入每像素 48 字节的 `GIReservoir`；
@@ -232,7 +232,7 @@ RTGI（Phase 4）是一套完全独立于体素化的硬件实时全局光照管
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `rendering/raytracing/gi/enabled` | `false` | 启用硬件 RTGI |
-| `rendering/raytracing/gi/activation_mode` | `0 (Always)` | `Always` 独立生效 / `Replace DynamicGI (HDDAGI)` 替换 DynamicGI 并自动回退 |
+| `rendering/raytracing/gi/activation_mode` | `0 (Always)` | `Always` 独立生效 / `Replace SDFGI` 替换 SDFGI 并自动回退 |
 | `rendering/raytracing/gi/samples_per_pixel` | `1` | 每像素每帧余弦半球间接光射线数（1~4） |
 | `rendering/raytracing/gi/half_resolution` | `true` | 半分辨率追踪与降噪 + 全分辨率联合双边上采样 |
 | `rendering/raytracing/gi/max_distance` | `40.0` | 最大间接光追踪距离（米），未命中回退 Sky / Ambient 环境光 |

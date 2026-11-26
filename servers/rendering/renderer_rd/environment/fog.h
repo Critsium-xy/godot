@@ -145,12 +145,12 @@ private:
 
 		enum {
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY,
-			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FILTER,
 			VOLUMETRIC_FOG_PROCESS_SHADER_FOG,
 			VOLUMETRIC_FOG_PROCESS_SHADER_COPY,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_RT,
-			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI_RT,
+			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI_RT,
 			VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_PT_RT,
 			VOLUMETRIC_FOG_PROCESS_SHADER_MAX,
 		};
@@ -347,7 +347,7 @@ public:
 			RID process_uniform_set2;
 		} gi_dependent_sets;
 
-		RID hddagi_uniform_set;
+		RID sdfgi_uniform_set;
 		RID sky_uniform_set;
 		RID last_cloud_vol_shadow_map;
 
@@ -388,7 +388,7 @@ public:
 		Ref<VolumetricFog> vfog;
 		ClusterBuilderRD *cluster_builder;
 		GI *gi;
-		Ref<GI::HDDAGI> hddagi;
+		Ref<GI::SDFGI> sdfgi;
 		Ref<GI::RenderBuffersGI> rbgi;
 		RID env;
 		SkyRD *sky;
