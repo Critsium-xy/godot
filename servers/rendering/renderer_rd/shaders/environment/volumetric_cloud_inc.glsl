@@ -658,6 +658,8 @@ vec4 vc_march_cloud(
 		accum_light = mix(accum_light, haze * alpha, clamp(fade, 0.0, 0.92));
 	}
 
+	// Remap the early-out floor (0.01) cleanly to 0.0 so optically thick clouds fully occlude the HDR sun disc behind them.
+	transmittance = clamp((transmittance - 0.01) / 0.99, 0.0, 1.0);
 	return vec4(accum_light, transmittance);
 }
 

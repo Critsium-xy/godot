@@ -582,6 +582,8 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	if (weight_sum > 1e-4) {
 		out_vol_dist = dist_sum / weight_sum;
 	}
+	// Remap the early-out floor (0.015) cleanly to 0.0 so optically thick volumes fully occlude bright HDR specular behind them.
+	transmittance = clamp((transmittance - 0.015) / 0.985, 0.0, 1.0);
 	return vec4(accum, transmittance);
 }
 
