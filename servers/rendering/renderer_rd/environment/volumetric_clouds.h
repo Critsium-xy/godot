@@ -329,14 +329,22 @@ private:
 	bool noises_generated = false;
 	bool initialized = false;
 
-	// Decoupled 256x256 16-frame amortized cloud reflection cache for SkyRD IBL / RT reflections (~0.03 ms/frame).
-	static constexpr int REFL_OCTMAP_SIZE = 256;
-	RID refl_cloud_octmap;
+	// Decoupled 192x192 triple-buffered 4-frame coherent cloud reflection cache (~0.04 ms/frame).
+	// Each 4-frame cycle locks cam_pos/time so tiles never tear, and cross-fades smoothly between slots.
+	static constexpr int REFL_OCTMAP_SIZE = 192;
+	RID refl_cloud_octmap[3];
+	int refl_write_slot = 0;
+	int refl_from_slot = 1;
+	int refl_to_slot = 2;
 	int refl_tile_idx = 0;
+	float refl_blend = 1.0f;
 	bool refl_needs_full_init = true;
 	RID refl_last_cloud_rid;
 	uint64_t refl_last_cloud_version = 0;
 	Vector3 refl_last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+	Vector3 refl_cycle_cam_pos;
+	double refl_cycle_time = 0.0;
+	Vector3 refl_last_cam_pos;
 	uint32_t refl_dirty_counter = 0;
 
 	void _ensure_default_noises();
