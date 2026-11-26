@@ -838,11 +838,20 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
+	RID cloud_vol_shadow_tex = p_settings.cloud_vol_shadow_map.is_valid()
+			? p_settings.cloud_vol_shadow_map
+			: texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+	bool cloud_vol_shadow_changed = (fog->last_cloud_vol_shadow_map != cloud_vol_shadow_tex);
+	if (cloud_vol_shadow_changed) {
+		fog->sync_gi_dependent_sets_validity(true);
+		fog->last_cloud_vol_shadow_map = cloud_vol_shadow_tex;
+	}
+
 	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
 	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
 	}
-	if (!gi_dependent_sets_valid || fog->copy_uniform_set.is_null()) {
+	if (!gi_dependent_sets_valid || fog->copy_uniform_set.is_null() || cloud_vol_shadow_changed) {
 		//re create uniform set if needed
 		Vector<RD::Uniform> uniforms;
 		Vector<RD::Uniform> copy_uniforms;
@@ -1050,6 +1059,15 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			copy_uniforms.push_back(u);
 		}
 
+		{
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.binding = 22;
+			u.append_id(cloud_vol_shadow_tex);
+			uniforms.push_back(u);
+			copy_uniforms.push_back(u);
+		}
+
 		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 			RD::get_singleton()->free_rid(fog->copy_uniform_set);
 		}
@@ -1216,6 +1234,10 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.cam_position[1] = p_cam_transform.origin.y;
 	params.cam_position[2] = p_cam_transform.origin.z;
 	params.pad2 = 0.0f;
+	for (int i = 0; i < 4; i++) {
+		params.cloud_vol_shadow_bounds[i] = p_settings.cloud_vol_shadow_bounds[i];
+		params.cloud_vol_shadow_light_dir_max_y[i] = p_settings.cloud_vol_shadow_light_dir_max_y[i];
+	}
 	params.rt_shadow_flags = (p_settings.rt_colored_translucent ? 1u : 0u) | ((CLAMP(p_settings.rt_max_translucent_bounces, 1u, 32u) & 0xFFu) << 8u);
 	params.sky_energy_multiplier = RendererSceneRenderRD::get_singleton()->environment_get_bg_energy_multiplier(p_settings.env) * p_settings.ibl_exposure_normalization;
 

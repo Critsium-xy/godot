@@ -139,6 +139,8 @@ public:
 		Vector2 wind_direction = Vector2(1.0f, 0.0f);
 		float wind_speed = 2.0f;
 		bool cast_shadow = true;
+		float shadow_strength = 0.85f;
+		float shadow_softness = 0.45f;
 	};
 
 	struct CloudVolumeGPU {
@@ -148,9 +150,10 @@ public:
 		float half_size_shape[4]; // xyz = half_size, w = float(shape)
 		float density_cov_fade_blend[4]; // x = density, y = coverage, z = edge_fade, w = float(blend_mode)
 		float albedo_scale[4]; // rgb = linear albedo, w = noise_scale
-		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = cast_shadow (1.0/0.0)
+		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
+		float shadow_params[4]; // x = shadow_softness, yzw = reserved
 	};
-	static_assert(sizeof(CloudVolumeGPU) == 112);
+	static_assert(sizeof(CloudVolumeGPU) == 128);
 
 	struct CloudShadowParams {
 		bool active = false;
@@ -161,6 +164,14 @@ public:
 		float cloud_ceiling = 7500.0f;
 		Vector3 light_dir = Vector3(0.0f, 1.0f, 0.0f);
 		bool pcf_filter = true;
+
+		// Dedicated 3D height-sliced shadow volume for ground-level CloudVolume3D nodes.
+		bool vol_active = false;
+		RID vol_shadow_map;
+		Vector2 vol_center_xz;
+		float vol_inv_size = 0.0f;
+		float vol_min_y = 0.0f;
+		float vol_max_y = 1.0f;
 	};
 
 	class VolumetricCloudBuffers : public RenderBufferCustomDataRD {
@@ -185,9 +196,12 @@ public:
 		int sky_baked_tile_idx = 0;
 		bool sky_baked_needs_full_init = true;
 
-		// 2D World-Space Cloud Shadow Map (R16F, works in both Sky-Baked & Volumetric modes).
+		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced CloudVolume3D Shadow Volume (256x256x16 R16F).
+		static constexpr int VOL_SHADOW_SIZE = 256;
+		static constexpr int VOL_SHADOW_SLICES = 16;
 		int shadow_map_size = 0;
 		RID shadow_map;
+		RID vol_shadow_map;
 		CloudShadowParams shadow_params;
 
 		uint32_t frame_index = 0;
@@ -199,6 +213,7 @@ public:
 		void ensure_volumetric_buffers(const Size2i &p_size);
 		void ensure_sky_baked_buffers(int p_size);
 		void ensure_shadow_map(int p_size);
+		void ensure_vol_shadow_map();
 		void free_buffers();
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
@@ -342,7 +357,7 @@ private:
 
 	VolumetricCloudShadowShaderRD shadow_shader;
 	RID shadow_shader_version;
-	RID shadow_pipeline;
+	RID shadow_pipelines[2]; // 0 = SKY_2D, 1 = VOLUME_3D
 
 	VolumetricCloudSkyOctmapShaderRD sky_octmap_shader;
 	RID sky_octmap_shader_version;

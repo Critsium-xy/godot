@@ -425,6 +425,8 @@ protected:
 
 			float cloud_shadow_bounds[4];
 			float cloud_shadow_light_dir_ceiling[4];
+			float cloud_vol_shadow_bounds[4];
+			float cloud_vol_shadow_light_dir_max_y[4];
 		};
 
 		struct PushConstantUbershader {

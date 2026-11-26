@@ -53,6 +53,8 @@ void CloudVolume3D::_sync_params() {
 	d["wind_direction"] = wind_direction;
 	d["wind_speed"] = wind_speed;
 	d["cast_shadow"] = cast_shadow;
+	d["shadow_strength"] = shadow_strength;
+	d["shadow_softness"] = shadow_softness;
 	RS::get_singleton()->cloud_volume_set_parameters(volume_rid, d);
 }
 
@@ -201,6 +203,24 @@ bool CloudVolume3D::get_cast_shadow() const {
 	return cast_shadow;
 }
 
+void CloudVolume3D::set_shadow_strength(float p_strength) {
+	shadow_strength = CLAMP(p_strength, 0.0f, 1.0f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_shadow_strength() const {
+	return shadow_strength;
+}
+
+void CloudVolume3D::set_shadow_softness(float p_softness) {
+	shadow_softness = CLAMP(p_softness, 0.0f, 1.0f);
+	_sync_params();
+}
+
+float CloudVolume3D::get_shadow_softness() const {
+	return shadow_softness;
+}
+
 PackedStringArray CloudVolume3D::get_configuration_warnings() const {
 	PackedStringArray warnings = Node3D::get_configuration_warnings();
 	bool has_enabled_cloud = false;
@@ -247,6 +267,10 @@ void CloudVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_wind_speed"), &CloudVolume3D::get_wind_speed);
 	ClassDB::bind_method(D_METHOD("set_cast_shadow", "cast_shadow"), &CloudVolume3D::set_cast_shadow);
 	ClassDB::bind_method(D_METHOD("get_cast_shadow"), &CloudVolume3D::get_cast_shadow);
+	ClassDB::bind_method(D_METHOD("set_shadow_strength", "shadow_strength"), &CloudVolume3D::set_shadow_strength);
+	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &CloudVolume3D::get_shadow_strength);
+	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &CloudVolume3D::set_shadow_softness);
+	ClassDB::bind_method(D_METHOD("get_shadow_softness"), &CloudVolume3D::get_shadow_softness);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "shape", PROPERTY_HINT_ENUM, "Box,Ellipsoid,Cylinder"), "set_shape", "get_shape");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "blend_mode", PROPERTY_HINT_ENUM, "Add,Subtract"), "set_blend_mode", "get_blend_mode");
@@ -259,7 +283,11 @@ void CloudVolume3D::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "noise_scale", PROPERTY_HINT_RANGE, "0.05,10.0,0.05,or_greater"), "set_noise_scale", "get_noise_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "detail_erosion", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_detail_erosion", "get_detail_erosion");
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "albedo_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_albedo_color", "get_albedo_color");
+
+	ADD_GROUP("Shadow", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cast_shadow"), "set_cast_shadow", "get_cast_shadow");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_strength", "get_shadow_strength");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_softness", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_softness", "get_shadow_softness");
 
 	ADD_GROUP("Wind", "wind_");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "wind_direction"), "set_wind_direction", "get_wind_direction");

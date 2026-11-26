@@ -919,6 +919,14 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.cloud_shadow_light_dir_ceiling[1] = 1.0f;
 	scene_state.ubo.cloud_shadow_light_dir_ceiling[2] = 0.0f;
 	scene_state.ubo.cloud_shadow_light_dir_ceiling[3] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_bounds[0] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_bounds[1] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_bounds[2] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_bounds[3] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[0] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[1] = 1.0f;
+	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[2] = 0.0f;
+	scene_state.ubo.cloud_vol_shadow_light_dir_max_y[3] = 0.0f;
 
 	if (rd.is_valid()) {
 		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_data->reflection_probe.is_null()) {
@@ -933,6 +941,16 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 				scene_state.ubo.cloud_shadow_light_dir_ceiling[1] = cs.light_dir.y;
 				scene_state.ubo.cloud_shadow_light_dir_ceiling[2] = cs.light_dir.z;
 				scene_state.ubo.cloud_shadow_light_dir_ceiling[3] = cs.cloud_ceiling;
+			}
+			if (cs.vol_active) {
+				scene_state.ubo.cloud_vol_shadow_bounds[0] = cs.vol_center_xz.x;
+				scene_state.ubo.cloud_vol_shadow_bounds[1] = cs.vol_center_xz.y;
+				scene_state.ubo.cloud_vol_shadow_bounds[2] = cs.vol_inv_size;
+				scene_state.ubo.cloud_vol_shadow_bounds[3] = cs.vol_min_y;
+				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[0] = cs.light_dir.x;
+				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[1] = cs.light_dir.y;
+				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[2] = cs.light_dir.z;
+				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[3] = cs.vol_max_y;
 			}
 		}
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -1754,6 +1772,21 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 #endif
 		settings.rt_colored_translucent = p_rt_colored_translucent;
 		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
+
+		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_buffers.is_valid()) {
+			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(p_render_buffers);
+			if (cs.vol_active && cs.vol_shadow_map.is_valid()) {
+				settings.cloud_vol_shadow_map = cs.vol_shadow_map;
+				settings.cloud_vol_shadow_bounds[0] = cs.vol_center_xz.x;
+				settings.cloud_vol_shadow_bounds[1] = cs.vol_center_xz.y;
+				settings.cloud_vol_shadow_bounds[2] = cs.vol_inv_size;
+				settings.cloud_vol_shadow_bounds[3] = cs.vol_min_y;
+				settings.cloud_vol_shadow_light_dir_max_y[0] = cs.light_dir.x;
+				settings.cloud_vol_shadow_light_dir_max_y[1] = cs.light_dir.y;
+				settings.cloud_vol_shadow_light_dir_max_y[2] = cs.light_dir.z;
+				settings.cloud_vol_shadow_light_dir_max_y[3] = cs.vol_max_y;
+			}
+		}
 
 		RendererRD::Fog::get_singleton()->volumetric_fog_update(settings, p_cam_projection, p_cam_transform, p_prev_cam_inv_transform, p_shadow_atlas, p_directional_light_count, p_use_directional_shadows, p_positional_light_count, p_voxel_gi_count, p_fog_volumes);
 	}
@@ -5706,6 +5739,22 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 			}
 		}
 		RID texture = cloud_shadow_tex.is_valid() ? cloud_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 46;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+
+		RID cloud_vol_shadow_tex;
+		if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
+			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
+			if (cs.vol_active) {
+				cloud_vol_shadow_tex = cs.vol_shadow_map;
+			}
+		}
+		RID texture = cloud_vol_shadow_tex.is_valid() ? cloud_vol_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}

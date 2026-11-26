@@ -276,6 +276,9 @@ layout(set = 0, binding = 15, std140) uniform Params {
 
 	vec3 cam_position;
 	float pad2;
+
+	vec4 cloud_vol_shadow_bounds; // xy = vol_center_xz, z = vol_inv_size (0 = disabled), w = vol_min_y
+	vec4 cloud_vol_shadow_light_dir_max_y; // xyz = world light dir toward sun/moon, w = vol_max_y
 }
 params;
 #ifndef MODE_COPY
@@ -305,6 +308,7 @@ layout(set = 0, binding = 20) uniform texture2D sky_texture;
 #endif // MODE_COPY
 
 layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
+layout(set = 0, binding = 22) uniform texture3D cloud_vol_shadow_map;
 
 float get_depth_at_pos(float cell_depth_size, int z) {
 	float d = float(z) * cell_depth_size + cell_depth_size * 0.5; //center of voxels
@@ -717,6 +721,26 @@ void main() {
 						shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, view_pos.z)); //done with negative values for performance
 
 						shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), shadow);
+					}
+				}
+
+				if (params.cloud_vol_shadow_bounds.z > 0.0) {
+					vec3 cv_world_pos = mat3(params.cam_rotation) * view_pos + params.cam_position;
+					vec3 cv_ldir = safe_normalize(mat3(params.cam_rotation) * directional_lights.data[i].direction);
+					float vol_max_y = params.cloud_vol_shadow_light_dir_max_y.w;
+					if (cv_world_pos.y < vol_max_y && dot(cv_ldir, params.cloud_vol_shadow_light_dir_max_y.xyz) >= 0.92) {
+						float vol_min_y = params.cloud_vol_shadow_bounds.w;
+						float dy = max(params.cloud_vol_shadow_light_dir_max_y.y, 0.12);
+						float t_ref = (vol_min_y - cv_world_pos.y) / dy;
+						vec2 ref_xz = cv_world_pos.xz + params.cloud_vol_shadow_light_dir_max_y.xz * t_ref;
+						vec2 vuv = (ref_xz - params.cloud_vol_shadow_bounds.xy) * params.cloud_vol_shadow_bounds.z + 0.5;
+						if (all(greaterThanEqual(vuv, vec2(0.0))) && all(lessThanEqual(vuv, vec2(1.0)))) {
+							float y_span = max(vol_max_y - vol_min_y, 0.5);
+							float vw = clamp((cv_world_pos.y - vol_min_y) / y_span, 0.0, 1.0);
+							float s_vol = textureLod(sampler3D(cloud_vol_shadow_map, linear_sampler), vec3(vuv, vw), 0.0).r;
+							float top_fade = smoothstep(vol_max_y - y_span * 0.0625, vol_max_y, cv_world_pos.y);
+							shadow_attenuation *= mix(s_vol, 1.0, top_fade);
+						}
 					}
 				}
 

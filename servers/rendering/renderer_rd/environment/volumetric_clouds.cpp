@@ -131,12 +131,27 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 
 	shadow_map_size = p_size;
 	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
 	tf.texture_type = RD::TEXTURE_TYPE_2D;
 	tf.width = p_size;
 	tf.height = p_size;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	shadow_map = rd->texture_create(tf, RD::TextureView());
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_vol_shadow_map() {
+	if (vol_shadow_map.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.width = VOL_SHADOW_SIZE;
+	tf.height = VOL_SHADOW_SIZE;
+	tf.depth = VOL_SHADOW_SLICES;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	vol_shadow_map = rd->texture_create(tf, RD::TextureView());
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
@@ -160,6 +175,7 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
 		free_tex(sky_baked_tex[i]);
 	}
 	free_tex(shadow_map);
+	free_tex(vol_shadow_map);
 	render_size = Size2i();
 	sky_baked_size = 0;
 	shadow_map_size = 0;
@@ -217,13 +233,20 @@ void VolumetricCloudsRD::init() {
 		temporal_shader_version = temporal_shader.version_create();
 		temporal_pipeline = rd->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
 
-		shadow_shader.initialize(modes);
-		shadow_shader_version = shadow_shader.version_create();
-		shadow_pipeline = rd->compute_pipeline_create(shadow_shader.version_get_shader(shadow_shader_version, 0));
-
 		sky_octmap_shader.initialize(modes);
 		sky_octmap_shader_version = sky_octmap_shader.version_create();
 		sky_octmap_pipeline = rd->compute_pipeline_create(sky_octmap_shader.version_get_shader(sky_octmap_shader_version, 0));
+	}
+
+	{
+		Vector<String> shadow_modes;
+		shadow_modes.push_back("\n#define MODE_SKY_2D\n");
+		shadow_modes.push_back("\n#define MODE_VOLUME_3D\n");
+		shadow_shader.initialize(shadow_modes);
+		shadow_shader_version = shadow_shader.version_create();
+		for (int i = 0; i < 2; i++) {
+			shadow_pipelines[i] = rd->compute_pipeline_create(shadow_shader.version_get_shader(shadow_shader_version, i));
+		}
 	}
 
 	{
@@ -280,7 +303,9 @@ void VolumetricCloudsRD::cleanup() {
 		free_if(sky_baked_pipeline);
 		free_if(raymarch_pipeline);
 		free_if(temporal_pipeline);
-		free_if(shadow_pipeline);
+		for (int i = 0; i < 2; i++) {
+			free_if(shadow_pipelines[i]);
+		}
 		free_if(sky_octmap_pipeline);
 		for (int i = 0; i < 2; i++) {
 			free_if(composite_pipelines[i]);
@@ -619,6 +644,8 @@ void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const Dictionary &p_pa
 	}
 	rf("wind_speed", vd->wind_speed);
 	rb("cast_shadow", vd->cast_shadow);
+	rf("shadow_strength", vd->shadow_strength);
+	rf("shadow_softness", vd->shadow_softness);
 }
 
 bool VolumetricCloudsRD::is_sky_cloud_active(RID p_cloud_rid) const {
@@ -686,7 +713,7 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		if (vd->blend_mode == 0 && (vd->density <= 0.0001f || vd->coverage <= 0.0001f)) {
 			continue;
 		}
-		if (p_for_shadow && !vd->cast_shadow) {
+		if (p_for_shadow && (!vd->cast_shadow || (vd->blend_mode == 0 && vd->shadow_strength <= 0.001f))) {
 			continue;
 		}
 		if (Math::is_zero_approx(vd->transform.basis.determinant())) {
@@ -749,11 +776,15 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		gv.wind_detail_shadow[0] = wdir.x * vd->wind_speed * t_sec;
 		gv.wind_detail_shadow[1] = wdir.y * vd->wind_speed * t_sec;
 		gv.wind_detail_shadow[2] = CLAMP(vd->detail_erosion, 0.0f, 1.0f);
-		gv.wind_detail_shadow[3] = vd->cast_shadow ? 1.0f : 0.0f;
+		gv.wind_detail_shadow[3] = vd->cast_shadow ? CLAMP(vd->shadow_strength, 0.0f, 1.0f) : 0.0f;
+		gv.shadow_params[0] = CLAMP(vd->shadow_softness, 0.0f, 1.0f);
+		gv.shadow_params[1] = 0.0f;
+		gv.shadow_params[2] = 0.0f;
+		gv.shadow_params[3] = 0.0f;
 
 		if (vd->blend_mode == 0) {
 			add_count++;
-			if (vd->cast_shadow) {
+			if (vd->cast_shadow && vd->shadow_strength > 0.001f) {
 				r_has_shadow_volumes = true;
 			}
 			if (r_out_aabbs) {
@@ -790,7 +821,12 @@ VolumetricCloudsRD::CloudShadowParams VolumetricCloudsRD::get_shadow_params(cons
 		return CloudShadowParams();
 	}
 	Ref<VolumetricCloudBuffers> cb = p_render_buffers->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
-	if (cb.is_null() || !cb->shadow_params.active || !cb->shadow_params.shadow_map.is_valid()) {
+	if (cb.is_null()) {
+		return CloudShadowParams();
+	}
+	bool sky_ok = cb->shadow_params.active && cb->shadow_params.shadow_map.is_valid();
+	bool vol_ok = cb->shadow_params.vol_active && cb->shadow_params.vol_shadow_map.is_valid();
+	if (!sky_ok && !vol_ok) {
 		return CloudShadowParams();
 	}
 	return cb->shadow_params;
@@ -809,13 +845,17 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	const CloudData *cd = is_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
 	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
 	bool has_shadow_volumes = false;
-	int shadow_vol_count = (cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes) : 0;
-	bool need_ground_shadows = cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f && (has_sky_cloud || has_shadow_volumes);
+	LocalVector<AABB> vol_aabbs;
+	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs) : 0;
+	bool need_sky_shadows = has_sky_cloud && cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
 	bool need_god_rays = has_sky_cloud && cd != nullptr && (cd->god_rays_intensity > 0.001f || cd->god_rays_shadow_darkening > 0.001f) && cd->god_rays_density > 0.001f;
-	if (!cd || (!need_ground_shadows && !need_god_rays) || p_render_data->reflection_probe.is_valid()) {
+	bool need_vol_shadows = cd != nullptr && has_shadow_volumes && shadow_vol_count > 0 && vol_aabbs.size() > 0;
+	if (!cd || (!need_sky_shadows && !need_god_rays && !need_vol_shadows) || p_render_data->reflection_probe.is_valid()) {
 		if (cb.is_valid()) {
 			cb->shadow_params.active = false;
 			cb->shadow_params.inv_size = 0.0f;
+			cb->shadow_params.vol_active = false;
+			cb->shadow_params.vol_inv_size = 0.0f;
 		}
 		return;
 	}
@@ -826,9 +866,6 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb.instantiate();
 		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
 	}
-
-	int shadow_size = CLAMP(cd->shadow_map_size, 128, 2048);
-	cb->ensure_shadow_map(shadow_size);
 
 	// Resolve primary active directional light (Sun or Moon above horizon).
 	Vector3 sun_dir = Vector3(0.0f, 0.707f, 0.707f);
@@ -861,6 +898,8 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	if (sun_dir.y <= 0.01f) {
 		cb->shadow_params.active = false;
 		cb->shadow_params.inv_size = 0.0f;
+		cb->shadow_params.vol_active = false;
+		cb->shadow_params.vol_inv_size = 0.0f;
 		return;
 	}
 
@@ -942,16 +981,6 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	u.weather_map_world_size = MAX(cd->weather_map_world_size, 100.0f);
 	u.has_height_profile_1 = has_hp1 ? 1.0f : 0.0f;
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
-
-	// Center shadow map on camera XZ projected onto cloud_floor along sun_dir, snapped to texel grid.
-	float radius = MAX(cd->shadow_coverage_radius, 50.0f);
-	float texel_m = (2.0f * radius) / float(shadow_size);
-	Vector3 cam_pos = p_render_data->scene_data->cam_transform.origin;
-	float dy = MAX(sun_dir.y, 0.12f);
-	float t_cam_plane = (u.cloud_floor - cam_pos.y) / dy;
-	Vector2 raw_center(cam_pos.x + sun_dir.x * t_cam_plane, cam_pos.z + sun_dir.z * t_cam_plane);
-	Vector2 center_xz(Math::floor(raw_center.x / texel_m) * texel_m, Math::floor(raw_center.y / texel_m) * texel_m);
-
 	u.cloud_volume_count = shadow_vol_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;
 	u._pad_god_rays = 0.0f;
@@ -960,47 +989,143 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-	struct ShadowPushConstant {
-		float center_xz[2];
-		float radius;
-		float strength;
-		int32_t shadow_size;
-		float pad[3];
-	} sp = {
-		{ center_xz.x, center_xz.y },
-		radius,
-		need_ground_shadows ? CLAMP(cd->shadow_strength, 0.0f, 1.0f) : 1.0f,
-		shadow_size,
-		{ 0.0f, 0.0f, 0.0f }
-	};
-
-	rd->draw_command_begin_label("VolumetricCloud: Shadow Map");
-	RID sh = shadow_shader.version_get_shader(shadow_shader_version, 0);
-	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
-	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
-	RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, shape_rd }));
-	RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, detail_rd }));
-	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
-	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
-	RD::Uniform u7(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, volume_ssbo);
-
-	RD::ComputeListID cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, shadow_pipeline);
-	rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
-	rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
-	rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
-	rd->compute_list_end();
-	rd->draw_command_end_label();
-
-	cb->shadow_params.active = need_ground_shadows;
-	cb->shadow_params.shadow_map = cb->shadow_map;
-	cb->shadow_params.center_xz = center_xz;
-	cb->shadow_params.inv_size = 1.0f / (2.0f * radius);
-	cb->shadow_params.cloud_floor = u.cloud_floor;
-	cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
+	float dy = MAX(sun_dir.y, 0.12f);
 	cb->shadow_params.light_dir = sun_dir;
-	cb->shadow_params.pcf_filter = cd->shadow_pcf_filter;
+
+	// Pass A: Pure 2D high-altitude sky cloud shadow map (R16F).
+	if (need_sky_shadows || need_god_rays) {
+		int shadow_size = CLAMP(cd->shadow_map_size, 128, 2048);
+		cb->ensure_shadow_map(shadow_size);
+
+		float radius = MAX(cd->shadow_coverage_radius, 50.0f);
+		float texel_m = (2.0f * radius) / float(shadow_size);
+		Vector3 cam_pos = p_render_data->scene_data->cam_transform.origin;
+		float t_cam_plane = (u.cloud_floor - cam_pos.y) / dy;
+		Vector2 raw_center(cam_pos.x + sun_dir.x * t_cam_plane, cam_pos.z + sun_dir.z * t_cam_plane);
+		Vector2 center_xz(Math::floor(raw_center.x / texel_m) * texel_m, Math::floor(raw_center.y / texel_m) * texel_m);
+
+		struct ShadowPushConstant {
+			float center_xz[2];
+			float radius;
+			float strength;
+			int32_t shadow_size;
+			float pad[3];
+		} sp = {
+			{ center_xz.x, center_xz.y },
+			radius,
+			need_sky_shadows ? CLAMP(cd->shadow_strength, 0.0f, 1.0f) : 1.0f,
+			shadow_size,
+			{ 0.0f, 0.0f, 0.0f }
+		};
+
+		rd->draw_command_begin_label("VolumetricCloud: Sky 2D Shadow Map");
+		RID sh = shadow_shader.version_get_shader(shadow_shader_version, 0);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, weather_rd }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, detail_rd }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, hp1_rd }));
+		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, hp2_rd }));
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[0]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6), 0);
+		rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
+		rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+
+		cb->shadow_params.active = need_sky_shadows;
+		cb->shadow_params.shadow_map = cb->shadow_map;
+		cb->shadow_params.center_xz = center_xz;
+		cb->shadow_params.inv_size = 1.0f / (2.0f * radius);
+		cb->shadow_params.cloud_floor = u.cloud_floor;
+		cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
+		cb->shadow_params.pcf_filter = cd->shadow_pcf_filter;
+	} else {
+		cb->shadow_params.active = false;
+		cb->shadow_params.inv_size = 0.0f;
+	}
+
+	// Pass B: Dedicated 3D height-sliced shadow volume (256x256x16 R16F) for ground-level CloudVolume3D nodes.
+	// Auto-tightly-fitted oblique bounds prevent upward shadow projection, banding, and AABB cutoffs.
+	if (need_vol_shadows) {
+		cb->ensure_vol_shadow_map();
+
+		float vol_min_y = vol_aabbs[0].position.y;
+		float vol_max_y = vol_aabbs[0].position.y + vol_aabbs[0].size.y;
+		for (uint32_t i = 1; i < vol_aabbs.size(); i++) {
+			vol_min_y = MIN(vol_min_y, vol_aabbs[i].position.y);
+			vol_max_y = MAX(vol_max_y, vol_aabbs[i].position.y + vol_aabbs[i].size.y);
+		}
+		vol_max_y = MAX(vol_max_y, vol_min_y + 1.0f);
+
+		// Project all 8 corners of every shadow-casting CloudVolume3D AABB onto y = vol_min_y along (sun_dir.x, dy, sun_dir.z).
+		float min_rx = 1e20f, max_rx = -1e20f;
+		float min_rz = 1e20f, max_rz = -1e20f;
+		for (uint32_t i = 0; i < vol_aabbs.size(); i++) {
+			const AABB &ab = vol_aabbs[i];
+			for (int c = 0; c < 8; c++) {
+				Vector3 corner = ab.get_endpoint(c);
+				float t_ref = (vol_min_y - corner.y) / dy;
+				float rx = corner.x + sun_dir.x * t_ref;
+				float rz = corner.z + sun_dir.z * t_ref;
+				min_rx = MIN(min_rx, rx);
+				max_rx = MAX(max_rx, rx);
+				min_rz = MIN(min_rz, rz);
+				max_rz = MAX(max_rz, rz);
+			}
+		}
+
+		float vol_radius = MAX(0.5f * MAX(max_rx - min_rx, max_rz - min_rz) * 1.12f, 5.0f);
+		float vol_texel = (2.0f * vol_radius) / float(VolumetricCloudBuffers::VOL_SHADOW_SIZE);
+		Vector2 raw_vc(0.5f * (min_rx + max_rx), 0.5f * (min_rz + max_rz));
+		Vector2 vol_center_xz(Math::floor(raw_vc.x / vol_texel) * vol_texel, Math::floor(raw_vc.y / vol_texel) * vol_texel);
+
+		struct VolShadowPushConstant {
+			float center_xz[2];
+			float radius;
+			float vol_min_y;
+			float vol_max_y;
+			int32_t map_size;
+			int32_t map_slices;
+			float pad0;
+		} vp = {
+			{ vol_center_xz.x, vol_center_xz.y },
+			vol_radius,
+			vol_min_y,
+			vol_max_y,
+			VolumetricCloudBuffers::VOL_SHADOW_SIZE,
+			VolumetricCloudBuffers::VOL_SHADOW_SLICES,
+			0.0f
+		};
+
+		rd->draw_command_begin_label("CloudVolume3D: 3D Height-Sliced Shadow Map");
+		RID sh = shadow_shader.version_get_shader(shadow_shader_version, 1);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->vol_shadow_map);
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_repeat_sampler, shape_rd }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, volume_ssbo);
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[1]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3), 0);
+		rd->compute_list_set_push_constant(cl, &vp, sizeof(vp));
+		rd->compute_list_dispatch(cl, (VolumetricCloudBuffers::VOL_SHADOW_SIZE + 7) / 8, (VolumetricCloudBuffers::VOL_SHADOW_SIZE + 7) / 8, 1);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+
+		cb->shadow_params.vol_active = true;
+		cb->shadow_params.vol_shadow_map = cb->vol_shadow_map;
+		cb->shadow_params.vol_center_xz = vol_center_xz;
+		cb->shadow_params.vol_inv_size = 1.0f / (2.0f * vol_radius);
+		cb->shadow_params.vol_min_y = vol_min_y;
+		cb->shadow_params.vol_max_y = vol_max_y;
+	} else {
+		cb->shadow_params.vol_active = false;
+		cb->shadow_params.vol_inv_size = 0.0f;
+	}
 }
 
 bool VolumetricCloudsRD::update_reflection_cache(
