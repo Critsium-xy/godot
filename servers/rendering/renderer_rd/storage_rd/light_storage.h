@@ -844,6 +844,12 @@ public:
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	_FORCE_INLINE_ uint32_t get_omni_light_count() const { return omni_light_count; }
+	_FORCE_INLINE_ uint32_t get_spot_light_count() const { return spot_light_count; }
+	_FORCE_INLINE_ uint32_t get_area_light_count() const { return area_light_count; }
+	_FORCE_INLINE_ RID get_omni_light_instance_rid(uint32_t p_idx) const { return (p_idx < omni_light_count && omni_light_sort[p_idx].light_instance) ? omni_light_sort[p_idx].light_instance->self : RID(); }
+	_FORCE_INLINE_ RID get_spot_light_instance_rid(uint32_t p_idx) const { return (p_idx < spot_light_count && spot_light_sort[p_idx].light_instance) ? spot_light_sort[p_idx].light_instance->self : RID(); }
+	_FORCE_INLINE_ RID get_area_light_instance_rid(uint32_t p_idx) const { return (p_idx < area_light_count && area_light_sort[p_idx].light_instance) ? area_light_sort[p_idx].light_instance->self : RID(); }
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {

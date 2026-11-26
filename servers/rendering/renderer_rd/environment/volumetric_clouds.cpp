@@ -312,6 +312,10 @@ void VolumetricCloudsRD::init() {
 	ss_clamp.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
 	linear_clamp_sampler = rd->sampler_create(ss_clamp);
 
+	RD::SamplerState ss_clamp_mip = ss_clamp;
+	ss_clamp_mip.max_lod = 1e20f;
+	linear_clamp_mip_sampler = rd->sampler_create(ss_clamp_mip);
+
 	initialized = true;
 }
 
@@ -347,6 +351,7 @@ void VolumetricCloudsRD::cleanup() {
 		free_if(volume_ssbo);
 		free_if(linear_repeat_sampler);
 		free_if(linear_clamp_sampler);
+		free_if(linear_clamp_mip_sampler);
 		free_if(default_shape_3d);
 		free_if(default_detail_3d);
 		free_if(default_weather_2d);
@@ -2062,7 +2067,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	RID dir_light_buf = (light_storage != nullptr) ? light_storage->get_directional_light_buffer() : RID();
 	bool use_hwrt_shadows = false;
 #ifdef RAYTRACING_ENABLED
-	if (receive_shadows_global && rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->enabled && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && light_storage != nullptr && p_render_data->directional_light_count > 0 && dir_light_buf.is_valid()) {
+	if (receive_shadows_global && rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->enabled && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && light_storage != nullptr && dir_light_buf.is_valid()) {
 		use_hwrt_shadows = true;
 	}
 #endif
@@ -2075,6 +2080,161 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		u.rt_shadow_flags = (p_rt_shadows->colored_translucent ? 1u : 0u) | (CLAMP(p_rt_shadows->max_translucent_bounces, 1u, 32u) << 8u);
 	}
 	_store_transform(cam_xform.affine_inverse(), u.inv_cam_transform);
+
+	// Select top Omni (<=16), Spot (<=8), and Area (<=8) LightStorage SSBO indices overlapping visible LocalVolume3Ds.
+	uint32_t local_omni_count = 0;
+	uint32_t local_spot_count = 0;
+	uint32_t local_area_count = 0;
+	if (light_storage != nullptr && vol_aabbs.size() > 0) {
+		auto overlaps_volumes = [&](const Vector3 &p_pos, float p_radius) -> bool {
+			Vector3 rvec(p_radius, p_radius, p_radius);
+			AABB laabb(p_pos - rvec, rvec * 2.0f);
+			for (uint32_t vi = 0; vi < vol_aabbs.size(); vi++) {
+				if (vol_aabbs[vi].intersects(laabb)) {
+					return true;
+				}
+			}
+			return false;
+		};
+
+		float omni_scores[16] = {};
+		uint32_t total_omni = light_storage->get_omni_light_count();
+		for (uint32_t idx = 0; idx < total_omni; idx++) {
+			RID li = light_storage->get_omni_light_instance_rid(idx);
+			if (!li.is_valid() || !light_storage->owns_light_instance(li)) {
+				continue;
+			}
+			RID base = light_storage->light_instance_get_base_light(li);
+			if (!base.is_valid() || light_storage->light_is_negative(base)) {
+				continue;
+			}
+			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+			if (e <= 0.001f || range <= 0.05f) {
+				continue;
+			}
+			Vector3 pos = light_storage->light_instance_get_base_transform(li).origin;
+			if (!overlaps_volumes(pos, range)) {
+				continue;
+			}
+			float sc_val = (e * range) / MAX(pos.distance_to(light_cam_pos), 1.0f);
+			if (local_omni_count < 16) {
+				u.local_omni_indices[local_omni_count] = idx;
+				omni_scores[local_omni_count] = sc_val;
+				local_omni_count++;
+			} else {
+				uint32_t worst = 0;
+				for (uint32_t k = 1; k < 16; k++) {
+					if (omni_scores[k] < omni_scores[worst]) {
+						worst = k;
+					}
+				}
+				if (sc_val > omni_scores[worst]) {
+					u.local_omni_indices[worst] = idx;
+					omni_scores[worst] = sc_val;
+				}
+			}
+		}
+
+		float spot_scores[8] = {};
+		uint32_t total_spot = light_storage->get_spot_light_count();
+		for (uint32_t idx = 0; idx < total_spot; idx++) {
+			RID li = light_storage->get_spot_light_instance_rid(idx);
+			if (!li.is_valid() || !light_storage->owns_light_instance(li)) {
+				continue;
+			}
+			RID base = light_storage->light_instance_get_base_light(li);
+			if (!base.is_valid() || light_storage->light_is_negative(base)) {
+				continue;
+			}
+			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+			if (e <= 0.001f || range <= 0.05f) {
+				continue;
+			}
+			Vector3 pos = light_storage->light_instance_get_base_transform(li).origin;
+			if (!overlaps_volumes(pos, range)) {
+				continue;
+			}
+			float sc_val = (e * range) / MAX(pos.distance_to(light_cam_pos), 1.0f);
+			if (local_spot_count < 8) {
+				u.local_spot_indices[local_spot_count] = idx;
+				spot_scores[local_spot_count] = sc_val;
+				local_spot_count++;
+			} else {
+				uint32_t worst = 0;
+				for (uint32_t k = 1; k < 8; k++) {
+					if (spot_scores[k] < spot_scores[worst]) {
+						worst = k;
+					}
+				}
+				if (sc_val > spot_scores[worst]) {
+					u.local_spot_indices[worst] = idx;
+					spot_scores[worst] = sc_val;
+				}
+			}
+		}
+
+		float area_scores[8] = {};
+		uint32_t total_area = light_storage->get_area_light_count();
+		for (uint32_t idx = 0; idx < total_area; idx++) {
+			RID li = light_storage->get_area_light_instance_rid(idx);
+			if (!li.is_valid() || !light_storage->owns_light_instance(li)) {
+				continue;
+			}
+			RID base = light_storage->light_instance_get_base_light(li);
+			if (!base.is_valid() || light_storage->light_is_negative(base)) {
+				continue;
+			}
+			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+			Vector2 area_sz = light_storage->light_area_get_size(base);
+			float eff_radius = range + area_sz.length() * 0.5f;
+			if (e <= 0.001f || eff_radius <= 0.05f) {
+				continue;
+			}
+			Vector3 pos = light_storage->light_instance_get_base_transform(li).origin;
+			if (!overlaps_volumes(pos, eff_radius)) {
+				continue;
+			}
+			float sc_val = (e * eff_radius) / MAX(pos.distance_to(light_cam_pos), 1.0f);
+			if (local_area_count < 8) {
+				u.local_area_indices[local_area_count] = idx;
+				area_scores[local_area_count] = sc_val;
+				local_area_count++;
+			} else {
+				uint32_t worst = 0;
+				for (uint32_t k = 1; k < 8; k++) {
+					if (area_scores[k] < area_scores[worst]) {
+						worst = k;
+					}
+				}
+				if (sc_val > area_scores[worst]) {
+					u.local_area_indices[worst] = idx;
+					area_scores[worst] = sc_val;
+				}
+			}
+		}
+	}
+
+	RID shadow_atlas_rd = default_white_rd;
+	bool has_shadow_atlas = false;
+	if (light_storage != nullptr && p_render_data->shadow_atlas.is_valid() && light_storage->owns_shadow_atlas(p_render_data->shadow_atlas)) {
+		RID sa_tex = light_storage->shadow_atlas_get_texture(p_render_data->shadow_atlas);
+		if (sa_tex.is_valid()) {
+			shadow_atlas_rd = sa_tex;
+			has_shadow_atlas = true;
+		}
+	}
+	RID omni_light_buf = (light_storage != nullptr && light_storage->get_omni_light_buffer().is_valid()) ? light_storage->get_omni_light_buffer() : volume_ssbo;
+	RID spot_light_buf = (light_storage != nullptr && light_storage->get_spot_light_buffer().is_valid()) ? light_storage->get_spot_light_buffer() : volume_ssbo;
+	RID area_light_buf = (light_storage != nullptr && light_storage->get_area_light_buffer().is_valid()) ? light_storage->get_area_light_buffer() : volume_ssbo;
+	RID area_atlas_rd = (tex_storage != nullptr && tex_storage->area_light_atlas_get_texture().is_valid()) ? tex_storage->area_light_atlas_get_texture() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+
+	u.local_light_counts[0] = (light_storage != nullptr && light_storage->get_omni_light_buffer().is_valid()) ? local_omni_count : 0;
+	u.local_light_counts[1] = (light_storage != nullptr && light_storage->get_spot_light_buffer().is_valid()) ? local_spot_count : 0;
+	u.local_light_counts[2] = (light_storage != nullptr && light_storage->get_area_light_buffer().is_valid()) ? local_area_count : 0;
+	u.local_light_counts[3] = (has_shadow_atlas ? 1u : 0u) | (receive_shadows_global ? 2u : 0u);
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
@@ -2241,10 +2401,16 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::Uniform u14(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids);
 			RD::Uniform u15(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, dir_shadow_rd }));
 			RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, dir_light_buf.is_valid() ? dir_light_buf : ubo);
+			RD::Uniform u17(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ linear_clamp_sampler, shadow_atlas_rd }));
+			RD::Uniform u18(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, omni_light_buf);
+			RD::Uniform u19(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, spot_light_buf);
+			RD::Uniform u20(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, area_light_buf);
+			RD::Uniform u21(RD::UNIFORM_TYPE_TEXTURE, 21, area_atlas_rd);
+			RD::Uniform u22(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_mip_sampler);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16), 0);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, u20, u21, u22), 0);
 			if (rm_variant == 1 && rt_scene_set.is_valid()) {
 				rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
 			}

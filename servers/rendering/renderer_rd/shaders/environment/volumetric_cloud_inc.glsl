@@ -110,6 +110,11 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	uint directional_light_count;
 
 	mat4 inv_cam_transform; // world-to-view (cam_transform.affine_inverse())
+
+	uvec4 local_light_counts; // x = omni (<=16), y = spot (<=8), z = area (<=8), w = shadow_flags (bit0 = shadow_atlas_valid, bit1 = receive_shadows)
+	uvec4 local_omni_indices[4];
+	uvec4 local_spot_indices[2];
+	uvec4 local_area_indices[2];
 }
 vc;
 

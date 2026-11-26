@@ -9,6 +9,7 @@
 #include "../effects/hwrt_scene_inc.glsl"
 #endif
 
+#include "../area_lights_inc.glsl"
 #include "../light_data_inc.glsl"
 #include "volumetric_cloud_inc.glsl"
 
@@ -36,6 +37,21 @@ layout(set = 0, binding = 16, std140) uniform DirectionalLights {
 	DirectionalLightData data[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
 }
 directional_lights;
+layout(set = 0, binding = 17) uniform sampler2D shadow_atlas;
+layout(set = 0, binding = 18, std430) restrict readonly buffer OmniLights {
+	LightData data[];
+}
+omni_lights;
+layout(set = 0, binding = 19, std430) restrict readonly buffer SpotLights {
+	LightData data[];
+}
+spot_lights;
+layout(set = 0, binding = 20, std430) restrict readonly buffer AreaLights {
+	LightData data[];
+}
+area_lights;
+layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
+layout(set = 0, binding = 22) uniform sampler area_light_sampler;
 
 vec4 vc_sample_custom_ad(int slot, vec3 uvw) {
 	if (slot == 0) {
@@ -230,14 +246,17 @@ float vc_get_dir_shadow_opacity(float shadow_opacity, uint rt_shadow_index) {
 }
 
 #ifdef ENABLE_RT_SHADOWS
-vec3 vc_trace_rt_shadow(vec3 origin, vec3 dir, bool allow_colored, uint max_bounces) {
+vec3 vc_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored, uint max_bounces) {
+	if (t_max <= 0.002) {
+		return vec3(1.0);
+	}
 	vec3 transmittance = vec3(1.0);
 	uint translucent_hits = 0u;
 	uint cull_mask = allow_colored ? HWRT_MASK_ALL_SHADOW : HWRT_MASK_OPAQUE_SHADOW;
 	uint ray_flags = allow_colored ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, hwrt_tlas, ray_flags, cull_mask, origin, 0.002, dir, 1e6);
+	rayQueryInitializeEXT(rq, hwrt_tlas, ray_flags, cull_mask, origin, 0.002, dir, t_max);
 
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -504,16 +523,19 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float powder = 1.0 - exp(-od_light * 2.0 * vc.light_absorption);
 		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
 
+		vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
+		bool can_recv_shadow = vs.receive_shadow > 0.001 && bool(vc.local_light_counts.w & 2u);
+		bool has_shadow_atlas = bool(vc.local_light_counts.w & 1u);
+
 		vec3 sun_geo_shadow = vec3(1.0);
 		vec3 sec_geo_shadow = vec3(1.0);
 		if (vs.receive_shadow > 0.001 && (primary_dl_idx >= 0 || secondary_dl_idx >= 0)) {
-			vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
 			if (primary_dl_idx >= 0) {
 				vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
 				if (directional_lights.data[primary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
 					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[primary_dl_idx].shadow_opacity, directional_lights.data[primary_dl_idx].rt_shadow_index);
-					vec3 rt_vis = vc_trace_rt_shadow(pos, sun_dir, rt_allow_colored, rt_max_bounces);
+					vec3 rt_vis = vc_trace_rt_shadow(pos, sun_dir, 1e6, rt_allow_colored, rt_max_bounces);
 					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
 				} else
 #endif
@@ -527,7 +549,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 #ifdef ENABLE_RT_SHADOWS
 				if (directional_lights.data[secondary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
 					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[secondary_dl_idx].shadow_opacity, directional_lights.data[secondary_dl_idx].rt_shadow_index);
-					vec3 rt_vis = vc_trace_rt_shadow(pos, sec_dir, rt_allow_colored, rt_max_bounces);
+					vec3 rt_vis = vc_trace_rt_shadow(pos, sec_dir, 1e6, rt_allow_colored, rt_max_bounces);
 					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
 				} else
 #endif
@@ -546,22 +568,184 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			direct_lit += sec_col * sec_geo_shadow * (sec_trans * sec_phase * 2.0);
 		}
 
-		// Local OmniLight3D illumination (exact Godot Forward+ / VolumetricFog attenuation + 1-tap midpoint transmittance).
-		int p_count = min(vc.point_light_count, 16);
-		for (int p = 0; p < p_count; ++p) {
-			vec4 pr = vc.point_light_pos_range[p];
-			vec3 to_l = pr.xyz - pos;
-			float d2 = dot(to_l, to_l);
-			float r = max(pr.w, 0.5);
-			if (d2 < r * r) {
-				float d = sqrt(max(d2, 1e-4));
-				float att = vc_omni_attenuation(d, 1.0 / r, vc.point_light_color_energy[p].w);
-				float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l * 0.45);
-				float p_od = mid_d * d * vc.light_absorption * 0.55;
-				float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
-				float p_cos = dot(rd, to_l / d);
-				float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
-				direct_lit += vc.point_light_color_energy[p].rgb * (att * p_trans * p_phase * 4.0 * VC_PI);
+		// Local OmniLight3D illumination + Shadow Atlas (Dual-Paraboloid) / HWRT RT shadows.
+		uint o_count = min(vc.local_light_counts.x, 16u);
+		for (uint oi = 0u; oi < o_count; ++oi) {
+			uint lidx = vc.local_omni_indices[oi >> 2u][oi & 3u];
+			vec3 light_rel = omni_lights.data[lidx].position - view_pos;
+			float d = length(light_rel);
+			float inv_r = omni_lights.data[lidx].inv_radius;
+			if (d * inv_r < 1.0 && d > 1e-4) {
+				float att = vc_omni_attenuation(d, inv_r, omni_lights.data[lidx].attenuation);
+				if (att > 1e-4) {
+					vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
+					float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
+					float p_od = mid_d * d * vc.light_absorption * 0.55;
+					float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
+					float p_cos = dot(rd, to_l_world / d);
+					float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
+
+					vec3 l_shadow = vec3(1.0);
+					if (can_recv_shadow) {
+						float l_op = vc_get_dir_shadow_opacity(omni_lights.data[lidx].shadow_opacity, omni_lights.data[lidx].rt_shadow_index);
+						if (l_op > 0.001) {
+							vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+							if (omni_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
+							} else
+#endif
+							if (has_shadow_atlas && omni_lights.data[lidx].shadow_opacity > 0.001) {
+								vec4 uv_rect = omni_lights.data[lidx].atlas_rect;
+								vec2 flip_offset = omni_lights.data[lidx].direction.xy;
+								vec3 local_vert = (omni_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0)).xyz;
+								float shadow_len = length(local_vert);
+								vec3 shadow_sample = local_vert / max(shadow_len, 1e-6);
+								if (shadow_sample.z >= 0.0) {
+									uv_rect.xy += flip_offset;
+								}
+								shadow_sample.z = 1.0 + abs(shadow_sample.z);
+								vec3 spos = vec3(shadow_sample.xy / shadow_sample.z, shadow_len - omni_lights.data[lidx].shadow_bias);
+								spos.z = 1.0 - spos.z * inv_r;
+								spos.xy = uv_rect.xy + (spos.xy * 0.5 + 0.5) * uv_rect.zw;
+								float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
+								float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_r, 1e-5) * 10.0);
+								s_vis = vec3(mix(1.0 - omni_lights.data[lidx].shadow_opacity, 1.0, s));
+							}
+							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
+						}
+					}
+					direct_lit += max(omni_lights.data[lidx].color, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+				}
+			}
+		}
+
+		// Local SpotLight3D illumination + Shadow Atlas (Perspective) / HWRT RT shadows.
+		uint s_count = min(vc.local_light_counts.y, 8u);
+		for (uint si = 0u; si < s_count; ++si) {
+			uint lidx = vc.local_spot_indices[si >> 2u][si & 3u];
+			vec3 light_rel = spot_lights.data[lidx].position - view_pos;
+			float d = length(light_rel);
+			float inv_r = spot_lights.data[lidx].inv_radius;
+			if (d * inv_r < 1.0 && d > 1e-4) {
+				float att = vc_omni_attenuation(d, inv_r, spot_lights.data[lidx].attenuation);
+				vec3 spot_dir = spot_lights.data[lidx].direction;
+				float cone_angle = spot_lights.data[lidx].cone_angle;
+				float scos = max(dot(-light_rel / d, spot_dir), cone_angle);
+				float spot_rim = max(0.0001, (1.0 - scos) / max(1.0 - cone_angle, 1e-5));
+				att *= 1.0 - pow(spot_rim, spot_lights.data[lidx].cone_attenuation);
+				if (att > 1e-4) {
+					vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
+					float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
+					float p_od = mid_d * d * vc.light_absorption * 0.55;
+					float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
+					float p_cos = dot(rd, to_l_world / d);
+					float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
+
+					vec3 l_shadow = vec3(1.0);
+					if (can_recv_shadow) {
+						float l_op = vc_get_dir_shadow_opacity(spot_lights.data[lidx].shadow_opacity, spot_lights.data[lidx].rt_shadow_index);
+						if (l_op > 0.001) {
+							vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+							if (spot_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
+							} else
+#endif
+							if (has_shadow_atlas && spot_lights.data[lidx].shadow_opacity > 0.001) {
+								vec4 splane = spot_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0);
+								splane.z -= spot_lights.data[lidx].shadow_bias;
+								float safe_w = abs(splane.w) > 1e-6 ? splane.w : (splane.w >= 0.0 ? 1e-6 : -1e-6);
+								splane /= safe_w;
+								vec3 spos = vec3(splane.xy * spot_lights.data[lidx].atlas_rect.zw + spot_lights.data[lidx].atlas_rect.xy, splane.z);
+								float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
+								float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_r, 1e-5) * 10.0);
+								s_vis = vec3(mix(1.0 - spot_lights.data[lidx].shadow_opacity, 1.0, s));
+							}
+							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
+						}
+					}
+					direct_lit += max(spot_lights.data[lidx].color, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+				}
+			}
+		}
+
+		// Local AreaLight3D illumination (LTC polygon + area texture) + Shadow Atlas (Dual-Paraboloid) / HWRT RT shadows.
+		uint a_count = min(vc.local_light_counts.z, 8u);
+		for (uint ai = 0u; ai < a_count; ++ai) {
+			uint lidx = vc.local_area_indices[ai >> 2u][ai & 3u];
+			vec3 area_width = area_lights.data[lidx].area_width;
+			vec3 area_height = area_lights.data[lidx].area_height;
+			vec3 area_dir = area_lights.data[lidx].direction;
+			if (dot(area_width, area_width) > 1e-4 && dot(area_height, area_height) > 1e-4) {
+				float a_len = length(area_width);
+				float b_len = length(area_height);
+				vec3 a_norm = area_width / a_len;
+				vec3 b_norm = area_height / b_len;
+				vec3 light_center = area_lights.data[lidx].position;
+				vec3 l_to_v = view_pos - light_center;
+				vec3 pos_local = vec3(dot(l_to_v, a_norm), dot(l_to_v, b_norm), dot(l_to_v, -area_dir));
+				vec3 closest_local = vec3(clamp(pos_local.x, -a_len * 0.5, a_len * 0.5), clamp(pos_local.y, -b_len * 0.5, b_len * 0.5), 0.0);
+				vec3 closest_pt = light_center + closest_local.x * a_norm + closest_local.y * b_norm;
+				vec3 light_rel = closest_pt - view_pos;
+				float d_raw = length(light_rel);
+				vec3 light_vec = (d_raw > 1e-4) ? (light_rel / d_raw) : area_dir;
+				float d = max(d_raw, 1.0);
+				float inv_center_range = area_lights.data[lidx].cone_attenuation;
+				if (d * inv_center_range < 1.0) {
+					float att = vc_omni_attenuation(d, area_lights.data[lidx].inv_radius, area_lights.data[lidx].attenuation - 1.0);
+					vec3 h_w = area_width * 0.5;
+					vec3 h_h = area_height * 0.5;
+					vec3 light_points[4];
+					light_points[0] = light_center - h_w - h_h - view_pos;
+					light_points[1] = light_center + h_w - h_h - view_pos;
+					light_points[2] = light_center + h_w + h_h - view_pos;
+					light_points[3] = light_center - h_w + h_h - view_pos;
+					float cutoff = smoothstep(0.0, 0.1, dot(area_dir, l_to_v));
+					float ltc_diff = 0.0;
+					vec3 tex_col = vec3(1.0);
+					ltc_evaluate_diff(light_vec, light_points, area_lights.data[lidx].projector_rect, area_lights.data[lidx].cone_angle, area_light_atlas, area_light_sampler, ltc_diff, tex_col);
+					att *= ltc_diff * cutoff;
+					if (att > 1e-4) {
+						vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
+						float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
+						float p_od = mid_d * d_raw * vc.light_absorption * 0.55;
+						float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
+						float p_cos = dot(rd, mat3(vc.cam_transform) * light_vec);
+						float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
+
+						vec3 l_shadow = vec3(1.0);
+						if (can_recv_shadow) {
+							float l_op = vc_get_dir_shadow_opacity(area_lights.data[lidx].shadow_opacity, area_lights.data[lidx].rt_shadow_index);
+							if (l_op > 0.001) {
+								vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+								if (area_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+									vec3 rt_vis = (d_raw > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d_raw, d_raw - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
+									s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
+								} else
+#endif
+								if (has_shadow_atlas && area_lights.data[lidx].shadow_opacity > 0.001) {
+									vec4 uv_rect = area_lights.data[lidx].atlas_rect;
+									vec3 local_vert = (area_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0)).xyz;
+									float shadow_len = length(local_vert);
+									vec3 shadow_sample = local_vert / max(shadow_len, 1e-6);
+									shadow_sample.z = 1.0 + abs(shadow_sample.z);
+									vec3 spos = vec3(shadow_sample.xy / shadow_sample.z, shadow_len - area_lights.data[lidx].shadow_bias);
+									spos.z = 1.0 - spos.z * inv_center_range;
+									spos.xy = uv_rect.xy + (spos.xy * 0.5 + 0.5) * uv_rect.zw;
+									float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
+									float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_center_range, 1e-5) * 10.0);
+									s_vis = vec3(mix(1.0 - area_lights.data[lidx].shadow_opacity, 1.0, s));
+								}
+								l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
+							}
+						}
+						direct_lit += max(area_lights.data[lidx].color * tex_col, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+					}
+				}
 			}
 		}
 

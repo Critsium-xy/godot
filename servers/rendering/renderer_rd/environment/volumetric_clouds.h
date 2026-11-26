@@ -358,6 +358,11 @@ private:
 		uint32_t directional_light_count;
 
 		float inv_cam_transform[16];
+
+		uint32_t local_light_counts[4]; // x = omni (<=16), y = spot (<=8), z = area (<=8), w = shadow_flags (bit0 = shadow_atlas_valid, bit1 = receive_shadows)
+		uint32_t local_omni_indices[16];
+		uint32_t local_spot_indices[8];
+		uint32_t local_area_indices[8];
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
@@ -398,6 +403,7 @@ private:
 	RID volume_ssbo;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
+	RID linear_clamp_mip_sampler;
 
 	// Lazy procedural noise textures (generated once on first cloud render).
 	RID default_shape_3d;
