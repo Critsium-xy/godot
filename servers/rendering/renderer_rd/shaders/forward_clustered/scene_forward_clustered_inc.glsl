@@ -516,7 +516,8 @@ layout(set = 1, binding = 44) uniform texture2D rt_reflection_transparent_depth_
 layout(set = 1, binding = 45) uniform texture2D cloud_shadow_map;
 
 float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
-	if (implementation_data.cloud_shadow_bounds.z <= 0.0) {
+	float raw_inv_size = implementation_data.cloud_shadow_bounds.z;
+	if (raw_inv_size == 0.0) {
 		return 1.0;
 	}
 	if (dot(world_light_dir, implementation_data.cloud_shadow_light_dir_ceiling.xyz) < 0.92) {
@@ -530,11 +531,22 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 	float dy = max(implementation_data.cloud_shadow_light_dir_ceiling.y, 0.12);
 	float t_plane = (cloud_floor - world_pos.y) / dy;
 	vec2 hit_xz = world_pos.xz + implementation_data.cloud_shadow_light_dir_ceiling.xz * t_plane;
-	vec2 uv = (hit_xz - implementation_data.cloud_shadow_bounds.xy) * implementation_data.cloud_shadow_bounds.z + 0.5;
+	bool use_pcf = raw_inv_size < 0.0;
+	float inv_size = abs(raw_inv_size);
+	vec2 uv = (hit_xz - implementation_data.cloud_shadow_bounds.xy) * inv_size + 0.5;
 	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
 		return 1.0;
 	}
-	float s = textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
+	float s;
+	if (use_pcf) {
+		vec2 ofs = vec2(0.85) / vec2(textureSize(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), 0));
+		s = 0.25 * (textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-ofs.x, -ofs.y), 0.0).r +
+						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(ofs.x, -ofs.y), 0.0).r +
+						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(-ofs.x, ofs.y), 0.0).r +
+						   textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv + vec2(ofs.x, ofs.y), 0.0).r);
+	} else {
+		s = textureLod(sampler2D(cloud_shadow_map, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
+	}
 	float alt_fade = smoothstep(cloud_floor, cloud_ceiling, world_pos.y);
 	return mix(s, 1.0, alt_fade);
 }

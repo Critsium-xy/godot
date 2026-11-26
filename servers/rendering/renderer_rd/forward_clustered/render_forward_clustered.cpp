@@ -926,7 +926,8 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			if (cs.active) {
 				scene_state.ubo.cloud_shadow_bounds[0] = cs.center_xz.x;
 				scene_state.ubo.cloud_shadow_bounds[1] = cs.center_xz.y;
-				scene_state.ubo.cloud_shadow_bounds[2] = cs.inv_size;
+				// Encode PCF toggle in the sign of inv_size (negative = PCF enabled, positive = single-tap, 0 = disabled).
+				scene_state.ubo.cloud_shadow_bounds[2] = cs.pcf_filter ? -cs.inv_size : cs.inv_size;
 				scene_state.ubo.cloud_shadow_bounds[3] = cs.cloud_floor;
 				scene_state.ubo.cloud_shadow_light_dir_ceiling[0] = cs.light_dir.x;
 				scene_state.ubo.cloud_shadow_light_dir_ceiling[1] = cs.light_dir.y;

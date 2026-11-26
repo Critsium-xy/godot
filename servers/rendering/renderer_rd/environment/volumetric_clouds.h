@@ -98,6 +98,7 @@ public:
 		int shadow_map_size = 512;
 		float shadow_coverage_radius = 16000.0f;
 		float shadow_strength = 0.85f;
+		bool shadow_pcf_filter = true;
 		float god_rays_intensity = 0.35f;
 		float god_rays_density = 0.40f;
 		float god_rays_max_distance = 16000.0f;
@@ -159,6 +160,7 @@ public:
 		float cloud_floor = 1500.0f;
 		float cloud_ceiling = 7500.0f;
 		Vector3 light_dir = Vector3(0.0f, 1.0f, 0.0f);
+		bool pcf_filter = true;
 	};
 
 	class VolumetricCloudBuffers : public RenderBufferCustomDataRD {

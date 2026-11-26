@@ -526,6 +526,7 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	ri("shadow_map_size", cd->shadow_map_size);
 	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
 	rf("shadow_strength", cd->shadow_strength);
+	rb("shadow_pcf_filter", cd->shadow_pcf_filter);
 	rf("god_rays_intensity", cd->god_rays_intensity);
 	rf("god_rays_density", cd->god_rays_density);
 	rf("god_rays_max_distance", cd->god_rays_max_distance);
@@ -931,7 +932,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	u.has_height_profile_2 = has_hp2 ? 1.0f : 0.0f;
 
 	// Center shadow map on camera XZ projected onto cloud_floor along sun_dir, snapped to texel grid.
-	float radius = MAX(cd->shadow_coverage_radius, 500.0f);
+	float radius = MAX(cd->shadow_coverage_radius, 50.0f);
 	float texel_m = (2.0f * radius) / float(shadow_size);
 	Vector3 cam_pos = p_render_data->scene_data->cam_transform.origin;
 	float dy = MAX(sun_dir.y, 0.12f);
@@ -987,6 +988,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	cb->shadow_params.cloud_floor = u.cloud_floor;
 	cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
 	cb->shadow_params.light_dir = sun_dir;
+	cb->shadow_params.pcf_filter = cd->shadow_pcf_filter;
 }
 
 bool VolumetricCloudsRD::update_reflection_cache(
