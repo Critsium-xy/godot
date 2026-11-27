@@ -499,11 +499,11 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 		context->constants.motionVectors3D = sl::Boolean::eFalse;
 		context->constants.motionVectorsDilated = sl::Boolean::eFalse;
 		context->constants.motionVectorsJittered = sl::Boolean::eFalse;
-		// Godot applies taa_jitter after the Y-flip correction, shifting rasterized geometry by
-		// (+jitter.x, +jitter.y) in Y-down screen pixels (the sign convention FSR2 expects).
-		// NVIDIA Streamline defines jitterOffset as the sample offset relative to pixel center
-		// (opposite sign of geometry shift), so both axes must be negated.
-		context->constants.jitterOffset = sl::float2(-p_params.jitter.x, -p_params.jitter.y);
+		// Passed through unflipped. Godot applies the jitter after the Y-flip correction, so
+		// taa_jitter is already in the same Y-down space DLSS expects; negating Y here was
+		// measured to misalign the reconstruction by roughly half a pixel. Note this differs
+		// from MetalFX, which does need the flip because Metal's origin is bottom-left.
+		context->constants.jitterOffset = sl::float2(p_params.jitter.x, p_params.jitter.y);
 		context->constants.mvecScale = sl::float2(1.0f, 1.0f);
 		context->constants.orthographicProjection = p_params.cam_projection.is_orthogonal() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		context->constants.reset = (p_params.reset_accumulation || context->first_frame || mode_switched) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
