@@ -2977,7 +2977,9 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			RendererRD::DLSSContext::Parameters params;
 			params.context = rb_data->get_dlss_context();
 			params.internal_size = rb->get_internal_size();
-			params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+			// Modern DLSS (Preset K transformer) is already sharp and NVIDIA deprecates extra sharpening;
+			// Godot's default fsr_sharpness (0.2) otherwise maps to 0.90 NIS sharpening and amplifies edge/distant shimmer.
+			params.sharpness = 0.0f;
 			params.exposure_scale = p_render_data->camera_attributes.is_valid()
 					? RSG::camera_attributes->camera_attributes_get_exposure_multiplier(p_render_data->camera_attributes)
 					: 1.0f;

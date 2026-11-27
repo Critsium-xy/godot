@@ -2770,8 +2770,9 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 			camera_jitter_array.resize(p_jitter_phase_count);
 
 			for (uint32_t i = current_jitter_count; i < p_jitter_phase_count; i++) {
-				camera_jitter_array[i].x = get_halton_value(i, 2);
-				camera_jitter_array[i].y = get_halton_value(i, 3);
+				// Halton sequence is 1-indexed; index 0 would evaluate to (-1, -1), snapping to a pixel corner.
+				camera_jitter_array[i].x = get_halton_value(i + 1, 2);
+				camera_jitter_array[i].y = get_halton_value(i + 1, 3);
 			}
 		}
 
