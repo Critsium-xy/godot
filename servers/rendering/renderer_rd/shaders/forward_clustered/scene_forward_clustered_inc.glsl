@@ -306,7 +306,7 @@ layout(set = 0, binding = 14, std140) uniform HDDAGI {
 	float reflection_bias;
 
 	ivec3 probe_axis_size;
-	float esm_strength;
+	uint pad;
 
 	uvec4 pad3;
 
@@ -347,7 +347,7 @@ struct ImplementationData {
 	mat4 sdf_to_bounds;
 
 	ivec3 sdf_offset;
-	uint pad2;
+	uint sdf_capture_axis;
 
 	ivec3 sdf_size;
 	bool gi_upscale_for_msaa;
@@ -439,8 +439,8 @@ layout(set = 1, binding = 12 + 11) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_A
 #ifdef MODE_RENDER_SDF
 
 layout(r16ui, set = 1, binding = 24) uniform restrict writeonly uimage3D albedo_volume_grid;
-layout(r32ui, set = 1, binding = 25) uniform restrict writeonly uimage3D emission_grid;
-layout(r32ui, set = 1, binding = 26) uniform restrict writeonly uimage3D emission_aniso_grid;
+layout(r32ui, set = 1, binding = 25) uniform restrict uimage3D emission_grid;
+layout(r32ui, set = 1, binding = 26) uniform restrict uimage3D emission_aniso_grid;
 layout(r32ui, set = 1, binding = 27) uniform restrict uimage3D geom_normal_bits;
 
 //still need to be present for shaders that use it, so remap them to something
@@ -458,7 +458,7 @@ layout(set = 1, binding = 26) uniform texture2DArray normal_roughness_buffer;
 layout(set = 1, binding = 27) uniform texture2DArray ao_buffer;
 layout(set = 1, binding = 28) uniform texture2DArray ambient_buffer;
 layout(set = 1, binding = 29) uniform texture2DArray reflection_buffer;
-layout(set = 1, binding = 39) uniform texture2DArray ambient_reflection_blend_buffer;
+layout(set = 1, binding = 40) uniform texture2DArray ambient_reflection_blend_buffer;
 #define multiviewSampler sampler2DArray
 #else // USE_MULTIVIEW
 layout(set = 1, binding = 24) uniform texture2D depth_buffer;
@@ -467,7 +467,7 @@ layout(set = 1, binding = 26) uniform texture2D normal_roughness_buffer;
 layout(set = 1, binding = 27) uniform texture2D ao_buffer;
 layout(set = 1, binding = 28) uniform texture2D ambient_buffer;
 layout(set = 1, binding = 29) uniform texture2D reflection_buffer;
-layout(set = 1, binding = 39) uniform texture2D ambient_reflection_blend_buffer;
+layout(set = 1, binding = 40) uniform texture2D ambient_reflection_blend_buffer;
 #define multiviewSampler sampler2D
 #endif
 layout(set = 1, binding = 30) uniform texture2DArray hddagi_lightprobe_specular;
@@ -500,7 +500,7 @@ layout(set = 1, binding = 34) uniform texture3D volumetric_fog_texture;
 layout(set = 1, binding = 35) uniform texture2DArray ssil_buffer;
 layout(set = 1, binding = 36) uniform texture2DArray ssr_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray ssr_mip_level_buffer;
-layout(set = 1, binding = 40) uniform texture2DArray sscs_buffer;
+layout(set = 1, binding = 38) uniform texture2DArray sscs_buffer;
 layout(set = 1, binding = 41) uniform texture2DArray transparent_ssr_depth_buffer;
 layout(set = 1, binding = 42) uniform texture2DArray rt_shadow_buffer;
 layout(set = 1, binding = 43) uniform texture2DArray rt_reflection_buffer;
@@ -509,7 +509,7 @@ layout(set = 1, binding = 44) uniform texture2DArray rt_reflection_transparent_d
 layout(set = 1, binding = 35) uniform texture2D ssil_buffer;
 layout(set = 1, binding = 36) uniform texture2D ssr_buffer;
 layout(set = 1, binding = 37) uniform texture2D ssr_mip_level_buffer;
-layout(set = 1, binding = 40) uniform texture2DArray sscs_buffer;
+layout(set = 1, binding = 38) uniform texture2DArray sscs_buffer;
 layout(set = 1, binding = 41) uniform texture2D transparent_ssr_depth_buffer;
 layout(set = 1, binding = 42) uniform texture2DArray rt_shadow_buffer;
 layout(set = 1, binding = 43) uniform texture2D rt_reflection_buffer;
@@ -602,7 +602,7 @@ vec3 get_energy_compensation(vec3 f0, float env) {
 
 #ifdef TEXTURE_STREAMING
 // Texture streaming material feedback buffer access
-layout(set = 1, binding = 38, std430) buffer restrict MaterialFeedbackBuffer {
+layout(set = 1, binding = 39, std430) buffer restrict MaterialFeedbackBuffer {
 	uint data[];
 }
 material_feedback;

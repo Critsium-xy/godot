@@ -880,6 +880,11 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
 
+#ifdef MODE_RENDER_SDF
+#include "../environment/hddagi_emission_inc.glsl"
+#include "../environment/hddagi_voxel_metadata_inc.glsl"
+#endif
+
 /* Varyings */
 
 #if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
@@ -1935,7 +1940,7 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #else
 
-	if (sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI)) { //has lightmap capture
+	if (sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_HDDAGI) && hddagi.max_cascades > 0) {
 		vec3 cam_vertex = mat3(inv_view_matrix) * vertex;
 		vec3 cam_normal = mat3(inv_view_matrix) * indirect_normal;
 		vec3 cam_reflection = mat3(inv_view_matrix) * reflect(-view, indirect_normal);
@@ -3110,10 +3115,20 @@ void fragment_shader(in SceneData scene_data) {
 
 		// Compute normal bits. Lower 6 are inclusive axis facings, upper 26 are exclusive normal directions.
 		const int facing_direction_count = 26;
-		const vec3 facing_directions[26] = vec3[](vec3(-1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 0.0, 1.0), vec3(-0.5773502691896258, -0.5773502691896258, -0.5773502691896258), vec3(-0.7071067811865475, -0.7071067811865475, 0.0), vec3(-0.5773502691896258, -0.5773502691896258, 0.5773502691896258), vec3(-0.7071067811865475, 0.0, -0.7071067811865475), vec3(-0.7071067811865475, 0.0, 0.7071067811865475), vec3(-0.5773502691896258, 0.5773502691896258, -0.5773502691896258), vec3(-0.7071067811865475, 0.7071067811865475, 0.0), vec3(-0.5773502691896258, 0.5773502691896258, 0.5773502691896258), vec3(0.0, -0.7071067811865475, -0.7071067811865475), vec3(0.0, -0.7071067811865475, 0.7071067811865475), vec3(0.0, 0.7071067811865475, -0.7071067811865475), vec3(0.0, 0.7071067811865475, 0.7071067811865475), vec3(0.5773502691896258, -0.5773502691896258, -0.5773502691896258), vec3(0.7071067811865475, -0.7071067811865475, 0.0), vec3(0.5773502691896258, -0.5773502691896258, 0.5773502691896258), vec3(0.7071067811865475, 0.0, -0.7071067811865475), vec3(0.7071067811865475, 0.0, 0.7071067811865475), vec3(0.5773502691896258, 0.5773502691896258, -0.5773502691896258), vec3(0.7071067811865475, 0.7071067811865475, 0.0), vec3(0.5773502691896258, 0.5773502691896258, 0.5773502691896258));
 
-		vec3 cam_normal = mat3(inv_view_matrix) * normalize(normal_interp);
-		vec3 cam_geom_normal = mat3(inv_view_matrix) * normalize(geometric_normal);
+		vec3 cam_normal = normalize(normal_interp);
+		vec3 cam_geom_normal = geometric_normal;
+		uint axis = implementation_data.sdf_capture_axis;
+		if (axis == 0u) {
+			cam_normal = mat3(inv_view_matrix) * cam_normal;
+			cam_geom_normal = mat3(inv_view_matrix) * cam_geom_normal;
+		} else if (axis == 1u) {
+			cam_normal = cam_normal.zxy;
+			cam_geom_normal = cam_geom_normal.zxy;
+		} else if (axis == 2u) {
+			cam_normal = cam_normal.yzx;
+			cam_geom_normal = cam_geom_normal.yzx;
+		}
 		if (gl_FrontFacing) {
 			cam_geom_normal = -cam_geom_normal;
 		}
@@ -3122,7 +3137,7 @@ void fragment_shader(in SceneData scene_data) {
 		const float exclusive_threshold = 0.7;
 		const float inclusive_threshold = 0.001;
 		for (int i = 0; i < facing_direction_count; i++) {
-			float dp = dot(cam_geom_normal, facing_directions[i]);
+			float dp = dot(cam_geom_normal, hddagi_surface_normal(uint(i)));
 
 			if (i < 6 && dp > inclusive_threshold) {
 				bit_normal |= uint(1 << i);
@@ -3139,21 +3154,12 @@ void fragment_shader(in SceneData scene_data) {
 		imageAtomicOr(geom_normal_bits, igrid_pos, bit_normal);
 #endif
 
-		const vec3 aniso_dir[6] = vec3[](
-				vec3(-1, 0, 0),
-				vec3(1, 0, 0),
-				vec3(0, -1, 0),
-				vec3(0, 1, 0),
-				vec3(0, 0, -1),
-				vec3(0, 0, 1));
-
+		vec3 diffuse_albedo = clamp(albedo * (1.0 - metallic), 0.0, 1.0);
+		uvec3 channels = uvec3(round(diffuse_albedo * vec3(31.0, 63.0, 31.0)));
+		uint albedo16 = channels.r | (channels.g << 5u) | (channels.b << 11u);
 		for (int i = 0; i < 6; i++) {
-			float d = dot(cam_normal, aniso_dir[i]);
+			float d = dot(cam_normal, vec3(hddagi_axis_direction(uint(i))));
 			if (d > 0.0) {
-				uint albedo16 = 0;
-				albedo16 |= clamp(uint(albedo.r * 31.0), 0, 31) << 0;
-				albedo16 |= clamp(uint(albedo.g * 63.0), 0, 63) << 5;
-				albedo16 |= clamp(uint(albedo.b * 31.0), 0, 31) << 11;
 				ivec3 store_pos = igrid_pos >> 1;
 				store_pos.z = store_pos.z * 6 + i;
 				imageStore(albedo_volume_grid, store_pos, uvec4(albedo16));
@@ -3161,41 +3167,7 @@ void fragment_shader(in SceneData scene_data) {
 		}
 
 		if (length(emission) > 0.001) {
-			float lumas[6];
-			vec3 light_total = vec3(0);
-
-			for (int i = 0; i < 6; i++) {
-				float strength = max(0.0, dot(cam_normal, aniso_dir[i]));
-				vec3 light = emission * strength;
-				light_total += light;
-				lumas[i] = max(light.r, max(light.g, light.b));
-			}
-
-			float luma_total = max(light_total.r, max(light_total.g, light_total.b));
-
-			uint light_aniso = 0;
-
-			for (int i = 0; i < 6; i++) {
-				light_aniso |= min(31, uint((lumas[i] / luma_total) * 31.0)) << (i * 5);
-			}
-
-			uint light_rgbe;
-			{
-				vec3 rgb = light_total.rgb;
-
-				const float rgbe_max = uintBitsToFloat(0x477F8000);
-				const float rgbe_min = uintBitsToFloat(0x37800000);
-
-				rgb = clamp(rgb, 0, rgbe_max);
-				float max_channel = max(max(rgbe_min, rgb.r), max(rgb.g, rgb.b));
-				float bias = uintBitsToFloat((floatBitsToUint(max_channel) + 0x07804000) & 0x7F800000);
-				uvec3 urgb = floatBitsToUint(rgb + bias);
-				uint e = (floatBitsToUint(bias) << 4) + 0x10000000;
-				light_rgbe = e | (urgb.b << 18) | (urgb.g << 9) | (urgb.r & 0x1FF);
-			}
-
-			imageStore(emission_grid, igrid_pos >> 1, uvec4(light_rgbe));
-			imageStore(emission_aniso_grid, igrid_pos >> 1, uvec4(light_aniso));
+			hddagi_store_emission(igrid_pos >> 1, rgbe_encode(emission), -cam_normal, cam_normal);
 		}
 	}
 

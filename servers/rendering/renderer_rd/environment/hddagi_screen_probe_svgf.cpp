@@ -30,12 +30,12 @@
 
 #include "hddagi_screen_probe_svgf.h"
 
+#include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
-#include "core/templates/hash_map.h"
-#include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_screen_probe_svgf.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/utilities.h"
 
@@ -44,16 +44,42 @@ namespace {
 enum SVGFMode {
 	SVGF_MODE_TEMPORAL,
 	SVGF_MODE_HISTORY_FIX,
-	SVGF_MODE_ATROUS,
+	SVGF_MODE_ATROUS_DIFFUSE_0,
+	SVGF_MODE_ATROUS_DIFFUSE_1,
+	SVGF_MODE_ATROUS_DIFFUSE_2,
+	SVGF_MODE_ATROUS_DIFFUSE_3,
+	SVGF_MODE_ATROUS_DIFFUSE_4,
 	SVGF_MODE_SPECULAR_RECONSTRUCT,
+	SVGF_MODE_SPECULAR_TEMPORAL,
+	SVGF_MODE_SPECULAR_SPATIAL,
 	SVGF_MODE_MAX,
 };
 
-static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 4u;
+static constexpr uint32_t MAX_ATROUS_ITERATION_COUNT = 5u;
+static constexpr uint32_t SHARED_ATROUS_ITERATION_COUNT = 2u;
+static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_X = 16u;
+static constexpr uint32_t DIFFUSE_ATROUS_GROUP_SIZE_Y = 8u;
+static_assert(SVGF_MODE_ATROUS_DIFFUSE_4 - SVGF_MODE_ATROUS_DIFFUSE_0 + 1 == MAX_ATROUS_ITERATION_COUNT);
 static constexpr uint32_t HISTORY_FIX_FRAME_COUNT = 3u;
 static constexpr uint32_t HISTORY_FIX_BASE_PIXEL_STRIDE = 14u;
-static constexpr uint32_t SAMPLED_TEXTURE_COUNT = 8u;
-static constexpr uint32_t STORAGE_IMAGE_COUNT = 4u;
+
+struct SVGFDenoisePreset {
+	float view_z_limit;
+	float normal_threshold;
+	float depth_tolerance;
+	float luminance_phi;
+	float normal_power;
+	float plane_threshold_scale;
+	float variance_floor;
+};
+
+static constexpr SVGFDenoisePreset SVGF_DIFFUSE_PRESET = { 500000.0f, 0.9f, 0.005f, 2.0f, 8.0f, 0.005f, 4.0e-5f };
+static constexpr SVGFDenoisePreset SVGF_SPECULAR_PRESET = { 65504.0f, 0.95f, 0.0025f, 2.5f, 12.0f, 0.003f, 4.0e-5f };
+
+static constexpr uint32_t SVGF_CONTROL_HISTORY_VALID = 1u << 0;
+static constexpr uint32_t SVGF_CONTROL_SPECULAR_FULL_RESOLUTION = 1u << 2;
+static constexpr uint32_t SVGF_CONTROL_UNFILTERED_MIRROR = 1u << 3;
+static constexpr uint32_t SVGF_CONTROL_LIGHTS_CHANGED = 1u << 4;
 
 struct alignas(16) SVGFFrameData {
 	float current_inv_projection[16] = {};
@@ -70,44 +96,28 @@ struct alignas(16) SVGFPushConstant {
 	float atrous[4] = {};
 };
 
-static_assert(sizeof(SVGFFrameData) == 336u, "SVGF frame uniform ABI must remain 336 bytes.");
-static_assert(sizeof(SVGFPushConstant) == 48u, "SVGF push-constant ABI must remain 48 bytes.");
-
-// Shared across diffuse/specular instances and all viewports to avoid compiling
-// identical SVGF compute shader variants per viewport.
-struct SVGFSharedShaderState {
+// Shared across viewports per diffuse/specular group so identical SVGF compute
+// shader variants and pipelines are compiled at most once per RenderingDevice.
+struct SVGFSharedShaderGroup {
 	HddagiScreenProbeSvgfShaderRD shader;
 	RID shader_version;
 	RID pipelines[SVGF_MODE_MAX];
-	RID nearest_sampler;
 	const RenderingDevice *device = nullptr;
 	uint32_t ref_count = 0;
 	bool initialized = false;
+	Error status = ERR_CANT_CREATE;
 
-	bool is_ready() const {
-		if (!initialized || shader_version.is_null() || !nearest_sampler.is_valid()) {
-			return false;
-		}
-		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
-			if (!pipelines[mode].is_valid()) {
-				return false;
-			}
-		}
-		return true;
-	}
-
-	Error acquire() {
+	Error acquire(bool p_specular) {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
 		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
 		if (initialized && device != rd) {
 			shutdown();
 		}
 		if (initialized) {
-			if (!is_ready()) {
-				return ERR_CANT_CREATE;
+			if (status == OK) {
+				ref_count++;
 			}
-			ref_count++;
-			return OK;
+			return status;
 		}
 
 		ERR_FAIL_COND_V_MSG(!HDDAGIScreenProbeSVGF::is_supported(), ERR_UNAVAILABLE, "The RenderingDevice cannot run the HDDAGI screen-probe SVGF shader.");
@@ -115,43 +125,40 @@ struct SVGFSharedShaderState {
 		Vector<String> modes;
 		modes.push_back("\n#define MODE_TEMPORAL\n");
 		modes.push_back("\n#define MODE_HISTORY_FIX\n");
-		modes.push_back("\n#define MODE_ATROUS\n");
+		for (uint32_t iteration = 0; iteration < MAX_ATROUS_ITERATION_COUNT; iteration++) {
+			modes.push_back(vformat("\n#define MODE_ATROUS\n#define ATROUS_STEP_SIZE %d\n", 1u << iteration));
+		}
 		modes.push_back("\n#define MODE_SPECULAR_RECONSTRUCT\n");
+		modes.push_back("\n#define MODE_TEMPORAL\n#define SVGF_SPECULAR\n");
+		modes.push_back("\n#define MODE_SPECULAR_SPATIAL\n");
 		shader.initialize(modes);
+		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
+			shader.set_variant_enabled(mode, (mode >= SVGF_MODE_SPECULAR_RECONSTRUCT) == p_specular);
+		}
 		shader_version = shader.version_create();
 		device = rd;
 		initialized = true;
+		status = ERR_CANT_CREATE;
 		if (shader_version.is_null()) {
-			shutdown();
-			ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Failed to create the HDDAGI screen-probe SVGF shader version.");
+			ERR_PRINT("Failed to create the HDDAGI screen-probe SVGF shader version.");
+			return ERR_CANT_CREATE;
 		}
 
 		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
+			if ((mode >= SVGF_MODE_SPECULAR_RECONSTRUCT) != p_specular) {
+				continue;
+			}
 			const RID mode_shader = shader.version_get_shader(shader_version, mode);
 			if (mode_shader.is_null()) {
-				shutdown();
 				return ERR_CANT_CREATE;
 			}
 			pipelines[mode] = rd->compute_pipeline_create(mode_shader);
 			if (pipelines[mode].is_null()) {
-				shutdown();
 				return ERR_CANT_CREATE;
 			}
 		}
 
-		RD::SamplerState sampler_state;
-		sampler_state.mag_filter = RD::SAMPLER_FILTER_NEAREST;
-		sampler_state.min_filter = RD::SAMPLER_FILTER_NEAREST;
-		sampler_state.mip_filter = RD::SAMPLER_FILTER_NEAREST;
-		sampler_state.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		sampler_state.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		sampler_state.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		nearest_sampler = rd->sampler_create(sampler_state);
-		if (nearest_sampler.is_null()) {
-			shutdown();
-			return ERR_CANT_CREATE;
-		}
-		rd->set_resource_name(nearest_sampler, "HDDAGI Screen Probe SVGF Nearest Sampler");
+		status = OK;
 		ref_count++;
 		return OK;
 	}
@@ -168,26 +175,30 @@ struct SVGFSharedShaderState {
 
 	void shutdown() {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
-		if (rd != nullptr && nearest_sampler.is_valid()) {
-			rd->free_rid(nearest_sampler);
+		if (rd != nullptr && rd == device) {
+			for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
+				if (pipelines[mode].is_valid()) {
+					rd->free_rid(pipelines[mode]);
+				}
+			}
 		}
-		nearest_sampler = RID();
-		if (initialized && shader_version.is_valid()) {
-			shader.version_free(shader_version);
-		}
-		shader_version = RID();
 		for (uint32_t mode = 0; mode < SVGF_MODE_MAX; mode++) {
 			pipelines[mode] = RID();
 		}
+		if (shader_version.is_valid()) {
+			shader.version_free(shader_version);
+		}
+		shader_version = RID();
 		device = nullptr;
-		initialized = false;
 		ref_count = 0;
+		initialized = false;
+		status = ERR_CANT_CREATE;
 	}
 };
 
-static SVGFSharedShaderState &get_shared_shader_state() {
-	static SVGFSharedShaderState state;
-	return state;
+SVGFSharedShaderGroup &get_shared_shader_group(bool p_specular) {
+	static SVGFSharedShaderGroup groups[2];
+	return groups[p_specular ? 1 : 0];
 }
 
 } // namespace
@@ -198,42 +209,38 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		RID history_signal[2];
 		RID history_moments[2];
 		RID history_normal_roughness[2];
-		RID history_view_z[2];
 		RID filter_scratch;
 		RID frame_data_buffer;
-		HDDAGIScreenProbeSVGF::Resources validated_resources;
 		uint32_t history_slot = 0;
-		uint32_t frame_sequence = 0;
 		bool history_initialized = false;
-		bool diffuse_temporal_only = false;
-		bool validated_resources_valid = false;
+		bool previous_lights_changed = false;
 	};
 
-	HashMap<uint32_t, ViewContext *> views;
+	ViewContext views[RendererSceneRender::MAX_RENDER_VIEWS];
 	bool has_shader_ref = false;
+	bool acquired_specular = false;
 
-	Error initialize_shader() {
-		SVGFSharedShaderState &shared = get_shared_shader_state();
-		if (has_shader_ref) {
-			return shared.is_ready() ? OK : ERR_CANT_CREATE;
+	Error initialize_shader(bool p_specular) {
+		if (has_shader_ref && acquired_specular == p_specular) {
+			return OK;
 		}
-		const Error err = shared.acquire();
+		if (has_shader_ref) {
+			get_shared_shader_group(acquired_specular).release();
+			has_shader_ref = false;
+		}
+		Error err = get_shared_shader_group(p_specular).acquire(p_specular);
 		if (err == OK) {
 			has_shader_ref = true;
+			acquired_specular = p_specular;
 		}
 		return err;
 	}
 
 	RID create_texture(const Size2i &p_size, RD::DataFormat p_format, const String &p_name) const {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
-		ERR_FAIL_NULL_V(rd, RID());
 		RD::TextureFormat texture_format;
-		texture_format.texture_type = RD::TEXTURE_TYPE_2D;
 		texture_format.width = p_size.x;
 		texture_format.height = p_size.y;
-		texture_format.depth = 1;
-		texture_format.array_layers = 1;
-		texture_format.mipmaps = 1;
 		texture_format.format = p_format;
 		texture_format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 		RID texture = rd->texture_create(texture_format, RD::TextureView());
@@ -243,23 +250,18 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		return texture;
 	}
 
-	void free_view(ViewContext *p_view) const {
-		if (p_view == nullptr) {
-			return;
-		}
+	void free_view(ViewContext &r_view) const {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
 		if (rd != nullptr) {
 			const RID resources[] = {
-				p_view->history_signal[0],
-				p_view->history_signal[1],
-				p_view->history_moments[0],
-				p_view->history_moments[1],
-				p_view->history_normal_roughness[0],
-				p_view->history_normal_roughness[1],
-				p_view->history_view_z[0],
-				p_view->history_view_z[1],
-				p_view->filter_scratch,
-				p_view->frame_data_buffer,
+				r_view.history_signal[0],
+				r_view.history_signal[1],
+				r_view.history_moments[0],
+				r_view.history_moments[1],
+				r_view.history_normal_roughness[0],
+				r_view.history_normal_roughness[1],
+				r_view.filter_scratch,
+				r_view.frame_data_buffer,
 			};
 			for (const RID &resource : resources) {
 				if (resource.is_valid()) {
@@ -267,131 +269,67 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 				}
 			}
 		}
-		memdelete(p_view);
+		r_view = ViewContext();
 	}
 
 	void clear_views() {
-		for (const KeyValue<uint32_t, ViewContext *> &E : views) {
-			free_view(E.value);
+		for (ViewContext &view : views) {
+			if (view.size != Size2i()) {
+				free_view(view);
+			}
 		}
-		views.clear();
 	}
 
-	Error create_view(uint32_t p_view_id, const Size2i &p_size, ViewContext *&r_view) {
-		ERR_FAIL_COND_V_MSG(p_size.x <= 0 || p_size.y <= 0, ERR_INVALID_PARAMETER, "SVGF view dimensions must be positive.");
+	Error ensure_view(uint32_t p_view_id, const FrameSettings &p_frame) {
 		RenderingDevice *rd = RenderingDevice::get_singleton();
-		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
-
-		ViewContext *view = memnew(ViewContext);
-		view->size = p_size;
-		for (uint32_t slot = 0; slot < 2; slot++) {
-			view->history_signal[slot] = create_texture(p_size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, vformat("HDDAGI SVGF View %d History Signal %d", p_view_id, slot));
-			view->history_moments[slot] = create_texture(p_size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, vformat("HDDAGI SVGF View %d History Moments and Surface Offset %d", p_view_id, slot));
-			view->history_normal_roughness[slot] = create_texture(p_size, RD::DATA_FORMAT_R8G8B8A8_UNORM, vformat("HDDAGI SVGF View %d History Normal Roughness %d", p_view_id, slot));
-			view->history_view_z[slot] = create_texture(p_size, RD::DATA_FORMAT_R32_SFLOAT, vformat("HDDAGI SVGF View %d History ViewZ %d", p_view_id, slot));
+		ViewContext &view = views[p_view_id];
+		if (view.size == p_frame.size) {
+			return OK;
 		}
-		view->filter_scratch = create_texture(p_size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, vformat("HDDAGI SVGF View %d Filter Scratch", p_view_id));
-		view->frame_data_buffer = rd->uniform_buffer_create(sizeof(SVGFFrameData));
-		if (view->frame_data_buffer.is_valid()) {
-			rd->set_resource_name(view->frame_data_buffer, vformat("HDDAGI SVGF View %d Frame Data", p_view_id));
+		if (view.size != Size2i()) {
+			free_view(view);
+		}
+		view.size = p_frame.size;
+		for (uint32_t slot = 0; slot < 2; slot++) {
+			view.history_signal[slot] = create_texture(p_frame.size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, vformat("HDDAGI SVGF View %d History Signal %d", p_view_id, slot));
+			view.history_moments[slot] = create_texture(p_frame.size, RD::DATA_FORMAT_R16G16_SFLOAT, vformat("HDDAGI SVGF View %d History Moments %d", p_view_id, slot));
+			view.history_normal_roughness[slot] = create_texture(p_frame.size, RD::DATA_FORMAT_R8G8B8A8_UNORM, vformat("HDDAGI SVGF View %d History Normal Roughness %d", p_view_id, slot));
+		}
+		if (!p_frame.specular) {
+			view.filter_scratch = create_texture(p_frame.size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, vformat("HDDAGI SVGF View %d Filter Scratch", p_view_id));
+		}
+		view.frame_data_buffer = rd->uniform_buffer_create(sizeof(SVGFFrameData));
+		if (view.frame_data_buffer.is_valid()) {
+			rd->set_resource_name(view.frame_data_buffer, vformat("HDDAGI SVGF View %d Frame Data", p_view_id));
 		}
 
-		bool resources_valid = view->filter_scratch.is_valid() && view->frame_data_buffer.is_valid();
+		bool resources_valid = (p_frame.specular || view.filter_scratch.is_valid()) && view.frame_data_buffer.is_valid();
 		for (uint32_t slot = 0; slot < 2; slot++) {
-			resources_valid = resources_valid && view->history_signal[slot].is_valid() && view->history_moments[slot].is_valid() &&
-					view->history_normal_roughness[slot].is_valid() && view->history_view_z[slot].is_valid();
+			resources_valid = resources_valid && view.history_signal[slot].is_valid() && view.history_moments[slot].is_valid() &&
+					view.history_normal_roughness[slot].is_valid();
 		}
 		if (!resources_valid) {
 			free_view(view);
 			return ERR_OUT_OF_MEMORY;
 		}
 
-		r_view = view;
 		return OK;
-	}
-
-	Error ensure_view(uint32_t p_view_id, const Size2i &p_size, ViewContext *&r_view) {
-		ViewContext **view_ptr = views.getptr(p_view_id);
-		if (view_ptr != nullptr && (*view_ptr)->size == p_size) {
-			r_view = *view_ptr;
-			return OK;
-		}
-		if (view_ptr != nullptr) {
-			free_view(*view_ptr);
-			views.erase(p_view_id);
-		}
-
-		ViewContext *view = nullptr;
-		const Error error = create_view(p_view_id, p_size, view);
-		if (error != OK) {
-			return error;
-		}
-		views.insert(p_view_id, view);
-		r_view = view;
-		return OK;
-	}
-
-	Error validate_texture(RID p_texture, const Size2i &p_size, RD::DataFormat p_format, uint32_t p_required_usage, const String &p_name) const {
-		RenderingDevice *rd = RenderingDevice::get_singleton();
-		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
-		ERR_FAIL_COND_V_MSG(!rd->texture_is_valid(p_texture), ERR_INVALID_PARAMETER, vformat("SVGF resource '%s' is not a valid RenderingDevice texture.", p_name));
-		const RD::TextureFormat texture_format = rd->texture_get_format(p_texture);
-		ERR_FAIL_COND_V_MSG(texture_format.format != p_format, ERR_INVALID_PARAMETER,
-				vformat("SVGF resource '%s' has format %d, expected %d.", p_name, uint32_t(texture_format.format), uint32_t(p_format)));
-		ERR_FAIL_COND_V_MSG((texture_format.usage_bits & p_required_usage) != p_required_usage, ERR_INVALID_PARAMETER,
-				vformat("SVGF resource '%s' is missing required texture usage bits 0x%x.", p_name, p_required_usage));
-		ERR_FAIL_COND_V_MSG(rd->texture_size(p_texture) != p_size, ERR_INVALID_PARAMETER,
-				vformat("SVGF resource '%s' has size %s, expected %s.", p_name, rd->texture_size(p_texture), p_size));
-		return OK;
-	}
-
-	Error validate_resources(const HDDAGIScreenProbeSVGF::FrameSettings &p_frame, const HDDAGIScreenProbeSVGF::Resources &p_resources) const {
-		ERR_FAIL_COND_V_MSG(!p_resources.is_valid(), ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF resources are incomplete or alias each other.");
-		Error error = validate_texture(p_resources.motion_vectors, p_frame.size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT, "motion_vectors");
-		if (error == OK) {
-			error = validate_texture(p_resources.normal_roughness, p_frame.size, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT, "normal_roughness");
-		}
-		if (error == OK) {
-			error = validate_texture(p_resources.view_z, p_frame.size, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT, "view_z");
-		}
-		if (error == OK) {
-			error = validate_texture(p_resources.diffuse_radiance_hit_distance, p_frame.size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT, "diffuse_radiance_hit_distance");
-		}
-		if (error == OK) {
-			error = validate_texture(p_resources.output_diffuse_radiance_hit_distance, p_frame.size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
-					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, "output_diffuse_radiance_hit_distance");
-		}
-		return error;
 	}
 
 	Error denoise(uint32_t p_view_id, const HDDAGIScreenProbeSVGF::FrameSettings &p_frame, const HDDAGIScreenProbeSVGF::Resources &p_resources) {
-		ERR_FAIL_COND_V_MSG(p_frame.size.x <= 0 || p_frame.size.y <= 0, ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF size must be positive.");
-		ERR_FAIL_COND_V_MSG(!Math::is_finite(p_frame.denoising_range) || p_frame.denoising_range <= 0.0f, ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF denoising range must be finite and positive.");
-		ERR_FAIL_INDEX_V(int(p_frame.quality), int(HDDAGIScreenProbeSVGF::QUALITY_MAX), ERR_INVALID_PARAMETER);
-		ERR_FAIL_COND_V_MSG(!p_frame.camera_transform.is_finite() || !p_frame.previous_camera_transform.is_finite() || !p_frame.taa_jitter.is_finite() || !p_frame.previous_taa_jitter.is_finite(),
-				ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF camera transforms and jitter must be finite.");
-
-		Error error = initialize_shader();
-		if (error != OK) {
-			return error;
-		}
 		ERR_FAIL_COND_V_MSG(!p_resources.is_valid(), ERR_INVALID_PARAMETER, "The HDDAGI screen-probe SVGF resources are incomplete or alias each other.");
+		ERR_FAIL_COND_V(p_view_id >= RendererSceneRender::MAX_RENDER_VIEWS, ERR_INVALID_PARAMETER);
 
-		ViewContext *view = nullptr;
-		error = ensure_view(p_view_id, p_frame.size, view);
+		Error error = initialize_shader(p_frame.specular);
 		if (error != OK) {
 			return error;
 		}
-		if (!view->validated_resources_valid || !(view->validated_resources == p_resources)) {
-			error = validate_resources(p_frame, p_resources);
-			if (error != OK) {
-				view->validated_resources_valid = false;
-				return error;
-			}
-			view->validated_resources = p_resources;
-			view->validated_resources_valid = true;
+		error = ensure_view(p_view_id, p_frame);
+		if (error != OK) {
+			return error;
 		}
 
+		ViewContext &view = views[p_view_id];
 		SVGFFrameData frame_data;
 		Projection raster_correction;
 		raster_correction.set_depth_correction(true);
@@ -414,120 +352,124 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 
 		RenderingDevice *rd = RenderingDevice::get_singleton();
 		ERR_FAIL_NULL_V(rd, ERR_UNAVAILABLE);
-		error = rd->buffer_update(view->frame_data_buffer, 0, sizeof(frame_data), &frame_data);
+		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Scene Upload Begin" : "HDDAGI SVGF Scene Upload Begin");
+		error = rd->buffer_update(view.frame_data_buffer, 0, sizeof(frame_data), &frame_data);
 		if (error != OK) {
 			return error;
 		}
+		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Scene Upload End" : "HDDAGI SVGF Scene Upload End");
 
 		// SubViewports can skip global frames, so advance history after successful local submissions.
-		const uint32_t previous_slot = view->history_slot;
+		const uint32_t previous_slot = view.history_slot;
 		const uint32_t current_slot = previous_slot ^ 1u;
-		const bool diffuse_temporal_only = !p_frame.specular && p_frame.diffuse_temporal_only;
-		const bool history_mode_valid = p_frame.specular || view->diffuse_temporal_only == diffuse_temporal_only;
-		const bool history_valid = p_frame.history_valid && view->history_initialized && history_mode_valid;
-		const uint32_t iteration_count = diffuse_temporal_only ? 0u : (p_frame.specular ? 1u : HDDAGIScreenProbeSVGF::get_atrous_iteration_count(p_frame.quality));
+		const bool history_valid = p_frame.history_valid && view.history_initialized;
+		const uint32_t iteration_count = p_frame.specular ? 1u : HDDAGIScreenProbeSVGF::get_atrous_iteration_count(p_frame.quality);
 
 		SVGFPushConstant push_constant = {};
-		push_constant.control[0] = (history_valid ? 1u : 0u) | (p_frame.specular ? 2u : 0u) |
-				(p_frame.specular && p_frame.specular_full_resolution ? 4u : 0u);
-		push_constant.control[2] = uint32_t(p_frame.quality) << 2u;
-		push_constant.control[3] = (p_frame.projection.is_orthogonal() ? 1u : 0u) | (p_frame.previous_projection.is_orthogonal() ? 2u : 0u) |
-				((view->frame_sequence & 7u) << 2u);
-		push_constant.tuning[0] = p_frame.denoising_range;
-		push_constant.tuning[1] = p_frame.specular ? 0.95f : 0.9f;
-		push_constant.tuning[2] = p_frame.specular ? 0.0025f : 0.005f;
-		push_constant.tuning[3] = p_frame.specular ? 2.5f : 2.0f;
-		push_constant.atrous[0] = p_frame.specular ? 12.0f : 8.0f;
-		push_constant.atrous[1] = p_frame.specular ? 0.003f : 0.005f;
-		// Scale luminance moments separately to avoid FP16 underflow in the scene / 512 radiance domain.
-		push_constant.atrous[2] = 4.0e-5f;
-		push_constant.atrous[3] = p_frame.specular ? 64.0f : 30.0f;
+		const bool unfiltered_mirror = p_frame.specular && (p_frame.specular_full_resolution || (p_frame.taa_jitter == Vector2() && p_frame.previous_taa_jitter == Vector2()));
+		push_constant.control[0] = (history_valid ? SVGF_CONTROL_HISTORY_VALID : 0u) | (p_frame.specular_full_resolution ? SVGF_CONTROL_SPECULAR_FULL_RESOLUTION : 0u) | (unfiltered_mirror ? SVGF_CONTROL_UNFILTERED_MIRROR : 0u) | ((p_frame.lights_changed || view.previous_lights_changed) ? SVGF_CONTROL_LIGHTS_CHANGED : 0u);
+		push_constant.control[3] = (p_frame.projection.is_orthogonal() ? 1u : 0u) | (p_frame.previous_projection.is_orthogonal() ? 2u : 0u);
+		const SVGFDenoisePreset &preset = p_frame.specular ? SVGF_SPECULAR_PRESET : SVGF_DIFFUSE_PRESET;
+		push_constant.tuning[0] = preset.view_z_limit;
+		push_constant.tuning[1] = preset.normal_threshold;
+		push_constant.tuning[2] = preset.depth_tolerance;
+		push_constant.tuning[3] = preset.luminance_phi;
+		push_constant.atrous[0] = preset.normal_power;
+		push_constant.atrous[1] = preset.plane_threshold_scale;
+		push_constant.atrous[2] = preset.variance_floor;
+		const int64_t max_history_frames = p_frame.specular
+				? GLOBAL_GET_CACHED(int64_t, "rendering/global_illumination/hddagi/screen_probe_specular_max_history_frames")
+				: GLOBAL_GET_CACHED(int64_t, "rendering/global_illumination/hddagi/screen_probe_diffuse_max_history_frames");
+		push_constant.atrous[3] = float(CLAMP(max_history_frames, 1, 255));
 
+		SVGFSharedShaderGroup &shared = get_shared_shader_group(p_frame.specular);
+		const RID nearest_sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 		UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 		ERR_FAIL_NULL_V(uniform_set_cache, ERR_UNAVAILABLE);
-		SVGFSharedShaderState &shared = get_shared_shader_state();
-		const RID temporal_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_TEMPORAL);
-		const RID history_fix_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_HISTORY_FIX);
-		const RID atrous_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_ATROUS);
-		const RID specular_reconstruct_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_SPECULAR_RECONSTRUCT);
-		ERR_FAIL_COND_V(temporal_shader.is_null() || history_fix_shader.is_null() || atrous_shader.is_null() || specular_reconstruct_shader.is_null(), ERR_CANT_CREATE);
-
+		const SVGFMode temporal_mode = p_frame.specular ? SVGF_MODE_SPECULAR_TEMPORAL : SVGF_MODE_TEMPORAL;
+		const RID temporal_shader = shared.shader.version_get_shader(shared.shader_version, temporal_mode);
 		const bool specular_reconstruction = p_frame.specular && p_frame.quality != HDDAGIScreenProbeSVGF::QUALITY_LOW;
 		RID specular_reconstruct_set;
-		RID temporal_signal_input = p_resources.diffuse_radiance_hit_distance;
+		RID temporal_signal_input = p_resources.radiance_hit_distance;
 		if (specular_reconstruction) {
+			const RID specular_reconstruct_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_SPECULAR_RECONSTRUCT);
 			specular_reconstruct_set = uniform_set_cache->get_cache(
 					specular_reconstruct_shader, 0,
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_resources.diffuse_radiance_hit_distance),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_resources.radiance_hit_distance),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_resources.normal_roughness),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_resources.view_z),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.motion_vectors),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, view->filter_scratch));
-			temporal_signal_input = view->filter_scratch;
+					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, nearest_sampler),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_resources.output_radiance_hit_distance));
+			temporal_signal_input = p_resources.output_radiance_hit_distance;
 		}
 
-		const RID temporal_signal_destination = p_frame.specular ? view->history_signal[current_slot] : (diffuse_temporal_only ? p_resources.output_diffuse_radiance_hit_distance : view->filter_scratch);
-		const RID temporal_moments_destination = p_frame.specular ? view->history_moments[current_slot] : (diffuse_temporal_only ? view->filter_scratch : p_resources.output_diffuse_radiance_hit_distance);
+		const RID temporal_signal_destination = p_frame.specular ? view.history_signal[current_slot] : view.filter_scratch;
+		const RID temporal_moments_destination = p_frame.specular ? view.history_moments[current_slot] : p_resources.output_radiance_hit_distance;
 		const RID temporal_set = uniform_set_cache->get_cache(
 				temporal_shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, temporal_signal_input),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_resources.normal_roughness),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_resources.view_z),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.motion_vectors),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, view->history_signal[previous_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, view->history_moments[previous_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, view->history_normal_roughness[previous_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, view->history_view_z[previous_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, shared.nearest_sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, view.history_signal[previous_slot]),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, view.history_moments[previous_slot]),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, view.history_normal_roughness[previous_slot]),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, p_resources.previous_view_z),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, nearest_sampler),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, temporal_signal_destination),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, temporal_moments_destination),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, view->history_normal_roughness[current_slot]),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, view->history_view_z[current_slot]));
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, view.history_normal_roughness[current_slot]));
 		const RID temporal_frame_data_set = uniform_set_cache->get_cache(
 				temporal_shader, 1,
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->frame_data_buffer));
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view.frame_data_buffer));
 		RID history_fix_set;
 		RID history_fix_frame_data_set;
 		if (!p_frame.specular) {
+			const RID history_fix_shader = shared.shader.version_get_shader(shared.shader_version, SVGF_MODE_HISTORY_FIX);
 			history_fix_set = uniform_set_cache->get_cache(
 					history_fix_shader, 0,
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, temporal_signal_destination),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, temporal_moments_destination),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view->history_normal_roughness[current_slot]),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, view->history_view_z[current_slot]),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, view->history_signal[current_slot]),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, view->history_moments[current_slot]));
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view.history_normal_roughness[current_slot]),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.view_z),
+					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_sampler),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, view.history_signal[current_slot]),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, view.history_moments[current_slot]));
 			history_fix_frame_data_set = uniform_set_cache->get_cache(
 					history_fix_shader, 1,
-					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->frame_data_buffer));
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view.frame_data_buffer));
 		}
+
 		RID atrous_sets[MAX_ATROUS_ITERATION_COUNT];
-		RID signal_source = view->history_signal[current_slot];
+		RID signal_source = view.history_signal[current_slot];
 		const bool first_iteration_writes_output = (iteration_count & 1u) != 0u;
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
+			const uint32_t atrous_mode = p_frame.specular ? uint32_t(SVGF_MODE_SPECULAR_SPATIAL) : SVGF_MODE_ATROUS_DIFFUSE_0 + iteration;
+			const RID atrous_shader = shared.shader.version_get_shader(shared.shader_version, atrous_mode);
 			const bool write_output = ((iteration & 1u) == 0u) == first_iteration_writes_output;
-			const RID signal_destination = write_output ? p_resources.output_diffuse_radiance_hit_distance : view->filter_scratch;
-			LocalVector<RD::Uniform> atrous_uniforms;
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, signal_source));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, view->history_moments[current_slot]));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view->history_normal_roughness[current_slot]));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.view_z));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, shared.nearest_sampler));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, signal_destination));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, p_resources.diffuse_radiance_hit_distance));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, p_resources.normal_roughness));
-			atrous_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, p_resources.motion_vectors));
-			atrous_sets[iteration] = uniform_set_cache->get_cache_vec(atrous_shader, 0, atrous_uniforms);
+			const RID signal_destination = write_output ? p_resources.output_radiance_hit_distance : view.filter_scratch;
+			auto get_spatial_set = [&](auto... p_extra_guides) {
+				return uniform_set_cache->get_cache(
+						atrous_shader, 0,
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, signal_source),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, view.history_moments[current_slot]),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, view.history_normal_roughness[current_slot]),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_resources.view_z),
+						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, nearest_sampler),
+						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, signal_destination), p_extra_guides...);
+			};
+			if (p_frame.specular) {
+				atrous_sets[iteration] = get_spatial_set(
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, p_resources.radiance_hit_distance),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, p_resources.normal_roughness),
+						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, p_resources.motion_vectors));
+			} else {
+				atrous_sets[iteration] = get_spatial_set();
+			}
 			signal_source = signal_destination;
 		}
 
-		const RID final_signal = diffuse_temporal_only ? temporal_signal_destination : signal_source;
-		if (!temporal_set.is_valid() || !temporal_frame_data_set.is_valid() ||
-				(specular_reconstruction && !specular_reconstruct_set.is_valid()) ||
-				(!p_frame.specular && (!history_fix_set.is_valid() || !history_fix_frame_data_set.is_valid())) ||
-				final_signal != p_resources.output_diffuse_radiance_hit_distance) {
+		if (!temporal_set.is_valid() || !temporal_frame_data_set.is_valid() || (specular_reconstruction && !specular_reconstruct_set.is_valid()) || (!p_frame.specular && (!history_fix_set.is_valid() || !history_fix_frame_data_set.is_valid()))) {
 			return ERR_CANT_CREATE;
 		}
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
@@ -538,18 +480,18 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 
 		rd->draw_command_begin_label("HDDAGI Screen Probe SVGF");
 		RD::ComputeListID compute_list = rd->compute_list_begin();
+
 		if (specular_reconstruction) {
-			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Reconstruction");
+			push_constant.control[2] = uint32_t(p_frame.quality) << 2u;
+			RENDER_TIMESTAMP("HDDAGI GGX Reconstruction");
 			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_SPECULAR_RECONSTRUCT]);
 			rd->compute_list_bind_uniform_set(compute_list, specular_reconstruct_set, 0);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
 			rd->compute_list_add_barrier(compute_list);
 		}
-		if (p_frame.specular) {
-			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Temporal");
-		}
-		rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_TEMPORAL]);
+		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Temporal" : "HDDAGI SVGF Temporal");
+		rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[temporal_mode]);
 		rd->compute_list_bind_uniform_set(compute_list, temporal_set, 0);
 		rd->compute_list_bind_uniform_set(compute_list, temporal_frame_data_set, 1);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
@@ -557,8 +499,9 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 		rd->compute_list_add_barrier(compute_list);
 
 		if (!p_frame.specular) {
+			RENDER_TIMESTAMP("HDDAGI SVGF History Fix");
 			push_constant.control[1] = HISTORY_FIX_BASE_PIXEL_STRIDE;
-			push_constant.control[2] = diffuse_temporal_only ? 0u : HISTORY_FIX_FRAME_COUNT;
+			push_constant.control[2] = HISTORY_FIX_FRAME_COUNT;
 			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_HISTORY_FIX]);
 			rd->compute_list_bind_uniform_set(compute_list, history_fix_set, 0);
 			rd->compute_list_bind_uniform_set(compute_list, history_fix_frame_data_set, 1);
@@ -567,57 +510,43 @@ struct HDDAGIScreenProbeSVGF::Implementation {
 			rd->compute_list_add_barrier(compute_list);
 		}
 
-		if (p_frame.specular) {
-			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Spatial");
-		}
 		for (uint32_t iteration = 0; iteration < iteration_count; iteration++) {
+			RENDER_TIMESTAMP(p_frame.specular ? String("HDDAGI GGX Spatial") : "HDDAGI SVGF A-Trous Step " + itos(uint64_t(1) << iteration));
 			push_constant.control[1] = 1u << iteration;
-			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u) |
-					(p_frame.specular ? (uint32_t(p_frame.quality) << 2u) : 0u);
-			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[SVGF_MODE_ATROUS]);
+			push_constant.control[2] = (iteration == 0u ? 1u : 0u) | (iteration + 1u == iteration_count ? 2u : 0u) | (p_frame.specular ? uint32_t(p_frame.quality) << 2u : 0u);
+			const uint32_t atrous_mode = p_frame.specular ? uint32_t(SVGF_MODE_SPECULAR_SPATIAL) : SVGF_MODE_ATROUS_DIFFUSE_0 + iteration;
+			rd->compute_list_bind_compute_pipeline(compute_list, shared.pipelines[atrous_mode]);
 			rd->compute_list_bind_uniform_set(compute_list, atrous_sets[iteration], 0);
 			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-			rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
+			if (!p_frame.specular && iteration < SHARED_ATROUS_ITERATION_COUNT) {
+				const uint32_t tile_width = DIFFUSE_ATROUS_GROUP_SIZE_X << iteration;
+				const uint32_t tile_height = DIFFUSE_ATROUS_GROUP_SIZE_Y << iteration;
+				rd->compute_list_dispatch_threads(compute_list, Math::division_round_up(uint32_t(p_frame.size.x), tile_width) * tile_width,
+						Math::division_round_up(uint32_t(p_frame.size.y), tile_height) * tile_height, 1);
+			} else {
+				rd->compute_list_dispatch_threads(compute_list, p_frame.size.x, p_frame.size.y, 1);
+			}
 			if (iteration + 1u < iteration_count) {
 				rd->compute_list_add_barrier(compute_list);
 			}
 		}
 		rd->compute_list_end();
-		if (p_frame.specular) {
-			RENDER_TIMESTAMP("HDDAGI Screen Probe Specular Denoise End");
-		}
+		RENDER_TIMESTAMP(p_frame.specular ? "HDDAGI GGX Denoise End" : "HDDAGI SVGF End");
+
 		rd->draw_command_end_label();
 
-		view->history_initialized = true;
-		view->history_slot = current_slot;
-		view->frame_sequence++;
-		view->diffuse_temporal_only = diffuse_temporal_only;
+		view.previous_lights_changed = p_frame.lights_changed;
+		view.history_initialized = true;
+		view.history_slot = current_slot;
 		return OK;
 	}
 
-	HDDAGIScreenProbeSVGF::DebugTextures get_debug_textures(uint32_t p_view_id) const {
-		HDDAGIScreenProbeSVGF::DebugTextures textures;
-		ViewContext *const *view_ptr = views.getptr(p_view_id);
-		if (view_ptr == nullptr || *view_ptr == nullptr || !(*view_ptr)->history_initialized) {
-			return textures;
-		}
-		const ViewContext *view = *view_ptr;
-		textures.temporal_signal = view->history_signal[view->history_slot];
-		textures.moments = view->history_moments[view->history_slot];
-		textures.history_normal_roughness = view->history_normal_roughness[view->history_slot];
-		return textures;
-	}
-
-	void shutdown() {
+	~Implementation() {
 		clear_views();
 		if (has_shader_ref) {
-			get_shared_shader_state().release();
+			get_shared_shader_group(acquired_specular).release();
 			has_shader_ref = false;
 		}
-	}
-
-	~Implementation() {
-		shutdown();
 	}
 };
 
@@ -635,37 +564,16 @@ bool HDDAGIScreenProbeSVGF::is_supported() {
 	cached_rd = rd;
 	cached_supported = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sampled_storage_usage) &&
 			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R8G8B8A8_UNORM, sampled_storage_usage) &&
-			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_SFLOAT, sampled_storage_usage) &&
-			rd->limit_get(RD::LIMIT_MAX_BOUND_UNIFORM_SETS) >= 2u &&
-			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) >= SAMPLED_TEXTURE_COUNT &&
-			rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET) >= 1u &&
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET) >= STORAGE_IMAGE_COUNT &&
-			rd->limit_get(RD::LIMIT_MAX_UNIFORM_BUFFERS_PER_UNIFORM_SET) >= 1u &&
-			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= SAMPLED_TEXTURE_COUNT &&
-			rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_SHADER_STAGE) >= 1u &&
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= STORAGE_IMAGE_COUNT &&
-			rd->limit_get(RD::LIMIT_MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE) >= 1u &&
-			rd->limit_get(RD::LIMIT_MAX_PUSH_CONSTANT_SIZE) >= sizeof(SVGFPushConstant) &&
-			rd->limit_get(RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE) >= sizeof(SVGFFrameData);
+			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_SFLOAT, sampled_storage_usage);
 	return cached_supported;
 }
 
 Error HDDAGIScreenProbeSVGF::denoise(uint32_t p_view_id, const FrameSettings &p_frame, const Resources &p_resources) {
-	ERR_FAIL_NULL_V(implementation, ERR_UNAVAILABLE);
 	return implementation->denoise(p_view_id, p_frame, p_resources);
 }
 
-HDDAGIScreenProbeSVGF::DebugTextures HDDAGIScreenProbeSVGF::get_debug_textures(uint32_t p_view_id) const {
-	if (implementation == nullptr) {
-		return DebugTextures();
-	}
-	return implementation->get_debug_textures(p_view_id);
-}
-
 void HDDAGIScreenProbeSVGF::clear() {
-	if (implementation != nullptr) {
-		implementation->clear_views();
-	}
+	implementation->clear_views();
 }
 
 HDDAGIScreenProbeSVGF::HDDAGIScreenProbeSVGF() {
@@ -673,8 +581,5 @@ HDDAGIScreenProbeSVGF::HDDAGIScreenProbeSVGF() {
 }
 
 HDDAGIScreenProbeSVGF::~HDDAGIScreenProbeSVGF() {
-	if (implementation != nullptr) {
-		memdelete(implementation);
-		implementation = nullptr;
-	}
+	memdelete(implementation);
 }

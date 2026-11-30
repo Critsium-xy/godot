@@ -51,54 +51,35 @@ public:
 		Vector2 taa_jitter;
 		Vector2 previous_taa_jitter;
 		Size2i size;
-		float denoising_range = 500000.0f;
 		Quality quality = QUALITY_HIGH;
 		bool history_valid = false;
-		bool diffuse_temporal_only = false;
 		bool specular = false;
 		bool specular_full_resolution = false;
+		bool lights_changed = false;
 	};
 
 	struct Resources {
 		RID motion_vectors;
 		RID normal_roughness;
 		RID view_z;
-		RID diffuse_radiance_hit_distance;
-		RID output_diffuse_radiance_hit_distance;
+		RID previous_view_z;
+		RID radiance_hit_distance;
+		RID output_radiance_hit_distance;
 
 		bool is_valid() const {
-			return motion_vectors.is_valid() && normal_roughness.is_valid() && view_z.is_valid() &&
-					diffuse_radiance_hit_distance.is_valid() && output_diffuse_radiance_hit_distance.is_valid() &&
-					diffuse_radiance_hit_distance != output_diffuse_radiance_hit_distance &&
-					motion_vectors != output_diffuse_radiance_hit_distance;
-		}
-
-		bool operator==(const Resources &p_other) const {
-			return motion_vectors == p_other.motion_vectors &&
-					normal_roughness == p_other.normal_roughness &&
-					view_z == p_other.view_z &&
-					diffuse_radiance_hit_distance == p_other.diffuse_radiance_hit_distance &&
-					output_diffuse_radiance_hit_distance == p_other.output_diffuse_radiance_hit_distance;
-		}
-	};
-
-	struct DebugTextures {
-		RID temporal_signal;
-		RID moments;
-		RID history_normal_roughness;
-
-		bool is_valid() const {
-			return temporal_signal.is_valid() && moments.is_valid() && history_normal_roughness.is_valid();
+			return motion_vectors.is_valid() && normal_roughness.is_valid() && view_z.is_valid() && previous_view_z.is_valid() &&
+					radiance_hit_distance.is_valid() && output_radiance_hit_distance.is_valid() &&
+					radiance_hit_distance != output_radiance_hit_distance &&
+					motion_vectors != output_radiance_hit_distance;
 		}
 	};
 
 	static bool is_supported();
 	static constexpr uint32_t get_atrous_iteration_count(Quality p_quality) {
-		return p_quality == QUALITY_LOW ? 2u : (p_quality == QUALITY_MEDIUM ? 3u : 4u);
+		return p_quality == QUALITY_LOW ? 2u : (p_quality == QUALITY_MEDIUM ? 3u : 5u);
 	}
 
 	Error denoise(uint32_t p_view_id, const FrameSettings &p_frame, const Resources &p_resources);
-	DebugTextures get_debug_textures(uint32_t p_view_id) const;
 	void clear();
 
 	HDDAGIScreenProbeSVGF();

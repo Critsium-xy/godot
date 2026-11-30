@@ -73,16 +73,10 @@ public:
 	};
 
 	enum DynamicGICascadeFormat {
-		DYNAMIC_GI_CASCADE_FORMAT_16x8x16,
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16,
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT,
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT,
-	};
-
-	enum DynamicGIScreenProbeMode {
-		DYNAMIC_GI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED,
-		DYNAMIC_GI_SCREEN_PROBE_MODE_DIRECTIONAL_GATHER,
-		DYNAMIC_GI_SCREEN_PROBE_MODE_MAX,
+		DYNAMIC_GI_CASCADE_FORMAT_16X8X16,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT,
 	};
 
 #ifndef DISABLE_DEPRECATED
@@ -198,7 +192,7 @@ private:
 	bool dynamic_gi_enabled = false;
 	int dynamic_gi_cascades = 4;
 	float dynamic_gi_min_cell_size = 0.2;
-	DynamicGICascadeFormat dynamic_gi_cascade_format = DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT;
+	DynamicGICascadeFormat dynamic_gi_cascade_format = DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT;
 	bool dynamic_gi_use_occlusion = false;
 	float dynamic_gi_bounce_feedback = 0.5;
 	bool dynamic_gi_read_sky_light = true;
@@ -206,8 +200,6 @@ private:
 	float dynamic_gi_normal_bias = 1.1;
 	float dynamic_gi_probe_bias = 1.1;
 	bool dynamic_gi_screen_probes_enabled = false;
-	DynamicGIScreenProbeMode dynamic_gi_screen_probe_mode = DYNAMIC_GI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED;
-	int dynamic_gi_screen_probe_size = 1;
 	float dynamic_gi_screen_probe_normal_bias = 1.1;
 	Vector3 dynamic_gi_camera_local_anchor_offset;
 	float dynamic_gi_cascade_forward_offset = 0.0;
@@ -412,10 +404,6 @@ public:
 	float get_dynamic_gi_probe_bias() const;
 	void set_dynamic_gi_screen_probes_enabled(bool p_enabled);
 	bool is_dynamic_gi_screen_probes_enabled() const;
-	void set_dynamic_gi_screen_probe_mode(DynamicGIScreenProbeMode p_mode);
-	DynamicGIScreenProbeMode get_dynamic_gi_screen_probe_mode() const;
-	void set_dynamic_gi_screen_probe_size(int p_size);
-	int get_dynamic_gi_screen_probe_size() const;
 	void set_dynamic_gi_screen_probe_normal_bias(float p_bias);
 	float get_dynamic_gi_screen_probe_normal_bias() const;
 	void set_dynamic_gi_camera_local_anchor_offset(const Vector3 &p_offset);
@@ -571,7 +559,6 @@ VARIANT_ENUM_CAST(Environment::AmbientSource)
 VARIANT_ENUM_CAST(Environment::ReflectionSource)
 VARIANT_ENUM_CAST(Environment::ToneMapper)
 VARIANT_ENUM_CAST(Environment::DynamicGICascadeFormat)
-VARIANT_ENUM_CAST(Environment::DynamicGIScreenProbeMode)
 #ifndef DISABLE_DEPRECATED
 VARIANT_ENUM_CAST(Environment::SDFGIYScale)
 #endif

@@ -746,10 +746,6 @@ ObjectID Node3DEditorViewport::_select_ray(const Point2 &p_pos) const {
 	Vector3 pos = get_ray_pos(p_pos);
 	Vector2 shrinked_pos = p_pos;
 
-	if (viewport->get_debug_draw() == Viewport::DEBUG_DRAW_HDDAGI_PROBES) {
-		RS::get_singleton()->hddagi_set_debug_probe_select(pos, ray);
-	}
-
 	HashSet<Ref<EditorNode3DGizmo>> found_gizmos;
 
 	Node *edited_scene = get_tree()->get_edited_scene_root();
@@ -4651,8 +4647,6 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 		case VIEW_DISPLAY_DEBUG_AREA_LIGHT_ATLAS:
 		case VIEW_DISPLAY_DEBUG_HDDAGI:
 		case VIEW_DISPLAY_DEBUG_HDDAGI_PROBES:
-		case VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES:
-		case VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_REFLECTIONS:
 		case VIEW_DISPLAY_DEBUG_RT_SCENE:
 		case VIEW_DISPLAY_DEBUG_RT_SCENE_LOD:
 		case VIEW_DISPLAY_DEBUG_GI_BUFFER:
@@ -4687,8 +4681,6 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				VIEW_DISPLAY_DEBUG_AREA_LIGHT_ATLAS,
 				VIEW_DISPLAY_DEBUG_HDDAGI,
 				VIEW_DISPLAY_DEBUG_HDDAGI_PROBES,
-				VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES,
-				VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_REFLECTIONS,
 				VIEW_DISPLAY_DEBUG_RT_SCENE,
 				VIEW_DISPLAY_DEBUG_RT_SCENE_LOD,
 				VIEW_DISPLAY_DEBUG_CLUSTER_OMNI_LIGHTS,
@@ -4723,8 +4715,6 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				Viewport::DEBUG_DRAW_AREA_LIGHT_ATLAS,
 				Viewport::DEBUG_DRAW_HDDAGI,
 				Viewport::DEBUG_DRAW_HDDAGI_PROBES,
-				Viewport::DEBUG_DRAW_HDDAGI_SCREEN_PROBES,
-				Viewport::DEBUG_DRAW_HDDAGI_SCREEN_PROBE_REFLECTIONS,
 				Viewport::DEBUG_DRAW_RT_SCENE,
 				Viewport::DEBUG_DRAW_RT_SCENE_LOD,
 				Viewport::DEBUG_DRAW_CLUSTER_OMNI_LIGHTS,
@@ -7049,14 +7039,10 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("VoxelGI Emission"), VIEW_DISPLAY_DEBUG_VOXEL_GI_EMISSION, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Requires a visible VoxelGI node that has been baked to have a visible effect."));
 	display_submenu->add_separator();
-	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Dynamic GI Cascades"), VIEW_DISPLAY_DEBUG_HDDAGI, SupportedRenderingMethods::FORWARD_PLUS,
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Voxels"), VIEW_DISPLAY_DEBUG_HDDAGI, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Requires Dynamic GI to be enabled in Environment to have a visible effect."));
-	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Dynamic GI Probes"), VIEW_DISPLAY_DEBUG_HDDAGI_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
-			TTRC("Left-click a Dynamic GI probe to display its occlusion information (white = not occluded, red = fully occluded).\nRequires Dynamic GI to be enabled in Environment to have a visible effect."));
-	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Dynamic GI Screen Probes"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
-			TTRC("Displays a 3x3 montage of screen-probe tracing and filtering data. Requires Dynamic GI to be enabled in Environment to have a visible effect."));
-	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Dynamic GI Screen Probe Reflections"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_REFLECTIONS, SupportedRenderingMethods::FORWARD_PLUS,
-			TTRC("Displays a 3x3 montage of screen-probe reflection tracing and SVGF convergence data.\nRequires Dynamic GI to be enabled in Environment."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Probes"), VIEW_DISPLAY_DEBUG_HDDAGI_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Displays the closest cascade of HDDAGI world-space irradiance probes."));
 	display_submenu->add_separator();
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Ray Tracing Scene (Albedo)"), VIEW_DISPLAY_DEBUG_RT_SCENE, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Visualizes the simplified hardware ray tracing proxy scene (extracted albedo, emission, transparency, and BVH triangle wireframe) seen by RT Reflections and RTGI."));

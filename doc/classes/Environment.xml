@@ -119,19 +119,13 @@
 			Used for unocclusion. If unsure, leave this value unmodified.
 		</member>
 		<member name="dynamic_gi_probe_bias" type="float" setter="set_dynamic_gi_probe_bias" getter="get_dynamic_gi_probe_bias" default="1.1">
-			Bias used for probe raytracing.
+			Bias used for probe and reflection raytracing.
 		</member>
 		<member name="dynamic_gi_read_sky_light" type="bool" setter="set_dynamic_gi_read_sky_light" getter="is_dynamic_gi_reading_sky_light" default="true">
 			Allows Dynamic GI probes to sample sky light when rays miss geometry.
 		</member>
-		<member name="dynamic_gi_screen_probe_mode" type="int" setter="set_dynamic_gi_screen_probe_mode" getter="get_dynamic_gi_screen_probe_mode" enum="Environment.DynamicGIScreenProbeMode" default="0">
-			Screen-probe sampling mode. Directional Gather uses adaptive 8 × 8 sampling and ignores stochastic-only settings.
-		</member>
 		<member name="dynamic_gi_screen_probe_normal_bias" type="float" setter="set_dynamic_gi_screen_probe_normal_bias" getter="get_dynamic_gi_screen_probe_normal_bias" default="1.1">
 			Normal bias for screen-probe rays.
-		</member>
-		<member name="dynamic_gi_screen_probe_size" type="int" setter="set_dynamic_gi_screen_probe_size" getter="get_dynamic_gi_screen_probe_size" default="1">
-			Size of each stochastic screen probe in internal GI pixels. Smaller values increase detail and GPU cost.
 		</member>
 		<member name="dynamic_gi_screen_probes_enabled" type="bool" setter="set_dynamic_gi_screen_probes_enabled" getter="is_dynamic_gi_screen_probes_enabled" default="false">
 			Enables screen probes for finer Dynamic GI detail.
@@ -291,7 +285,7 @@
 			Compatibility alias for [member dynamic_gi_filter_probes].
 		</member>
 		<member name="sdfgi_y_scale" type="int" setter="set_sdfgi_y_scale" getter="get_sdfgi_y_scale" enum="Environment.SDFGIYScale" deprecated="Use [member dynamic_gi_cascade_format] instead.">
-			Maps the old SDFGI Y scales to Dynamic GI cascade formats: 50% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT], 75% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT], and 100% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16]. When reading, [constant DYNAMIC_GI_CASCADE_FORMAT_16x8x16] has no exact SDFGI equivalent and is reported as [constant SDFGI_Y_SCALE_50_PERCENT] because it covers the same vertical range.
+			Maps the old SDFGI Y scales to Dynamic GI cascade formats: 50% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT], 75% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT], and 100% maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16]. When reading, [constant DYNAMIC_GI_CASCADE_FORMAT_16X8X16] has no exact SDFGI equivalent and is reported as [constant SDFGI_Y_SCALE_50_PERCENT] because it covers the same vertical range.
 		</member>
 		<member name="sky" type="Sky" setter="set_sky" getter="get_sky">
 			The [Sky] resource used for this [Environment].
@@ -513,35 +507,26 @@
 		<constant name="FOG_MODE_DEPTH" value="1" enum="FogMode">
 			Use a simple fog model defined by start and end positions and a custom curve. While not physically accurate, this model can be useful when you need more artistic control.
 		</constant>
-		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16x8x16" value="0" enum="DynamicGICascadeFormat">
+		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16X8X16" value="0" enum="DynamicGICascadeFormat">
 			Uses a half-height 16 × 8 × 16 cascade format.
 		</constant>
-		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16x16x16" value="1" enum="DynamicGICascadeFormat">
+		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16X16X16" value="1" enum="DynamicGICascadeFormat">
 			Uses a full-height 16 × 16 × 16 cascade format.
 		</constant>
-		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT" value="2" enum="DynamicGICascadeFormat">
+		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT" value="2" enum="DynamicGICascadeFormat">
 			Uses a 16 × 16 × 16 cascade format scaled to 75% height. This is the default.
 		</constant>
-		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT" value="3" enum="DynamicGICascadeFormat">
+		<constant name="DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT" value="3" enum="DynamicGICascadeFormat">
 			Uses a 16 × 16 × 16 cascade format scaled to 50% height.
 		</constant>
-		<constant name="DYNAMIC_GI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED" value="0" enum="DynamicGIScreenProbeMode">
-			Uses stochastic sampling for each screen probe.
+		<constant name="SDFGI_Y_SCALE_50_PERCENT" value="0" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT] instead.">
+			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT] when used by the deprecated SDFGI compatibility API.
 		</constant>
-		<constant name="DYNAMIC_GI_SCREEN_PROBE_MODE_DIRECTIONAL_GATHER" value="1" enum="DynamicGIScreenProbeMode">
-			Uses adaptive 8 × 8 directional sampling for each screen probe.
+		<constant name="SDFGI_Y_SCALE_75_PERCENT" value="1" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT] instead.">
+			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT] when used by the deprecated SDFGI compatibility API.
 		</constant>
-		<constant name="DYNAMIC_GI_SCREEN_PROBE_MODE_MAX" value="2" enum="DynamicGIScreenProbeMode">
-			Represents the size of the [enum DynamicGIScreenProbeMode] enum.
-		</constant>
-		<constant name="SDFGI_Y_SCALE_50_PERCENT" value="0" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT] instead.">
-			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT] when used by the deprecated SDFGI compatibility API.
-		</constant>
-		<constant name="SDFGI_Y_SCALE_75_PERCENT" value="1" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT] instead.">
-			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT] when used by the deprecated SDFGI compatibility API.
-		</constant>
-		<constant name="SDFGI_Y_SCALE_100_PERCENT" value="2" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16] instead.">
-			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16x16x16] when used by the deprecated SDFGI compatibility API.
+		<constant name="SDFGI_Y_SCALE_100_PERCENT" value="2" enum="SDFGIYScale" deprecated="Use [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16] instead.">
+			Maps to [constant DYNAMIC_GI_CASCADE_FORMAT_16X16X16] when used by the deprecated SDFGI compatibility API.
 		</constant>
 	</constants>
 </class>

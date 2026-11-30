@@ -1422,9 +1422,8 @@
 			<param index="9" name="normal_bias" type="float" />
 			<param index="10" name="reflection_bias" type="float" />
 			<param index="11" name="probe_bias" type="float" />
-			<param index="12" name="occlusion_bias" type="float" />
-			<param index="13" name="filter_reflection" type="bool" />
-			<param index="14" name="filter_ambient" type="bool" />
+			<param index="12" name="filter_reflection" type="bool" />
+			<param index="13" name="filter_ambient" type="bool" />
 			<description>
 				Configures Dynamic GI (HDDAGI) for the specified environment RID. See [code]dynamic_gi_*[/code] properties in [Environment] for more information.
 			</description>
@@ -1470,11 +1469,9 @@
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
 			<param index="1" name="enable" type="bool" />
-			<param index="2" name="probe_size" type="int" />
-			<param index="3" name="normal_bias" type="float" />
-			<param index="4" name="mode" type="int" enum="RenderingServer.EnvironmentHDDAGIScreenProbeMode" default="0" />
+			<param index="2" name="normal_bias" type="float" />
 			<description>
-				Configures Dynamic GI screen probes for [param env]. [param probe_size] only applies to [constant ENV_HDDAGI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED].
+				Configures Directional Gather screen probes for the environment.
 			</description>
 		</method>
 		<method name="environment_set_sdfgi" deprecated="Use [method environment_set_hddagi] instead.">
@@ -5732,13 +5729,10 @@
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering methods.
 		</constant>
 		<constant name="VIEWPORT_DEBUG_DRAW_HDDAGI" value="16" enum="ViewportDebugDraw">
-			Draws Dynamic GI (HDDAGI) cascade data. This is the data structure used to bounce lighting and create reflections.
-			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+			Visualizes the world-space voxel lighting used by HDDAGI. This mode is only supported when using the Forward+ rendering method.
 		</constant>
 		<constant name="VIEWPORT_DEBUG_DRAW_HDDAGI_PROBES" value="17" enum="ViewportDebugDraw">
-			Draws the probes of the first Dynamic GI cascade (HDDAGI).
-			When in the editor, left-clicking a probe will display additional bright dots that show its occlusion information. A white dot means the light is not occluded at all at the dot's position, while a red dot means the light is fully occluded. Intermediate values are possible.
-			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+			Displays the closest cascade of HDDAGI world-space irradiance probes over the scene. This mode is only supported when using the Forward+ rendering method.
 		</constant>
 		<constant name="VIEWPORT_DEBUG_DRAW_GI_BUFFER" value="18" enum="ViewportDebugDraw">
 			Draws the global illumination buffer from [VoxelGI] or Dynamic GI. Requires [VoxelGI] (at least one visible baked VoxelGI node) or Dynamic GI ([member Environment.dynamic_gi_enabled]) to be enabled to have a visible effect.
@@ -5774,14 +5768,6 @@
 		<constant name="VIEWPORT_DEBUG_DRAW_INTERNAL_BUFFER" value="26" enum="ViewportDebugDraw">
 			Internal buffer is drawn instead of regular scene so you can see the per-pixel output that will be used by post-processing effects.
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering methods.
-		</constant>
-		<constant name="VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBES" value="29" enum="ViewportDebugDraw">
-			Draws a 3×3 debug view of Dynamic GI screen-probe data.
-			[b]Note:[/b] Only supported when using the Forward+ rendering method.
-		</constant>
-		<constant name="VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_REFLECTIONS" value="30" enum="ViewportDebugDraw">
-			Draws Dynamic GI screen-probe reflection debug data.
-			[b]Note:[/b] Only supported when using the Forward+ rendering method.
 		</constant>
 		<constant name="VIEWPORT_VRS_DISABLED" value="0" enum="ViewportVRSMode">
 			Variable rate shading is disabled.
@@ -5977,29 +5963,20 @@
 		<constant name="ENV_SSIL_QUALITY_ULTRA" value="4" enum="EnvironmentSSILQuality">
 			Highest quality screen-space indirect lighting. Uses the adaptive target setting which can be dynamically adjusted to smoothly balance performance and visual quality.
 		</constant>
-		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16x8x16" value="0" enum="EnvironmentHDDAGICascadeFormat">
+		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16X8X16" value="0" enum="EnvironmentHDDAGICascadeFormat">
 			Uses a half-height cascade format for Dynamic GI (HDDAGI).
 		</constant>
-		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16x16x16" value="1" enum="EnvironmentHDDAGICascadeFormat">
+		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16X16X16" value="1" enum="EnvironmentHDDAGICascadeFormat">
 			Uses a full-resolution cascade format for Dynamic GI (HDDAGI).
 		</constant>
-		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT" value="2" enum="EnvironmentHDDAGICascadeFormat">
+		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT" value="2" enum="EnvironmentHDDAGICascadeFormat">
 			Uses the full-resolution Dynamic GI cascade layout with the 75% height variant.
 		</constant>
-		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT" value="3" enum="EnvironmentHDDAGICascadeFormat">
+		<constant name="ENV_HDDAGI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT" value="3" enum="EnvironmentHDDAGICascadeFormat">
 			Uses the full-resolution Dynamic GI cascade layout with the 50% height variant.
 		</constant>
 		<constant name="ENV_HDDAGI_CASCADE_FORMAT_MAX" value="4" enum="EnvironmentHDDAGICascadeFormat">
 			Represents the size of the [enum EnvironmentHDDAGICascadeFormat] enum.
-		</constant>
-		<constant name="ENV_HDDAGI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED" value="0" enum="EnvironmentHDDAGIScreenProbeMode">
-			Uses stochastic sampling for each screen probe.
-		</constant>
-		<constant name="ENV_HDDAGI_SCREEN_PROBE_MODE_DIRECTIONAL_GATHER" value="1" enum="EnvironmentHDDAGIScreenProbeMode">
-			Uses adaptive 8 × 8 directional sampling for each screen probe.
-		</constant>
-		<constant name="ENV_HDDAGI_SCREEN_PROBE_MODE_MAX" value="2" enum="EnvironmentHDDAGIScreenProbeMode">
-			Represents the size of the [enum EnvironmentHDDAGIScreenProbeMode] enum.
 		</constant>
 		<constant name="ENV_HDDAGI_CONVERGE_IN_6_FRAMES" value="0" enum="EnvironmentHDDAGIFramesToConverge">
 			Converges Dynamic GI (HDDAGI) in 6 frames. This is the most responsive option, but produces lower-quality lighting.
@@ -6142,7 +6119,10 @@
 		<constant name="INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING" value="3" enum="InstanceFlags">
 			Always draw, even if the instance would be culled by occlusion culling. Does not affect view frustum culling.
 		</constant>
-		<constant name="INSTANCE_FLAG_MAX" value="4" enum="InstanceFlags">
+		<constant name="INSTANCE_FLAG_HDDAGI_RIGID" value="4" enum="InstanceFlags">
+			Updates the mesh in HDDAGI when the instance moves. See [constant GeometryInstance3D.GI_MODE_RIGID].
+		</constant>
+		<constant name="INSTANCE_FLAG_MAX" value="5" enum="InstanceFlags">
 			Represents the size of the [enum InstanceFlags] enum.
 		</constant>
 		<constant name="SHADOW_CASTING_SETTING_OFF" value="0" enum="ShadowCastingSetting">
@@ -6455,13 +6435,13 @@
 		<constant name="VIEWPORT_DEBUG_DRAW_SDFGI_PROBES" value="17" enum="ViewportDebugDraw" deprecated="Use [constant VIEWPORT_DEBUG_DRAW_HDDAGI_PROBES] instead.">
 			Alias for [constant VIEWPORT_DEBUG_DRAW_HDDAGI_PROBES].
 		</constant>
-		<constant name="ENV_SDFGI_Y_SCALE_50_PERCENT" value="0" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT] instead.">
+		<constant name="ENV_SDFGI_Y_SCALE_50_PERCENT" value="0" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT] instead.">
 			Uses the HDDAGI cascade format with 50% height.
 		</constant>
-		<constant name="ENV_SDFGI_Y_SCALE_75_PERCENT" value="1" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT] instead.">
+		<constant name="ENV_SDFGI_Y_SCALE_75_PERCENT" value="1" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT] instead.">
 			Uses the HDDAGI cascade format with 75% height.
 		</constant>
-		<constant name="ENV_SDFGI_Y_SCALE_100_PERCENT" value="2" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16x16x16] instead.">
+		<constant name="ENV_SDFGI_Y_SCALE_100_PERCENT" value="2" enum="EnvironmentSDFGIYScale" deprecated="Use [constant ENV_HDDAGI_CASCADE_FORMAT_16X16X16] instead.">
 			Uses the full-height HDDAGI cascade format.
 		</constant>
 		<constant name="ENV_SDFGI_RAY_COUNT_4" value="0" enum="EnvironmentSDFGIRayCount" deprecated="HDDAGI does not expose a ray-count setting; this constant has no effect.">

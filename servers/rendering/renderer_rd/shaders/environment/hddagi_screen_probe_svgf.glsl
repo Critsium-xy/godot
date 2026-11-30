@@ -4,7 +4,18 @@
 
 #VERSION_DEFINES
 
+#if defined(SVGF_SPECULAR) || defined(MODE_SPECULAR_SPATIAL)
+#include "hddagi_specular_surface_inc.glsl"
+#endif
+
+#ifdef ATROUS_STEP_SIZE
+#if ATROUS_STEP_SIZE <= 2
+#define ATROUS_SHARED
+#endif
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+#else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	uvec4 control; // Mode controls: history valid / stride, history-fix frame count / A-Trous flags, current/previous orthographic bits.
@@ -39,25 +50,19 @@ layout(set = 0, binding = 6) uniform texture2D previous_normal_roughness_input;
 layout(set = 0, binding = 7) uniform texture2D previous_view_z_input;
 layout(set = 0, binding = 8) uniform sampler nearest_sampler;
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D current_signal_output;
+#ifdef SVGF_SPECULAR
+layout(rg16f, set = 0, binding = 10) uniform restrict writeonly image2D current_moments_output;
+#else
 layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image2D current_moments_output;
-layout(rgba8, set = 0, binding = 11) uniform restrict writeonly image2D current_normal_roughness_output;
-layout(r32f, set = 0, binding = 12) uniform restrict writeonly image2D current_view_z_output;
-
-const int SPECULAR_NEIGHBORHOOD_RADIUS = 2;
-const int SPECULAR_NEIGHBORHOOD_SHARED_SIZE = 12;
-const int SPECULAR_NEIGHBORHOOD_SHARED_COUNT = SPECULAR_NEIGHBORHOOD_SHARED_SIZE * SPECULAR_NEIGHBORHOOD_SHARED_SIZE;
-shared vec4 specular_neighborhood_ycocg[SPECULAR_NEIGHBORHOOD_SHARED_SIZE][SPECULAR_NEIGHBORHOOD_SHARED_SIZE];
-
 #endif
+layout(rgba8, set = 0, binding = 11) uniform restrict writeonly image2D current_normal_roughness_output;
 
-#ifdef MODE_SPECULAR_RECONSTRUCT
-
-layout(set = 0, binding = 0) uniform texture2D reconstruction_signal_input;
-layout(set = 0, binding = 1) uniform texture2D reconstruction_normal_roughness_input;
-layout(set = 0, binding = 2) uniform texture2D reconstruction_view_z_input;
-layout(set = 0, binding = 3) uniform texture2D reconstruction_motion_input;
-layout(set = 0, binding = 4) uniform sampler reconstruction_nearest_sampler;
-layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D reconstruction_signal_output;
+const int TEMPORAL_NEIGHBORHOOD_RADIUS = 2;
+#ifdef SVGF_SPECULAR
+const int TEMPORAL_NEIGHBORHOOD_SHARED_SIZE = 12;
+const int TEMPORAL_NEIGHBORHOOD_SHARED_COUNT = TEMPORAL_NEIGHBORHOOD_SHARED_SIZE * TEMPORAL_NEIGHBORHOOD_SHARED_SIZE;
+shared vec4 temporal_neighborhood_ycocg[TEMPORAL_NEIGHBORHOOD_SHARED_SIZE][TEMPORAL_NEIGHBORHOOD_SHARED_SIZE];
+#endif
 
 #endif
 
@@ -69,7 +74,7 @@ layout(set = 0, binding = 2) uniform texture2D history_fix_normal_input;
 layout(set = 0, binding = 3) uniform texture2D history_fix_view_z_input;
 layout(set = 0, binding = 4) uniform sampler nearest_sampler;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D history_fix_signal_output;
-layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D history_fix_moments_output;
+layout(rg16f, set = 0, binding = 6) uniform restrict writeonly image2D history_fix_moments_output;
 
 #endif
 
@@ -81,9 +86,6 @@ layout(set = 0, binding = 2) uniform texture2D current_normal_roughness_input;
 layout(set = 0, binding = 3) uniform texture2D current_view_z_input;
 layout(set = 0, binding = 4) uniform sampler nearest_sampler;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D filtered_signal_output;
-layout(set = 0, binding = 6) uniform texture2D current_raw_signal_input;
-layout(set = 0, binding = 7) uniform texture2D current_roughness_input;
-layout(set = 0, binding = 8) uniform texture2D current_motion_input;
 
 #endif
 
@@ -91,15 +93,8 @@ const vec3 LUMINANCE_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
 const float FP16_MAX = 65504.0;
 const float HISTORY_LENGTH_STORAGE_SCALE = 255.0;
 const float MOMENT_LUMINANCE_SCALE = 64.0;
+const float DIFFUSE_SIGNAL_SCALE = 1.0 / 512.0;
 const float MOMENT_LUMINANCE_MAX = 255.0;
-const float SPECULAR_METADATA_QUANTIZATION = 31.0;
-const float SPECULAR_HIT_METADATA_QUANTIZATION = 7.0;
-const float SPECULAR_SOURCE_METADATA_QUANTIZATION = 3.0;
-const float SPECULAR_HIT_LOG_RANGE = 16.0;
-const float SPECULAR_MOMENT_LUMINANCE_SCALE = 16.0;
-const float SPECULAR_DENOISER_TONEMAP_RANGE = 10.0;
-const float SPECULAR_DENOISER_INV_TONEMAP_RANGE = 1.0 / SPECULAR_DENOISER_TONEMAP_RANGE;
-const float SPECULAR_DENOISER_MAX_LUMINANCE = 8.0;
 
 bool svgf_finite_float(float value) {
 	return !isnan(value) && !isinf(value);
@@ -121,27 +116,6 @@ float svgf_luminance(vec3 value) {
 	return max(dot(max(value, vec3(0.0)), LUMINANCE_WEIGHTS), 0.0);
 }
 
-vec3 svgf_specular_project_denoiser_space(vec3 value) {
-	value = max(value, vec3(0.0));
-	float signal_luminance = svgf_luminance(value);
-	if (signal_luminance > SPECULAR_DENOISER_MAX_LUMINANCE) {
-		value *= SPECULAR_DENOISER_MAX_LUMINANCE / signal_luminance;
-	}
-	return value;
-}
-
-vec3 svgf_specular_to_denoiser_space(vec3 value) {
-	value = max(value, vec3(0.0));
-	value /= 1.0 + svgf_luminance(value) * SPECULAR_DENOISER_INV_TONEMAP_RANGE;
-	return svgf_specular_project_denoiser_space(value);
-}
-
-vec3 svgf_specular_from_denoiser_space(vec3 value) {
-	value = svgf_specular_project_denoiser_space(value);
-	float inverse_weight = 1.0 / max(1.0 - svgf_luminance(value) * SPECULAR_DENOISER_INV_TONEMAP_RANGE, 1e-3);
-	return value * inverse_weight;
-}
-
 vec3 svgf_rgb_to_ycocg(vec3 value) {
 	return vec3(
 			dot(value, vec3(0.25, 0.5, 0.25)),
@@ -153,13 +127,9 @@ vec3 svgf_ycocg_to_rgb(vec3 value) {
 	return vec3(value.x + value.y - value.z, value.x + value.z, value.x - value.y - value.z);
 }
 
-float svgf_filter_luminance(vec3 value, bool specular_mode) {
+float svgf_filter_luminance(vec3 value) {
 	float luminance = svgf_luminance(value);
-	return specular_mode ? min(luminance * SPECULAR_MOMENT_LUMINANCE_SCALE, MOMENT_LUMINANCE_MAX) : luminance * MOMENT_LUMINANCE_SCALE;
-}
-
-float svgf_hit_log(float hit_distance) {
-	return log2(1.0 + clamp(hit_distance, 0.0, FP16_MAX)) / SPECULAR_HIT_LOG_RANGE;
+	return luminance * MOMENT_LUMINANCE_SCALE;
 }
 
 vec4 svgf_sanitize_signal(vec4 value) {
@@ -169,45 +139,12 @@ vec4 svgf_sanitize_signal(vec4 value) {
 	return clamp(value, vec4(0.0), vec4(FP16_MAX));
 }
 
-vec2 svgf_unpack_specular_roughness_source(float packed_value) {
-	float packed = floor(clamp(packed_value, 0.0, 1.0) * 255.0 + 0.5);
-	float screen_source = floor(packed / 128.0);
-	float roughness_bin = packed - screen_source * 128.0;
-	return vec2(roughness_bin / 127.0, screen_source);
-}
-
-float svgf_pack_specular_metadata(float roughness, float hit_distance, float screen_confidence) {
-	float roughness_bin = floor(clamp(roughness, 0.0, 1.0) * SPECULAR_METADATA_QUANTIZATION + 0.5);
-	float hit_bin = floor(clamp(svgf_hit_log(hit_distance), 0.0, 1.0) * SPECULAR_HIT_METADATA_QUANTIZATION + 0.5);
-	float source_bin = floor(clamp(screen_confidence, 0.0, 1.0) * SPECULAR_SOURCE_METADATA_QUANTIZATION + 0.5);
-	return (roughness_bin * 32.0 + hit_bin * 4.0 + source_bin) / 1023.0;
-}
-
-vec3 svgf_unpack_specular_metadata(float metadata) {
-	float packed = floor(clamp(metadata, 0.0, 1.0) * 1023.0 + 0.5);
-	float roughness_bin = floor(packed / 32.0);
-	float remainder = packed - roughness_bin * 32.0;
-	float hit_bin = floor(remainder / 4.0);
-	float source_bin = remainder - hit_bin * 4.0;
-	return vec3(
-			roughness_bin / SPECULAR_METADATA_QUANTIZATION,
-			hit_bin / SPECULAR_HIT_METADATA_QUANTIZATION,
-			source_bin / SPECULAR_SOURCE_METADATA_QUANTIZATION);
-}
-
-bool svgf_decode_normal(vec4 encoded, out vec3 r_normal) {
-	vec3 unpacked = encoded.xyz * 2.0 - 1.0;
-	float length_squared = dot(unpacked, unpacked);
-	if (!svgf_finite_vec3(unpacked) || !(length_squared > 1e-6)) {
-		r_normal = vec3(0.0, 0.0, 1.0);
-		return false;
-	}
-	r_normal = unpacked * inversesqrt(length_squared);
-	return true;
+vec3 svgf_decode_normal(vec4 encoded) {
+	return normalize(encoded.xyz * 2.0 - 1.0);
 }
 
 bool svgf_valid_view_z(float view_z) {
-	return svgf_finite_float(view_z) && view_z > 0.0 && view_z <= params.tuning.x;
+	return view_z > 0.0 && view_z <= params.tuning.x;
 }
 
 #if defined(MODE_TEMPORAL) || defined(MODE_HISTORY_FIX)
@@ -215,8 +152,6 @@ bool svgf_valid_view_z(float view_z) {
 bool svgf_reconstruct_view(mat4 inv_projection, vec2 uv, float view_z, bool orthographic, out vec3 r_view_position) {
 	vec2 ndc = uv * 2.0 - 1.0;
 	if (!orthographic) {
-		// A homogeneous point defines the ray for perspective and asymmetric frusta;
-		// its W division cancels when scaled to View Z.
 		vec3 point_h = (inv_projection * vec4(ndc, 0.5, 1.0)).xyz;
 		if (!svgf_finite_vec3(point_h) || abs(point_h.z) <= 1e-7) {
 			r_view_position = vec3(0.0);
@@ -243,141 +178,11 @@ bool svgf_reconstruct_view(mat4 inv_projection, vec2 uv, float view_z, bool orth
 	return svgf_finite_vec3(r_view_position);
 }
 
-bool svgf_decode_surface_metadata(vec2 packed_metadata, out vec2 r_surface_uv_offset, out bool r_dynamic) {
-	r_dynamic = packed_metadata.y > 1.0;
-	r_surface_uv_offset = vec2(packed_metadata.x, r_dynamic ? packed_metadata.y - 2.0 : packed_metadata.y);
-	return svgf_finite_vec2(r_surface_uv_offset) && all(lessThanEqual(abs(r_surface_uv_offset), vec2(1.0)));
-}
-
-#endif
-
-#ifdef MODE_SPECULAR_RECONSTRUCT
-
-const vec2 SPECULAR_RECONSTRUCTION_DISK[8] = vec2[](
-		vec2(0.3500, 0.0000), vec2(-0.3500, 0.0000),
-		vec2(-0.4424, 0.4054), vec2(0.4424, -0.4054),
-		vec2(0.0697, -0.7970), vec2(-0.0697, 0.7970),
-		vec2(0.6088, 0.7934), vec2(-0.6088, -0.7934));
-
-void svgf_specular_reconstruct_main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(reconstruction_signal_output);
-	if (any(greaterThanEqual(pixel, size))) {
-		return;
-	}
-
-	vec4 center_encoded_normal = texelFetch(sampler2D(reconstruction_normal_roughness_input, reconstruction_nearest_sampler), pixel, 0);
-	vec2 center_specular_guide = svgf_unpack_specular_roughness_source(center_encoded_normal.a);
-	float center_roughness = center_specular_guide.x;
-	vec4 center_signal = svgf_sanitize_signal(texelFetch(sampler2D(reconstruction_signal_input, reconstruction_nearest_sampler), pixel, 0));
-	if (center_roughness < 0.10 || center_roughness >= 0.40) {
-		imageStore(reconstruction_signal_output, pixel, center_signal);
-		return;
-	}
-
-	float center_view_z = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), pixel, 0).r;
-	vec4 center_motion = texelFetch(sampler2D(reconstruction_motion_input, reconstruction_nearest_sampler), pixel, 0);
-	vec3 center_normal;
-	if (!svgf_valid_view_z(center_view_z) || !svgf_decode_normal(center_encoded_normal, center_normal) || !svgf_finite_vec4(center_motion)) {
-		imageStore(reconstruction_signal_output, pixel, center_signal);
-		return;
-	}
-
-	uint reconstruction_quality = min(params.control.z >> 2u, 2u);
-	float quality_response = float(reconstruction_quality) * 0.5;
-	float signal_resolution_scale = (params.control.x & 4u) != 0u ? 1.0 : 0.5;
-	float maximum_radius = mix(4.0, 6.0, quality_response) * signal_resolution_scale;
-	float filter_radius = maximum_radius * clamp(center_roughness * 8.0, 0.0, 1.0);
-	int sample_count = 2 + int(reconstruction_quality) * 2;
-	float broad_lobe_response = smoothstep(0.10, 0.30, center_roughness);
-	float reconstruction_response = smoothstep(0.10, 0.16, center_roughness) * (1.0 - smoothstep(0.34, 0.40, center_roughness));
-	float normal_power = params.atrous.x * mix(1.0, 0.35, broad_lobe_response);
-	bool center_dynamic = center_motion.w > 1.0;
-	bool center_far_hit = center_signal.a >= 65000.0;
-
-	float depth_left = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), max(pixel - ivec2(1, 0), ivec2(0)), 0).r;
-	float depth_right = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), min(pixel + ivec2(1, 0), size - 1), 0).r;
-	float depth_up = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), max(pixel - ivec2(0, 1), ivec2(0)), 0).r;
-	float depth_down = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), min(pixel + ivec2(0, 1), size - 1), 0).r;
-	float gradient_left = svgf_valid_view_z(depth_left) ? center_view_z - depth_left : 0.0;
-	float gradient_right = svgf_valid_view_z(depth_right) ? depth_right - center_view_z : gradient_left;
-	float gradient_up = svgf_valid_view_z(depth_up) ? center_view_z - depth_up : 0.0;
-	float gradient_down = svgf_valid_view_z(depth_down) ? depth_down - center_view_z : gradient_up;
-	vec2 depth_gradient = vec2(
-			abs(gradient_left) < abs(gradient_right) ? gradient_left : gradient_right,
-			abs(gradient_up) < abs(gradient_down) ? gradient_up : gradient_down);
-	float base_plane_threshold = max(0.001, params.atrous.y * (((params.control.w & 1u) != 0u) ? 1.0 : center_view_z));
-
-	vec3 center_denoiser_signal = svgf_specular_to_denoiser_space(center_signal.rgb);
-	vec3 signal_sum = center_denoiser_signal * 2.0;
-	float weight_sum = 2.0;
-	for (int sample_index = 0; sample_index < 8; sample_index++) {
-		if (sample_index >= sample_count) {
-			break;
-		}
-		vec2 disk_sample = SPECULAR_RECONSTRUCTION_DISK[sample_index];
-		ivec2 offset = ivec2(round(disk_sample * filter_radius));
-		if (all(equal(offset, ivec2(0)))) {
-			continue;
-		}
-		ivec2 sample_pos = pixel + offset;
-		if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, size))) {
-			continue;
-		}
-
-		vec4 sample_motion = texelFetch(sampler2D(reconstruction_motion_input, reconstruction_nearest_sampler), sample_pos, 0);
-		if (!svgf_finite_vec4(sample_motion) || (sample_motion.w > 1.0) != center_dynamic) {
-			continue;
-		}
-		float sample_view_z = texelFetch(sampler2D(reconstruction_view_z_input, reconstruction_nearest_sampler), sample_pos, 0).r;
-		vec4 sample_encoded_normal = texelFetch(sampler2D(reconstruction_normal_roughness_input, reconstruction_nearest_sampler), sample_pos, 0);
-		vec3 sample_normal;
-		if (!svgf_valid_view_z(sample_view_z) || !svgf_decode_normal(sample_encoded_normal, sample_normal)) {
-			continue;
-		}
-		float normal_cosine = max(dot(center_normal, sample_normal), 0.0);
-		if (!(normal_cosine > 0.6)) {
-			continue;
-		}
-		float expected_depth_delta = dot(depth_gradient, vec2(offset));
-		float plane_threshold = base_plane_threshold * (1.0 + 0.35 * sqrt(float(dot(offset, offset))));
-		if (abs((sample_view_z - center_view_z) - expected_depth_delta) > plane_threshold) {
-			continue;
-		}
-
-		vec2 sample_specular_guide = svgf_unpack_specular_roughness_source(sample_encoded_normal.a);
-		if (sample_specular_guide.x >= 0.40) {
-			continue;
-		}
-		float roughness_delta = abs(sample_specular_guide.x - center_roughness);
-		float lobe_roughness = min(sample_specular_guide.x, center_roughness);
-		float narrow_lobe = 1.0 - smoothstep(0.05, 0.20, lobe_roughness);
-		float roughness_weight = exp2(-roughness_delta * mix(8.0, 32.0, narrow_lobe));
-		float route_mismatch_weight = 0.35 * smoothstep(0.16, 0.38, center_roughness);
-		float source_weight = sample_specular_guide.y == center_specular_guide.y ? 1.0 : route_mismatch_weight;
-		vec4 sample_signal = svgf_sanitize_signal(texelFetch(sampler2D(reconstruction_signal_input, reconstruction_nearest_sampler), sample_pos, 0));
-		bool sample_far_hit = sample_signal.a >= 65000.0;
-		float hit_class_weight = sample_far_hit == center_far_hit ? 1.0 : route_mismatch_weight;
-		float hit_weight = hit_class_weight * mix(exp2(-abs(svgf_hit_log(sample_signal.a) - svgf_hit_log(center_signal.a)) * 12.0), 1.0, broad_lobe_response * 0.5);
-		float radial_weight = max(1.0 - 0.35 * length(disk_sample), 0.5);
-		float weight = radial_weight * pow(normal_cosine, normal_power) * roughness_weight * source_weight * hit_weight;
-		if (!(weight > 1e-5) || !svgf_finite_float(weight)) {
-			continue;
-		}
-		signal_sum += svgf_specular_to_denoiser_space(sample_signal.rgb) * weight;
-		weight_sum += weight;
-	}
-
-	vec3 reconstructed_denoiser_signal = mix(center_denoiser_signal, signal_sum / max(weight_sum, 1e-5), reconstruction_response);
-	vec3 reconstructed_signal = svgf_specular_from_denoiser_space(reconstructed_denoiser_signal);
-	imageStore(reconstruction_signal_output, pixel, svgf_sanitize_signal(vec4(reconstructed_signal, center_signal.a)));
-}
-
 #endif
 
 #ifdef MODE_TEMPORAL
 
-bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec3 current_normal, vec3 current_normal_previous_view, vec3 expected_previous_position, out float r_history_length, out vec2 r_moments) {
+bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec3 current_normal, vec3 current_normal_previous_view, vec3 expected_previous_position, out float r_history_length, out vec2 r_moments, out float r_normal_agreement) {
 	r_history_length = 0.0;
 	r_moments = vec2(0.0);
 	if (!svgf_finite_vec3(expected_previous_position) || expected_previous_position.z >= -1e-5) {
@@ -386,20 +191,12 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	if (any(lessThan(tap_pos, ivec2(0))) || any(greaterThanEqual(tap_pos, size))) {
 		return false;
 	}
-	float previous_view_z = texelFetch(sampler2D(previous_view_z_input, nearest_sampler), tap_pos, 0).r;
+	float packed_view_z = texelFetch(sampler2D(previous_view_z_input, nearest_sampler), tap_pos, 0).r;
+	float previous_view_z = abs(packed_view_z);
 	vec4 previous_encoded_normal = texelFetch(sampler2D(previous_normal_roughness_input, nearest_sampler), tap_pos, 0);
-	vec3 previous_normal;
-	bool previous_normal_valid = svgf_decode_normal(previous_encoded_normal, previous_normal);
-	if (!previous_normal_valid || !svgf_valid_view_z(previous_view_z)) {
-		return false;
-	}
-	vec4 previous_moments_surface_offset = texelFetch(sampler2D(previous_moments_input, nearest_sampler), tap_pos, 0);
-	if (!svgf_finite_vec4(previous_moments_surface_offset)) {
-		return false;
-	}
-	vec2 previous_surface_uv_offset;
-	bool previous_dynamic;
-	if (!svgf_decode_surface_metadata(previous_moments_surface_offset.zw, previous_surface_uv_offset, previous_dynamic) || previous_dynamic != current_dynamic) {
+	vec3 previous_normal = svgf_decode_normal(previous_encoded_normal);
+	r_normal_agreement = dot(current_normal, previous_normal);
+	if (!svgf_valid_view_z(previous_view_z)) {
 		return false;
 	}
 	float expected_previous_view_z = -expected_previous_position.z;
@@ -407,16 +204,25 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	float depth_tolerance = 0.05 + relative_depth_tolerance * max(expected_previous_view_z, previous_view_z);
 	float normal_threshold = current_dynamic ? min(params.tuning.y, 0.7) : params.tuning.y;
 	r_history_length = previous_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE;
-	r_moments = max(previous_moments_surface_offset.xy, vec2(0.0));
-	if (!svgf_finite_float(r_history_length) || r_history_length < 1.0 ||
-			abs(previous_view_z - expected_previous_view_z) > depth_tolerance ||
-			dot(current_normal, previous_normal) < normal_threshold) {
+	if (!svgf_finite_float(r_history_length) || r_history_length < 1.0 || abs(previous_view_z - expected_previous_view_z) > depth_tolerance || r_normal_agreement < normal_threshold) {
 		return false;
 	}
+	vec4 previous_moments = texelFetch(sampler2D(previous_moments_input, nearest_sampler), tap_pos, 0);
+	r_moments = previous_moments.xy;
+#ifdef SVGF_SPECULAR
+	if (current_dynamic && packed_view_z < 0.0) {
+#else
 	if (current_dynamic) {
+#endif
 		return true;
 	}
-	vec2 tap_uv = (vec2(tap_pos) + 0.5) / vec2(size) + previous_surface_uv_offset;
+	vec2 tap_uv = (vec2(tap_pos) + 0.5) / vec2(size);
+#ifdef SVGF_SPECULAR
+	if ((params.control.x & 4u) == 0u) {
+		ivec2 screen_size = textureSize(sampler2D(motion_input, nearest_sampler), 0);
+		tap_uv = (vec2(specular_surface_pixel(tap_pos, size, screen_size, packed_view_z)) + 0.5) / vec2(screen_size);
+	}
+#endif
 	vec3 previous_position;
 	if (!svgf_reconstruct_view(frame_data.previous_inv_projection, tap_uv, previous_view_z, (params.control.w & 2u) != 0u, previous_position)) {
 		return false;
@@ -425,25 +231,38 @@ bool svgf_history_tap_valid(ivec2 tap_pos, ivec2 size, bool current_dynamic, vec
 	return abs(dot(previous_position - expected_previous_position, current_normal_previous_view)) <= plane_tolerance;
 }
 
-bool svgf_specular_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 r_extent) {
+bool svgf_temporal_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 r_extent) {
 	vec3 center_ycocg = svgf_rgb_to_ycocg(center_signal);
 	vec3 sample_sum = center_ycocg;
 	vec3 sample_square_sum = center_ycocg * center_ycocg;
 	float sample_count = 1.0;
-	ivec2 shared_center = ivec2(gl_LocalInvocationID.xy) + ivec2(SPECULAR_NEIGHBORHOOD_RADIUS);
-	for (int y = -SPECULAR_NEIGHBORHOOD_RADIUS; y <= SPECULAR_NEIGHBORHOOD_RADIUS; y++) {
-		for (int x = -SPECULAR_NEIGHBORHOOD_RADIUS; x <= SPECULAR_NEIGHBORHOOD_RADIUS; x++) {
-			if ((x == 0 && y == 0) || (abs(x) == SPECULAR_NEIGHBORHOOD_RADIUS && abs(y) == SPECULAR_NEIGHBORHOOD_RADIUS)) {
+#ifdef SVGF_SPECULAR
+	ivec2 shared_center = ivec2(gl_LocalInvocationID.xy) + ivec2(TEMPORAL_NEIGHBORHOOD_RADIUS);
+#else
+	ivec2 size = textureSize(sampler2D(current_signal_input, nearest_sampler), 0);
+#endif
+	for (int y = -TEMPORAL_NEIGHBORHOOD_RADIUS; y <= TEMPORAL_NEIGHBORHOOD_RADIUS; y++) {
+		for (int x = -TEMPORAL_NEIGHBORHOOD_RADIUS; x <= TEMPORAL_NEIGHBORHOOD_RADIUS; x++) {
+			if ((x == 0 && y == 0) || (abs(x) == TEMPORAL_NEIGHBORHOOD_RADIUS && abs(y) == TEMPORAL_NEIGHBORHOOD_RADIUS)) {
 				continue;
 			}
-			vec4 packed_sample = specular_neighborhood_ycocg[shared_center.y + y][shared_center.x + x];
-			if (packed_sample.w < 0.5) {
+#ifdef SVGF_SPECULAR
+			vec4 packed_sample = temporal_neighborhood_ycocg[shared_center.y + y][shared_center.x + x];
+#else
+			ivec2 tap = ivec2(gl_GlobalInvocationID.xy) + ivec2(x, y);
+			if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) {
 				continue;
 			}
-			vec3 sample_ycocg = packed_sample.xyz;
-			sample_sum += sample_ycocg;
-			sample_square_sum += sample_ycocg * sample_ycocg;
-			sample_count += 1.0;
+			float view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), tap, 0).r;
+			vec4 signal = texelFetch(sampler2D(current_signal_input, nearest_sampler), tap, 0);
+			if (!svgf_valid_view_z(abs(view_z)) || !svgf_finite_vec4(signal)) {
+				continue;
+			}
+			vec4 packed_sample = vec4(svgf_rgb_to_ycocg(signal.rgb * DIFFUSE_SIGNAL_SCALE), 1.0);
+#endif
+			sample_sum += packed_sample.xyz;
+			sample_square_sum += packed_sample.xyz * packed_sample.xyz;
+			sample_count += packed_sample.w;
 		}
 	}
 	if (sample_count < 2.0) {
@@ -457,70 +276,38 @@ bool svgf_specular_neighborhood(vec3 center_signal, out vec3 r_center, out vec3 
 	return svgf_finite_vec3(r_center) && svgf_finite_vec3(r_extent);
 }
 
+#ifndef SVGF_SPECULAR
 void svgf_temporal_main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(current_signal_output);
-	bool specular_mode = (params.control.x & 2u) != 0u;
-	bool pixel_in_bounds = all(lessThan(pixel, size));
-	if (specular_mode) {
-		ivec2 shared_origin = ivec2(gl_WorkGroupID.xy) * ivec2(gl_WorkGroupSize.xy) - ivec2(SPECULAR_NEIGHBORHOOD_RADIUS);
-		for (uint shared_index = gl_LocalInvocationIndex; shared_index < uint(SPECULAR_NEIGHBORHOOD_SHARED_COUNT); shared_index += gl_WorkGroupSize.x * gl_WorkGroupSize.y) {
-			ivec2 shared_position = ivec2(int(shared_index) % SPECULAR_NEIGHBORHOOD_SHARED_SIZE, int(shared_index) / SPECULAR_NEIGHBORHOOD_SHARED_SIZE);
-			ivec2 sample_position = shared_origin + shared_position;
-			vec4 packed_sample = vec4(0.0);
-			if (all(greaterThanEqual(sample_position, ivec2(0))) && all(lessThan(sample_position, size))) {
-				float sample_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_position, 0).r;
-				vec4 sample_signal = texelFetch(sampler2D(current_signal_input, nearest_sampler), sample_position, 0);
-				if (svgf_valid_view_z(sample_view_z) && svgf_finite_vec4(sample_signal) && sample_signal.a > 0.0) {
-					packed_sample = vec4(svgf_rgb_to_ycocg(svgf_specular_to_denoiser_space(sample_signal.rgb)), 1.0);
-				}
-			}
-			specular_neighborhood_ycocg[shared_position.y][shared_position.x] = packed_sample;
-		}
-		memoryBarrierShared();
-		barrier();
-	}
-	if (!pixel_in_bounds) {
+	if (any(greaterThanEqual(pixel, size))) {
 		return;
 	}
 
 	vec4 current_signal = svgf_sanitize_signal(texelFetch(sampler2D(current_signal_input, nearest_sampler), pixel, 0));
-	if (specular_mode) {
-		current_signal.rgb = svgf_specular_to_denoiser_space(current_signal.rgb);
-	}
+	current_signal.rgb *= DIFFUSE_SIGNAL_SCALE;
+
 	vec4 current_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
-	vec2 current_specular_guide = specular_mode ? svgf_unpack_specular_roughness_source(current_encoded_normal.a) : vec2(clamp(current_encoded_normal.a, 0.0, 1.0), 0.0);
-	float current_roughness = current_specular_guide.x;
-	float current_screen_confidence = current_specular_guide.y;
-	float current_hit_log = svgf_hit_log(current_signal.a);
 	float current_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), pixel, 0).r;
-	vec3 current_normal;
-	bool current_surface_valid = svgf_valid_view_z(current_view_z) && svgf_decode_normal(current_encoded_normal, current_normal);
-	vec4 motion_sample = texelFetch(sampler2D(motion_input, nearest_sampler), pixel, 0);
-	vec2 current_surface_uv_offset;
-	bool current_dynamic;
-	bool motion_valid = svgf_finite_vec4(motion_sample) && svgf_decode_surface_metadata(motion_sample.zw, current_surface_uv_offset, current_dynamic);
-	if (!motion_valid) {
-		motion_sample = vec4(0.0);
-		current_surface_uv_offset = vec2(0.0);
-		current_dynamic = false;
+	bool current_dynamic = current_view_z < 0.0;
+	current_view_z = abs(current_view_z);
+	vec3 current_normal = svgf_decode_normal(current_encoded_normal);
+	bool current_surface_valid = svgf_valid_view_z(current_view_z);
+	vec2 motion = texelFetch(sampler2D(motion_input, nearest_sampler), pixel, 0).xy;
+	if (!svgf_finite_vec2(motion)) {
+		motion = vec2(0.0);
 	}
 
 	vec3 accumulated_history = vec3(0.0);
 	vec2 accumulated_moments = vec2(0.0);
 	float accumulated_history_length = 0.0;
-	float accumulated_history_screen_confidence = 0.0;
+	float accumulated_normal_agreement = 0.0;
 	float history_weight_sum = 0.0;
-	float maximum_history_tap_weight = 0.0;
-	if ((params.control.x & 1u) != 0u && current_surface_valid && motion_valid) {
-		vec2 motion = motion_sample.xy;
+	if ((params.control.x & 1u) != 0u && current_surface_valid) {
 		vec2 current_uv = (vec2(pixel) + 0.5) / vec2(size);
-		vec2 current_surface_uv = current_uv + current_surface_uv_offset;
-		bool half_resolution_specular = specular_mode && (params.control.x & 4u) == 0u;
-		vec2 previous_uv = half_resolution_specular ? current_uv + motion : current_surface_uv + motion + (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
+		vec2 previous_uv = current_uv + motion + (frame_data.taa_jitter.zw - frame_data.taa_jitter.xy) * 0.5;
 		vec3 current_view_position;
-		if (svgf_finite_vec4(motion_sample) && svgf_finite_vec2(previous_uv) && svgf_finite_vec2(current_surface_uv) &&
-				svgf_reconstruct_view(frame_data.current_inv_projection, current_surface_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
+		if (svgf_finite_vec2(previous_uv) && svgf_reconstruct_view(frame_data.current_inv_projection, current_uv, current_view_z, (params.control.w & 1u) != 0u, current_view_position)) {
 			vec3 expected_previous_position = (frame_data.current_view_to_previous_view * vec4(current_view_position, 1.0)).xyz;
 			vec3 current_normal_previous_view = transpose(mat3(frame_data.previous_view_to_world)) * current_normal;
 			float expected_previous_view_z = -expected_previous_position.z;
@@ -538,39 +325,20 @@ void svgf_temporal_main() {
 							float tap_weight = axis_weight.x * axis_weight.y;
 							float tap_history_length;
 							vec2 tap_moments;
-							if (!(tap_weight > 0.0) || !svgf_history_tap_valid(tap_pos, size, current_dynamic, current_normal, current_normal_previous_view, expected_previous_position, tap_history_length, tap_moments)) {
+							float tap_normal_agreement;
+							if (!(tap_weight > 0.0) || !svgf_history_tap_valid(tap_pos, size, current_dynamic, current_normal, current_normal_previous_view, expected_previous_position, tap_history_length, tap_moments, tap_normal_agreement)) {
 								continue;
 							}
 							vec4 history_signal = texelFetch(sampler2D(previous_signal_input, nearest_sampler), tap_pos, 0);
 							if (!svgf_finite_vec4(history_signal)) {
 								continue;
 							}
-							float history_screen_confidence = 0.0;
-							if (specular_mode) {
-								vec3 history_metadata = svgf_unpack_specular_metadata(history_signal.a);
-								if ((history_metadata.x < 0.40) != (current_roughness < 0.40)) {
-									continue;
-								}
-								float mirror_response = 1.0 - smoothstep(0.03, 0.18, current_roughness);
-								float hit_log_tolerance = mix(1.0, 1.0 / SPECULAR_HIT_METADATA_QUANTIZATION, mirror_response);
-								float history_roughness_delta = abs(history_metadata.x - current_roughness);
-								float lobe_roughness = min(history_metadata.x, current_roughness);
-								float narrow_lobe = 1.0 - smoothstep(0.05, 0.20, lobe_roughness);
-								if ((lobe_roughness < 0.10 && history_roughness_delta > 0.10) || abs(history_metadata.y - current_hit_log) > hit_log_tolerance) {
-									continue;
-								}
-								tap_weight *= exp2(-history_roughness_delta * mix(4.0, 24.0, narrow_lobe));
-								if (!(tap_weight > 1e-5)) {
-									continue;
-								}
-								history_screen_confidence = history_metadata.z;
-							}
+
 							accumulated_history += max(history_signal.rgb, vec3(0.0)) * tap_weight;
 							accumulated_moments += tap_moments * tap_weight;
 							accumulated_history_length += tap_history_length * tap_weight;
-							accumulated_history_screen_confidence += history_screen_confidence * tap_weight;
+							accumulated_normal_agreement += tap_normal_agreement * tap_weight;
 							history_weight_sum += tap_weight;
-							maximum_history_tap_weight = max(maximum_history_tap_weight, tap_weight);
 						}
 					}
 				}
@@ -578,56 +346,50 @@ void svgf_temporal_main() {
 		}
 	}
 
-	float current_moment_luminance = min(svgf_filter_luminance(current_signal.rgb, specular_mode), MOMENT_LUMINANCE_MAX);
+	float current_moment_luminance = min(svgf_filter_luminance(current_signal.rgb), MOMENT_LUMINANCE_MAX);
 	vec4 output_signal = current_signal;
 	vec2 output_moments = vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance);
 	float history_length = current_surface_valid ? 1.0 : 0.0;
-	float output_screen_confidence = current_screen_confidence;
-	bool history_footprint_valid = history_weight_sum > 1e-5 && (!specular_mode || maximum_history_tap_weight > 0.01);
-	if (current_surface_valid && history_footprint_valid) {
+	if (current_surface_valid && history_weight_sum > 1e-5) {
 		vec3 history_signal = accumulated_history / history_weight_sum;
 		vec2 previous_moments = accumulated_moments / history_weight_sum;
 		float previous_history_length = accumulated_history_length / history_weight_sum;
-		float previous_screen_confidence = accumulated_history_screen_confidence / history_weight_sum;
-		float reprojection_quality = specular_mode && !current_dynamic ? 1.0 : sqrt(clamp(history_weight_sum, 0.0, 1.0));
-		float maximum_history_length = params.atrous.w;
-		float history_confidence = 1.0;
-		if (specular_mode) {
-			float broad_history_response = smoothstep(0.05, 0.12, current_roughness);
-			float stationary_history_length = mix(12.0, params.atrous.w, broad_history_response);
-			float motion_pixels = length(motion_sample.xy * vec2(size));
-			float motion_history_response = max(current_dynamic ? 1.0 : 0.0, smoothstep(0.25, 2.0, motion_pixels));
-			maximum_history_length = mix(stationary_history_length, 12.0, motion_history_response);
-			if ((params.control.x & 4u) != 0u) {
-				float temporal_roughness = current_roughness < 0.001 ? 0.0 : max(current_roughness, 0.0316227766);
-				maximum_history_length = mix(2.0, maximum_history_length, clamp(temporal_roughness / 0.05, 0.0, 1.0));
+		float reprojection_quality = sqrt(clamp(history_weight_sum, 0.0, 1.0));
+		float base_alpha = 1.0 / params.atrous.w;
+
+		float probe_lighting_response = smoothstep(0.1, 0.6, current_encoded_normal.a);
+		float original_history_luminance = svgf_luminance(history_signal);
+		bool rotating = current_dynamic && accumulated_normal_agreement < 0.99995 * history_weight_sum;
+		float maximum_lighting_alpha = rotating ? 0.25 : 0.125;
+
+		// Interpolate update rates so lighting changes can shorten a mature history.
+		float maximum_history_length = 1.0 / mix(base_alpha, max(base_alpha, maximum_lighting_alpha), probe_lighting_response);
+
+		float lighting_response = 0.0;
+		vec3 neighborhood_center;
+		vec3 neighborhood_extent;
+		if ((probe_lighting_response > 0.0 || (rotating && abs(svgf_luminance(current_signal.rgb) - original_history_luminance) > 0.15 * original_history_luminance)) && svgf_temporal_neighborhood(current_signal.rgb, neighborhood_center, neighborhood_extent)) {
+			float neighborhood_luminance = max(svgf_luminance(svgf_ycocg_to_rgb(neighborhood_center)), 0.0);
+			float spatial_noise = dot(neighborhood_extent, vec3(1.0, 0.1404, 0.4304));
+			float temporal_noise = sqrt(max(previous_moments.y - previous_moments.x * previous_moments.x, 0.0)) / MOMENT_LUMINANCE_SCALE;
+
+			// Compare filtered means using the variance of the temporal mean.
+			temporal_noise /= sqrt(max(previous_history_length, 1.0));
+
+			float luminance_threshold = max(3.0 * max(spatial_noise, temporal_noise), max(neighborhood_luminance, original_history_luminance) * 0.15 + 1e-6);
+			float disagreement = abs(neighborhood_luminance - original_history_luminance) / luminance_threshold;
+			lighting_response = maximum_lighting_alpha * smoothstep(1.0, 2.0, disagreement);
+			if (!current_dynamic) {
+				lighting_response *= probe_lighting_response;
 			}
-			vec3 neighborhood_center;
-			vec3 neighborhood_extent;
-			if (svgf_specular_neighborhood(current_signal.rgb, neighborhood_center, neighborhood_extent)) {
-				vec3 history_ycocg = svgf_rgb_to_ycocg(history_signal);
-				vec3 clamped_history_ycocg = clamp(history_ycocg, neighborhood_center - neighborhood_extent, neighborhood_center + neighborhood_extent);
-				vec3 normalized_history_error = abs(clamped_history_ycocg - history_ycocg) / max(neighborhood_extent, vec3(0.1));
-				history_confidence = clamp(1.0 - length(normalized_history_error), 0.0, 1.0);
-				history_confidence = history_confidence * 0.75 + 0.25;
-				history_signal = svgf_specular_project_denoiser_space(svgf_ycocg_to_rgb(clamped_history_ycocg));
-			}
+
+			maximum_history_length = min(maximum_history_length, 1.0 / max(lighting_response, 1.0 / maximum_history_length));
 		}
-		float advanced_history_length = specular_mode ? previous_history_length * history_confidence + 1.0 : previous_history_length + 1.0;
+		float advanced_history_length = previous_history_length + 1.0;
 		history_length = max(1.0, min(advanced_history_length, maximum_history_length) * reprojection_quality);
-		float signal_alpha = 1.0 / max(history_length, 1.0);
+		float signal_alpha = max(1.0 / max(history_length, 1.0), lighting_response);
 		output_signal.rgb = mix(history_signal, current_signal.rgb, signal_alpha);
 		output_moments = mix(max(previous_moments, vec2(0.0)), vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance), signal_alpha);
-		output_screen_confidence = mix(previous_screen_confidence, current_screen_confidence, signal_alpha);
-		if (specular_mode) {
-			float source_step = 1.0 / SPECULAR_SOURCE_METADATA_QUANTIZATION;
-			float source_delta = current_screen_confidence - previous_screen_confidence;
-			if (abs(source_delta) > source_step * 0.5) {
-				float minimum_tracked_confidence = previous_screen_confidence + sign(source_delta) * min(abs(source_delta), source_step);
-				output_screen_confidence = source_delta > 0.0 ? max(output_screen_confidence, minimum_tracked_confidence) : min(output_screen_confidence, minimum_tracked_confidence);
-			}
-			output_screen_confidence = clamp(output_screen_confidence, 0.0, 1.0);
-		}
 	}
 
 	output_signal = svgf_sanitize_signal(output_signal);
@@ -635,43 +397,69 @@ void svgf_temporal_main() {
 		output_moments = vec2(current_moment_luminance, current_moment_luminance * current_moment_luminance);
 	}
 	output_moments = clamp(output_moments, vec2(0.0), vec2(FP16_MAX));
-	output_signal.a = specular_mode ? svgf_pack_specular_metadata(current_roughness, current_signal.a, output_screen_confidence) : current_signal.a;
+	output_signal.a = current_signal.a;
 	imageStore(current_signal_output, pixel, output_signal);
-	imageStore(current_moments_output, pixel, vec4(output_moments, current_surface_valid && motion_valid ? motion_sample.zw : vec2(0.0)));
+	imageStore(current_moments_output, pixel, vec4(output_moments, 0.0, 0.0));
 	current_encoded_normal.a = history_length / HISTORY_LENGTH_STORAGE_SCALE;
 	imageStore(current_normal_roughness_output, pixel, current_encoded_normal);
-	imageStore(current_view_z_output, pixel, vec4(current_view_z, 0.0, 0.0, 0.0));
 }
 
-#endif
+#endif // !SVGF_SPECULAR
+#endif // MODE_TEMPORAL
 
 #ifdef MODE_HISTORY_FIX
 
-int svgf_mirror_coordinate(int position, int size) {
-	if (size <= 1) {
-		return 0;
-	}
-	int period = size * 2;
-	int folded = position % period;
-	if (folded < 0) {
-		folded += period;
-	}
-	return folded < size ? folded : period - 1 - folded;
-}
-
 ivec2 svgf_mirror_pixel(ivec2 pixel, ivec2 size) {
-	return ivec2(
-			svgf_mirror_coordinate(pixel.x, size.x),
-			svgf_mirror_coordinate(pixel.y, size.y));
+	ivec2 folded = max(pixel, -1 - pixel);
+	if (any(greaterThanEqual(folded, size * 2))) {
+		folded %= size * 2;
+	}
+	return min(folded, size * 2 - 1 - folded);
 }
 
-void svgf_store_history_fix(ivec2 pixel, vec4 signal, vec4 moments) {
-	imageStore(history_fix_signal_output, pixel, svgf_sanitize_signal(signal));
-	if (!svgf_finite_vec4(moments)) {
-		moments = vec4(0.0);
+void svgf_fix_short_history(ivec2 pixel, ivec2 size, float history_length, vec3 center_normal_world, inout vec3 signal, inout vec2 moments) {
+	float signed_view_z = texelFetch(sampler2D(history_fix_view_z_input, nearest_sampler), pixel, 0).r;
+	float center_view_z = abs(signed_view_z);
+	bool center_dynamic = signed_view_z < 0.0;
+	bool orthographic = (params.control.w & 1u) != 0u;
+	vec2 center_uv = (vec2(pixel) + 0.5) / vec2(size);
+	vec3 center_view_position;
+	if (!svgf_reconstruct_view(frame_data.current_inv_projection, center_uv, center_view_z, orthographic, center_view_position)) {
+		return;
 	}
-	moments.xy = clamp(moments.xy, vec2(0.0), vec2(FP16_MAX));
-	imageStore(history_fix_moments_output, pixel, moments);
+	vec3 center_normal_view = normalize(transpose(mat3(frame_data.current_view_to_world)) * center_normal_world);
+	int stride = max(int(round(float(params.control.y) / (1.0 + history_length))), 1);
+	float plane_threshold = max(0.001, params.atrous.y * (orthographic ? 1.0 : center_view_z));
+	float weight_sum = 1.0;
+	for (int y = -2; y <= 2; y++) {
+		for (int x = -2; x <= 2; x++) {
+			if (x == 0 && y == 0) {
+				continue;
+			}
+			ivec2 tap = svgf_mirror_pixel(pixel + ivec2(x, y) * stride, size);
+			float sample_z = texelFetch(sampler2D(history_fix_view_z_input, nearest_sampler), tap, 0).r;
+			if ((sample_z < 0.0) != center_dynamic || !svgf_valid_view_z(abs(sample_z))) {
+				continue;
+			}
+			if (!center_dynamic) {
+				vec2 uv = (vec2(tap) + 0.5) / vec2(size);
+				vec3 view_position;
+				if (!svgf_reconstruct_view(frame_data.current_inv_projection, uv, sample_z, orthographic, view_position) || abs(dot(view_position - center_view_position, center_normal_view)) >= plane_threshold) {
+					continue;
+				}
+			}
+			vec3 encoded = texelFetch(sampler2D(history_fix_normal_input, nearest_sampler), tap, 0).xyz;
+			vec3 normal = normalize(encoded * 2.0 - 1.0);
+			float weight = pow(max(dot(center_normal_world, normal), 0.0), params.atrous.x);
+			if (weight > 1e-4) {
+				signal += texelFetch(sampler2D(history_fix_signal_input, nearest_sampler), tap, 0).rgb * weight;
+				moments += texelFetch(sampler2D(history_fix_moments_input, nearest_sampler), tap, 0).xy * weight;
+				weight_sum += weight;
+			}
+		}
+	}
+	signal /= weight_sum;
+	moments /= weight_sum;
 }
 
 void svgf_history_fix_main() {
@@ -681,108 +469,20 @@ void svgf_history_fix_main() {
 		return;
 	}
 
-	vec4 center_signal = svgf_sanitize_signal(texelFetch(sampler2D(history_fix_signal_input, nearest_sampler), pixel, 0));
-	vec4 center_moments = texelFetch(sampler2D(history_fix_moments_input, nearest_sampler), pixel, 0);
-	float history_fix_frame_count = float(params.control.z);
-	if (history_fix_frame_count < 1.0) {
-		svgf_store_history_fix(pixel, center_signal, center_moments);
-		return;
-	}
-
+	vec4 signal = texelFetch(sampler2D(history_fix_signal_input, nearest_sampler), pixel, 0);
+	vec2 moments = texelFetch(sampler2D(history_fix_moments_input, nearest_sampler), pixel, 0).xy;
 	vec4 center_encoded_normal = texelFetch(sampler2D(history_fix_normal_input, nearest_sampler), pixel, 0);
-	float center_view_z = texelFetch(sampler2D(history_fix_view_z_input, nearest_sampler), pixel, 0).r;
-	vec3 center_normal_world;
-	vec2 center_surface_uv_offset;
-	bool center_dynamic;
 	float history_length = center_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE;
-	if (!svgf_finite_vec4(center_moments) || !svgf_valid_view_z(center_view_z) ||
-			!svgf_decode_normal(center_encoded_normal, center_normal_world) ||
-			!svgf_decode_surface_metadata(center_moments.zw, center_surface_uv_offset, center_dynamic) ||
-			!svgf_finite_float(history_length) || history_length < 1.0 ||
-			history_length > history_fix_frame_count) {
-		svgf_store_history_fix(pixel, center_signal, center_moments);
-		return;
+	if (history_length >= 1.0 && history_length <= float(params.control.z)) {
+		svgf_fix_short_history(pixel, size, history_length, svgf_decode_normal(center_encoded_normal), signal.rgb, moments);
 	}
-
-	vec2 center_uv = (vec2(pixel) + 0.5) / vec2(size) + center_surface_uv_offset;
-	vec3 center_view_position;
-	bool orthographic = (params.control.w & 1u) != 0u;
-	if (!svgf_finite_vec2(center_uv) || !svgf_reconstruct_view(frame_data.current_inv_projection, center_uv, center_view_z, orthographic, center_view_position)) {
-		svgf_store_history_fix(pixel, center_signal, center_moments);
-		return;
-	}
-	vec3 center_normal_view = transpose(mat3(frame_data.current_view_to_world)) * center_normal_world;
-	float center_normal_view_length_squared = dot(center_normal_view, center_normal_view);
-	if (!svgf_finite_vec3(center_normal_view) || !(center_normal_view_length_squared > 1e-6)) {
-		svgf_store_history_fix(pixel, center_signal, center_moments);
-		return;
-	}
-	center_normal_view *= inversesqrt(center_normal_view_length_squared);
-
-	// Use a contracting sparse footprint to reconstruct short history without recurrent filtering.
-	int base_stride = max(int(params.control.y), 1);
-	int stride = max(int(round(float(base_stride) / (1.0 + history_length))), 1);
-	float plane_threshold = max(0.001, params.atrous.y * (orthographic ? 1.0 : center_view_z));
-	float normal_power = max(params.atrous.x, 0.01);
-	vec3 signal_sum = center_signal.rgb;
-	vec2 moments_sum = max(center_moments.xy, vec2(0.0));
-	float weight_sum = 1.0;
-
-	for (int y = -2; y <= 2; y++) {
-		for (int x = -2; x <= 2; x++) {
-			if (x == 0 && y == 0) {
-				continue;
-			}
-			ivec2 sample_pos = svgf_mirror_pixel(pixel + ivec2(x, y) * stride, size);
-			float sample_view_z = texelFetch(sampler2D(history_fix_view_z_input, nearest_sampler), sample_pos, 0).r;
-			vec4 sample_encoded_normal = texelFetch(sampler2D(history_fix_normal_input, nearest_sampler), sample_pos, 0);
-			vec4 sample_moments = texelFetch(sampler2D(history_fix_moments_input, nearest_sampler), sample_pos, 0);
-			vec4 sample_signal = texelFetch(sampler2D(history_fix_signal_input, nearest_sampler), sample_pos, 0);
-			vec3 sample_normal_world;
-			vec2 sample_surface_uv_offset;
-			bool sample_dynamic;
-			if (!svgf_valid_view_z(sample_view_z) || !svgf_decode_normal(sample_encoded_normal, sample_normal_world) ||
-					!svgf_finite_vec4(sample_moments) || !svgf_finite_vec4(sample_signal) ||
-					!svgf_decode_surface_metadata(sample_moments.zw, sample_surface_uv_offset, sample_dynamic) || sample_dynamic != center_dynamic) {
-				continue;
-			}
-
-			vec2 sample_uv = (vec2(sample_pos) + 0.5) / vec2(size) + sample_surface_uv_offset;
-			vec3 sample_view_position;
-			if (!svgf_finite_vec2(sample_uv) || !svgf_reconstruct_view(frame_data.current_inv_projection, sample_uv, sample_view_z, orthographic, sample_view_position)) {
-				continue;
-			}
-			float plane_distance = abs(dot(sample_view_position - center_view_position, center_normal_view));
-			if (!center_dynamic && (!svgf_finite_float(plane_distance) || plane_distance >= plane_threshold)) {
-				continue;
-			}
-			float normal_weight = pow(max(dot(center_normal_world, sample_normal_world), 0.0), normal_power);
-			if (!svgf_finite_float(normal_weight) || normal_weight <= 1e-4) {
-				continue;
-			}
-
-			signal_sum += max(sample_signal.rgb, vec3(0.0)) * normal_weight;
-			moments_sum += max(sample_moments.xy, vec2(0.0)) * normal_weight;
-			weight_sum += normal_weight;
-		}
-	}
-
-	vec4 output_signal = center_signal;
-	vec4 output_moments = center_moments;
-	if (svgf_finite_float(weight_sum) && weight_sum > 1e-5) {
-		output_signal.rgb = signal_sum / weight_sum;
-		output_moments.xy = moments_sum / weight_sum;
-	}
-	// Reconstruct radiance and moments while preserving center-pixel metadata.
-	output_signal.a = center_signal.a;
-	output_moments.zw = center_moments.zw;
-	svgf_store_history_fix(pixel, output_signal, output_moments);
+	imageStore(history_fix_signal_output, pixel, signal);
+	imageStore(history_fix_moments_output, pixel, vec4(moments, 0.0, 0.0));
 }
 
 #endif
 
-#ifdef MODE_ATROUS
-
+#if defined(MODE_ATROUS) || defined(MODE_SPECULAR_SPATIAL)
 float svgf_variance_from_moments(vec2 moments, float history_length) {
 	if (!svgf_finite_vec2(moments)) {
 		return 0.0;
@@ -792,73 +492,160 @@ float svgf_variance_from_moments(vec2 moments, float history_length) {
 	variance *= max(1.0, 4.0 / (history_length + 1.0));
 	return svgf_finite_float(variance) ? clamp(variance, 0.0, FP16_MAX) : 0.0;
 }
+#endif
 
-const vec2 SPECULAR_SPATIAL_DISK[8] = vec2[](
-		vec2(0.3500, 0.0000), vec2(-0.3500, 0.0000),
-		vec2(-0.4424, 0.4054), vec2(0.4424, -0.4054),
-		vec2(0.0697, -0.7970), vec2(-0.0697, 0.7970),
-		vec2(0.6088, 0.7934), vec2(-0.6088, -0.7934));
+#ifdef MODE_ATROUS
 
-uint svgf_spatial_hash(uvec2 value) {
-	uint hash = value.x * 0x8da6b343u ^ value.y * 0xd8163841u;
-	hash ^= hash >> 16u;
-	hash *= 0x7feb352du;
-	hash ^= hash >> 15u;
-	hash *= 0x846ca68bu;
-	return hash ^ (hash >> 16u);
+#ifdef ATROUS_SHARED
+// Tiled remainder-based execution reordering and shared neighborhoods, adapted from:
+// Pikulsky, "Optimizing SVGF for Modern GPU Architectures", JCGT 15(1), 2026.
+// https://jcgt.org/published/0015/01/02/
+const int ATROUS_SHARED_WIDTH = 18;
+const int ATROUS_SHARED_HEIGHT = 10;
+shared vec4 atrous_signal[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+shared float atrous_luminance[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+shared vec4 atrous_normal[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+shared float atrous_view_z[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+#if ATROUS_STEP_SIZE == 1
+shared vec2 atrous_moments[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+shared float atrous_variance[ATROUS_SHARED_HEIGHT][ATROUS_SHARED_WIDTH];
+#endif
+
+ivec2 svgf_atrous_group_origin() {
+	uvec2 phase = gl_WorkGroupID.xy % uint(ATROUS_STEP_SIZE);
+	return ivec2((gl_WorkGroupID.xy / uint(ATROUS_STEP_SIZE)) * gl_WorkGroupSize.xy) * ATROUS_STEP_SIZE + ivec2(phase);
+}
+
+void svgf_atrous_load_tile(ivec2 size) {
+	ivec2 origin = svgf_atrous_group_origin() - ATROUS_STEP_SIZE;
+	for (uint index = gl_LocalInvocationIndex; index < uint(ATROUS_SHARED_WIDTH * ATROUS_SHARED_HEIGHT); index += gl_WorkGroupSize.x * gl_WorkGroupSize.y) {
+		ivec2 local_pos = ivec2(int(index) % ATROUS_SHARED_WIDTH, int(index) / ATROUS_SHARED_WIDTH);
+		ivec2 pixel = clamp(origin + local_pos * ATROUS_STEP_SIZE, ivec2(0), size - 1);
+		vec4 signal = texelFetch(sampler2D(filtered_signal_input, nearest_sampler), pixel, 0);
+		atrous_signal[local_pos.y][local_pos.x] = signal;
+		atrous_luminance[local_pos.y][local_pos.x] = svgf_filter_luminance(signal.rgb);
+		vec4 encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
+		atrous_normal[local_pos.y][local_pos.x] = vec4(svgf_decode_normal(encoded_normal), encoded_normal.a);
+		atrous_view_z[local_pos.y][local_pos.x] = abs(texelFetch(sampler2D(current_view_z_input, nearest_sampler), pixel, 0).r);
+#if ATROUS_STEP_SIZE == 1
+		vec2 moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), pixel, 0).xy;
+		atrous_moments[local_pos.y][local_pos.x] = moments;
+		atrous_variance[local_pos.y][local_pos.x] = svgf_variance_from_moments(moments, encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE);
+#endif
+	}
+	// Partial workgroups must populate the halo and reach this barrier before exiting.
+	barrier();
+}
+#endif
+
+vec4 svgf_atrous_load_signal(ivec2 pixel, ivec2 offset) {
+#ifdef ATROUS_SHARED
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_signal[local_pos.y][local_pos.x];
+#else
+	return texelFetch(sampler2D(filtered_signal_input, nearest_sampler), pixel, 0);
+#endif
+}
+
+vec4 svgf_atrous_load_normal(ivec2 pixel, ivec2 offset) {
+#ifdef ATROUS_SHARED
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_normal[local_pos.y][local_pos.x];
+#else
+	return texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
+#endif
+}
+
+float svgf_atrous_load_view_z(ivec2 pixel, ivec2 offset) {
+#ifdef ATROUS_SHARED
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_view_z[local_pos.y][local_pos.x];
+#else
+	return abs(texelFetch(sampler2D(current_view_z_input, nearest_sampler), pixel, 0).r);
+#endif
+}
+
+float svgf_atrous_gradient_depth(ivec2 pixel, ivec2 offset, ivec2 size) {
+#if ATROUS_STEP_SIZE == 1
+	return svgf_atrous_load_view_z(pixel, offset);
+#else
+	return abs(texelFetch(sampler2D(current_view_z_input, nearest_sampler), clamp(pixel + offset, ivec2(0), size - 1), 0).r);
+#endif
+}
+
+vec2 svgf_atrous_load_moments(ivec2 pixel, ivec2 offset) {
+#if (defined(ATROUS_SHARED)) && (ATROUS_STEP_SIZE == 1)
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_moments[local_pos.y][local_pos.x];
+#else
+	return texelFetch(sampler2D(temporal_moments_input, nearest_sampler), pixel, 0).xy;
+#endif
+}
+
+float svgf_atrous_load_luminance(vec3 signal, ivec2 offset) {
+#ifdef ATROUS_SHARED
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_luminance[local_pos.y][local_pos.x];
+#else
+	return svgf_filter_luminance(signal);
+#endif
+}
+
+float svgf_atrous_load_variance(vec2 moments, float history_length, ivec2 offset) {
+#if (defined(ATROUS_SHARED)) && (ATROUS_STEP_SIZE == 1)
+	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy) + 1 + offset;
+	return atrous_variance[local_pos.y][local_pos.x];
+#else
+	return svgf_variance_from_moments(moments, history_length);
+#endif
+}
+
+vec3 svgf_atrous_decode_normal(vec4 encoded) {
+#ifdef ATROUS_SHARED
+	return encoded.xyz;
+#else
+	return svgf_decode_normal(encoded);
+#endif
 }
 
 void svgf_store_atrous(ivec2 pixel, vec3 signal, float variance) {
 	float packed_value = clamp(variance, 0.0, FP16_MAX);
 	if ((params.control.z & 2u) != 0u) {
-		if ((params.control.x & 2u) != 0u) {
-			signal = svgf_specular_from_denoiser_space(signal);
-		}
-		float hit_distance = texelFetch(sampler2D(current_raw_signal_input, nearest_sampler), pixel, 0).a;
-		packed_value = svgf_finite_float(hit_distance) ? clamp(hit_distance, 0.0, FP16_MAX) : 0.0;
+		packed_value = FP16_MAX;
 	}
 	imageStore(filtered_signal_output, pixel, svgf_sanitize_signal(vec4(signal, packed_value)));
 }
 
 void svgf_atrous_main() {
+#ifdef ATROUS_SHARED
+	ivec2 pixel = svgf_atrous_group_origin() + ivec2(gl_LocalInvocationID.xy) * ATROUS_STEP_SIZE;
+#else
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+#endif
 	ivec2 size = imageSize(filtered_signal_output);
+#ifdef ATROUS_SHARED
+	svgf_atrous_load_tile(size);
+#endif
 	if (any(greaterThanEqual(pixel, size))) {
 		return;
 	}
 
-	bool first_iteration = (params.control.z & 1u) != 0u;
-	vec4 center_signal = svgf_sanitize_signal(texelFetch(sampler2D(filtered_signal_input, nearest_sampler), pixel, 0));
+	const bool first_iteration = ATROUS_STEP_SIZE == 1;
+	const int step_width = ATROUS_STEP_SIZE;
+	vec4 center_signal = svgf_atrous_load_signal(pixel, ivec2(0));
 	float center_variance = first_iteration ? 0.0 : center_signal.a;
-	float center_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), pixel, 0).r;
-	vec4 center_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), pixel, 0);
-	bool specular_mode = (params.control.x & 2u) != 0u;
-	float center_packed_roughness_source = texelFetch(sampler2D(current_roughness_input, nearest_sampler), pixel, 0).a;
-	vec2 center_specular_guide = specular_mode ? svgf_unpack_specular_roughness_source(center_packed_roughness_source) : vec2(center_packed_roughness_source, 0.0);
-	float center_roughness = center_specular_guide.x;
-	float motion_pixels = 0.0;
-	if (specular_mode) {
-		vec2 motion = texelFetch(sampler2D(current_motion_input, nearest_sampler), pixel, 0).xy;
-		if (svgf_finite_vec2(motion)) {
-			motion_pixels = length(motion * vec2(size));
-		}
-	}
-	float motion_filter_response = smoothstep(0.25, 4.0, motion_pixels);
-	vec3 center_normal;
-	if (!svgf_valid_view_z(center_view_z) || !svgf_decode_normal(center_encoded_normal, center_normal)) {
+	float center_view_z = svgf_atrous_load_view_z(pixel, ivec2(0));
+	vec4 center_encoded_normal = svgf_atrous_load_normal(pixel, ivec2(0));
+
+	vec3 center_normal = svgf_atrous_decode_normal(center_encoded_normal);
+	if (!svgf_valid_view_z(center_view_z)) {
 		svgf_store_atrous(pixel, center_signal.rgb, center_variance);
 		return;
 	}
 	float history_length = center_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE;
-	int step_width = max(int(params.control.y), 1);
-	float center_luminance = svgf_filter_luminance(center_signal.rgb, specular_mode);
-	vec2 center_moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), pixel, 0).xy;
+	float center_luminance = svgf_atrous_load_luminance(center_signal.rgb, ivec2(0));
 	if (first_iteration) {
-		vec2 moments = center_moments;
-		if (!svgf_finite_vec2(moments)) {
-			moments = vec2(0.0);
-		}
-		moments = max(moments, vec2(0.0));
+		vec2 moments = svgf_atrous_load_moments(pixel, ivec2(0));
 		if (history_length < 4.0) {
 			vec2 moment_sum = vec2(0.0);
 			float moment_weight_sum = 0.0;
@@ -869,12 +656,11 @@ void svgf_atrous_main() {
 					if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, size))) {
 						continue;
 					}
-					float sample_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_pos, 0).r;
-					vec4 sample_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), sample_pos, 0);
-					vec3 sample_normal;
-					vec2 sample_moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), sample_pos, 0).xy;
-					if (!svgf_valid_view_z(sample_view_z) || !svgf_decode_normal(sample_encoded_normal, sample_normal) ||
-							!svgf_finite_vec2(sample_moments) || sample_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE < 1.0) {
+					float sample_view_z = svgf_atrous_load_view_z(sample_pos, ivec2(x, y));
+					vec4 sample_encoded_normal = svgf_atrous_load_normal(sample_pos, ivec2(x, y));
+					vec3 sample_normal = svgf_atrous_decode_normal(sample_encoded_normal);
+					vec2 sample_moments = svgf_atrous_load_moments(sample_pos, ivec2(x, y));
+					if (!svgf_valid_view_z(sample_view_z) || sample_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE < 1.0) {
 						continue;
 					}
 					float normal_weight = pow(max(dot(center_normal, sample_normal), 0.0), params.atrous.x);
@@ -892,171 +678,31 @@ void svgf_atrous_main() {
 		center_variance = svgf_variance_from_moments(moments, history_length);
 	}
 
-	if (!svgf_finite_vec2(center_moments)) {
-		svgf_store_atrous(pixel, center_signal.rgb, center_variance);
-		return;
-	}
-
-	if (specular_mode) {
-		uint specular_quality = min(params.control.z >> 2u, 2u);
-		float quality_response = float(specular_quality) * 0.5;
-		float signal_resolution_scale = (params.control.x & 4u) != 0u ? 1.0 : 0.5;
-		float maximum_radius = mix(4.0, 8.0, quality_response) * signal_resolution_scale;
-		float filter_radius = maximum_radius * clamp(center_roughness * 8.0, 0.0, 1.0);
-		float young_history = 1.0 - smoothstep(1.0, 3.0, history_length);
-		float standard_deviation = sqrt(max(center_variance, 0.0)) / SPECULAR_MOMENT_LUMINANCE_SCALE;
-		float mean_luminance = max(center_moments.x / SPECULAR_MOMENT_LUMINANCE_SCALE, 0.1);
-		float coefficient_of_variation = standard_deviation / mean_luminance;
-		float noise_threshold = mix(0.55, 0.35, quality_response);
-		bool filter_needed = young_history > 0.0 || coefficient_of_variation > noise_threshold ||
-				(motion_filter_response > 0.1 && coefficient_of_variation > 0.2);
-		vec4 center_motion = texelFetch(sampler2D(current_motion_input, nearest_sampler), pixel, 0);
-		if (!filter_needed || !(filter_radius > 1.0) || !svgf_finite_vec4(center_motion)) {
-			svgf_store_atrous(pixel, center_signal.rgb, center_variance);
-			return;
-		}
-
-		bool center_dynamic = center_motion.w > 1.0;
-		vec3 center_metadata = svgf_unpack_specular_metadata(center_signal.a);
-		bool center_far_hit = center_metadata.y > 0.9285714;
-		int sample_count = min(4 + int(specular_quality) * 2 + (young_history > 0.0 ? 2 : 0), 8);
-		float random_angle = float(svgf_spatial_hash(uvec2(pixel)) & 0xffffu) * (6.28318530718 / 65536.0);
-		vec2 rotation = vec2(cos(random_angle), sin(random_angle));
-		float roughness_response = smoothstep(0.05, 0.30, center_roughness);
-		float normal_power = params.atrous.x * mix(1.0, 0.35, roughness_response) * mix(1.0, 0.6, young_history);
-		float temporal_confidence = smoothstep(4.0, min(16.0, params.atrous.w), history_length);
-		float luminance_scale = (params.tuning.w * sqrt(max(center_variance, params.atrous.z)) +
-										SPECULAR_MOMENT_LUMINANCE_SCALE * 1e-4) *
-				mix(1.75, 1.0, temporal_confidence);
-		luminance_scale *= mix(1.0, 1.6, roughness_response) * mix(1.0, 2.25, motion_filter_response);
-
-		float depth_left = texelFetch(sampler2D(current_view_z_input, nearest_sampler), max(pixel - ivec2(1, 0), ivec2(0)), 0).r;
-		float depth_right = texelFetch(sampler2D(current_view_z_input, nearest_sampler), min(pixel + ivec2(1, 0), size - 1), 0).r;
-		float depth_up = texelFetch(sampler2D(current_view_z_input, nearest_sampler), max(pixel - ivec2(0, 1), ivec2(0)), 0).r;
-		float depth_down = texelFetch(sampler2D(current_view_z_input, nearest_sampler), min(pixel + ivec2(0, 1), size - 1), 0).r;
-		float gradient_left = svgf_valid_view_z(depth_left) ? center_view_z - depth_left : 0.0;
-		float gradient_right = svgf_valid_view_z(depth_right) ? depth_right - center_view_z : gradient_left;
-		float gradient_up = svgf_valid_view_z(depth_up) ? center_view_z - depth_up : 0.0;
-		float gradient_down = svgf_valid_view_z(depth_down) ? depth_down - center_view_z : gradient_up;
-		vec2 depth_gradient = vec2(
-				abs(gradient_left) < abs(gradient_right) ? gradient_left : gradient_right,
-				abs(gradient_up) < abs(gradient_down) ? gradient_up : gradient_down);
-		float base_plane_threshold = max(0.001, params.atrous.y * (((params.control.w & 1u) != 0u) ? 1.0 : center_view_z));
-
-		vec3 signal_sum = center_signal.rgb;
-		float variance_sum = center_variance;
-		float weight_sum = 1.0;
-		for (int sample_index = 0; sample_index < 8; sample_index++) {
-			if (sample_index >= sample_count) {
-				break;
-			}
-			vec2 disk_sample = SPECULAR_SPATIAL_DISK[sample_index];
-			vec2 rotated_sample = vec2(
-					disk_sample.x * rotation.x - disk_sample.y * rotation.y,
-					disk_sample.x * rotation.y + disk_sample.y * rotation.x);
-			ivec2 offset = ivec2(round(rotated_sample * filter_radius));
-			if (all(equal(offset, ivec2(0)))) {
-				continue;
-			}
-			ivec2 sample_pos = pixel + offset;
-			if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, size))) {
-				continue;
-			}
-
-			vec4 sample_motion = texelFetch(sampler2D(current_motion_input, nearest_sampler), sample_pos, 0);
-			if (!svgf_finite_vec4(sample_motion) || (sample_motion.w > 1.0) != center_dynamic) {
-				continue;
-			}
-			float sample_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_pos, 0).r;
-			vec4 sample_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), sample_pos, 0);
-			vec3 sample_normal;
-			if (!svgf_valid_view_z(sample_view_z) || !svgf_decode_normal(sample_encoded_normal, sample_normal)) {
-				continue;
-			}
-			float normal_cosine = max(dot(center_normal, sample_normal), 0.0);
-			if (!(normal_cosine > 0.6)) {
-				continue;
-			}
-
-			float sample_packed_roughness_source = texelFetch(sampler2D(current_roughness_input, nearest_sampler), sample_pos, 0).a;
-			vec2 sample_specular_guide = svgf_unpack_specular_roughness_source(sample_packed_roughness_source);
-			if ((sample_specular_guide.x < 0.40) != (center_roughness < 0.40)) {
-				continue;
-			}
-			float roughness_delta = abs(sample_specular_guide.x - center_roughness);
-			float lobe_roughness = min(sample_specular_guide.x, center_roughness);
-			float narrow_lobe = 1.0 - smoothstep(0.05, 0.20, lobe_roughness);
-			float roughness_weight = exp2(-roughness_delta * mix(4.0, 32.0, narrow_lobe));
-			float expected_depth_delta = dot(depth_gradient, vec2(offset));
-			float plane_threshold = base_plane_threshold * (1.0 + 0.35 * sqrt(float(dot(offset, offset))));
-			if (abs((sample_view_z - center_view_z) - expected_depth_delta) > plane_threshold) {
-				continue;
-			}
-
-			vec4 sample_signal = svgf_sanitize_signal(texelFetch(sampler2D(filtered_signal_input, nearest_sampler), sample_pos, 0));
-			vec3 sample_metadata = svgf_unpack_specular_metadata(sample_signal.a);
-			bool sample_far_hit = sample_metadata.y > 0.9285714;
-			float broad_lobe_response = smoothstep(0.08, 0.25, center_roughness);
-			float hit_class_weight = sample_far_hit == center_far_hit ? 1.0 : broad_lobe_response;
-			if (!(hit_class_weight > 1e-5)) {
-				continue;
-			}
-			float hit_weight = hit_class_weight * mix(exp2(-abs(sample_metadata.y - center_metadata.y) * 12.0), 1.0, broad_lobe_response);
-			float source_weight = mix(exp2(-abs(sample_metadata.z - center_metadata.z) * 4.0), 1.0, roughness_response);
-			float sample_luminance = svgf_filter_luminance(sample_signal.rgb, true);
-			float luminance_weight = exp(-abs(center_luminance - sample_luminance) / max(luminance_scale, 1e-5));
-			luminance_weight = mix(luminance_weight, 1.0, young_history * 0.75);
-			float radial_weight = max(1.0 - 0.35 * length(disk_sample), 0.5);
-			float weight = radial_weight * pow(normal_cosine, normal_power) * roughness_weight * hit_weight * source_weight * luminance_weight;
-			if (!(weight > 1e-5) || !svgf_finite_float(weight)) {
-				continue;
-			}
-
-			float sample_history_length = sample_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE;
-			vec2 sample_moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), sample_pos, 0).xy;
-			if (!svgf_finite_vec2(sample_moments) || sample_history_length < 1.0) {
-				continue;
-			}
-			float sample_variance = svgf_variance_from_moments(sample_moments, sample_history_length);
-			signal_sum += sample_signal.rgb * weight;
-			variance_sum += sample_variance * weight * weight;
-			weight_sum += weight;
-		}
-
-		vec3 output_signal = signal_sum / max(weight_sum, 1e-5);
-		float output_variance = variance_sum / max(weight_sum * weight_sum, 1e-5);
-		svgf_store_atrous(pixel, output_signal, output_variance);
-		return;
-	}
-
-	// A sparse 3x3 A-Trous kernel limits guide and signal fetches.
 	const float kernel[2] = float[](0.44198, 0.27901);
-	float temporal_confidence = smoothstep(4.0, min(16.0, params.atrous.w), history_length);
-	// Relax luminance rejection while moments are young, then restore the base threshold.
+	float temporal_confidence = smoothstep(4.0, 16.0, history_length);
 	float history_fix_relaxation = mix(1.75, 1.0, temporal_confidence);
-	if (specular_mode) {
-		history_fix_relaxation *= mix(1.0, 1.35, motion_filter_response);
-	}
-	float luminance_domain_scale = specular_mode ? SPECULAR_MOMENT_LUMINANCE_SCALE : MOMENT_LUMINANCE_SCALE;
+
+	float luminance_domain_scale = MOMENT_LUMINANCE_SCALE;
 	float luminance_scale = (params.tuning.w * sqrt(max(center_variance, params.atrous.z)) + luminance_domain_scale * 1e-4) * history_fix_relaxation;
-	if (specular_mode) {
-		float roughness_filter_response = smoothstep(0.08, 0.50, center_roughness);
-		luminance_scale *= mix(1.0, 1.6, roughness_filter_response) * mix(1.0, 2.25, motion_filter_response);
-	}
+
+#if ATROUS_STEP_SIZE >= 8
+	// Use the measured variance to keep coarse taps from blurring dark contact edges.
+	float relative_luminance_scale = params.tuning.w * sqrt(max(center_variance, 0.0)) + 0.35 * max(center_luminance, 1e-4);
+	luminance_scale = mix(luminance_scale, min(luminance_scale, relative_luminance_scale), temporal_confidence);
+#endif
+
 	float normal_power = params.atrous.x * sqrt(float(step_width)) * mix(0.5, 1.0, temporal_confidence);
-	if (specular_mode) {
-		normal_power *= mix(1.0, 0.8, motion_filter_response);
-	}
+
 	float center_weight = kernel[0] * kernel[0];
 	vec3 signal_sum = center_signal.rgb * center_weight;
 	float variance_sum = center_variance * center_weight * center_weight;
 	float weight_sum = center_weight;
 
 	// Use the lower-magnitude one-sided depth derivative to preserve slopes without crossing discontinuities.
-	float depth_left = texelFetch(sampler2D(current_view_z_input, nearest_sampler), max(pixel - ivec2(1, 0), ivec2(0)), 0).r;
-	float depth_right = texelFetch(sampler2D(current_view_z_input, nearest_sampler), min(pixel + ivec2(1, 0), size - 1), 0).r;
-	float depth_up = texelFetch(sampler2D(current_view_z_input, nearest_sampler), max(pixel - ivec2(0, 1), ivec2(0)), 0).r;
-	float depth_down = texelFetch(sampler2D(current_view_z_input, nearest_sampler), min(pixel + ivec2(0, 1), size - 1), 0).r;
+	float depth_left = svgf_atrous_gradient_depth(pixel, ivec2(-1, 0), size);
+	float depth_right = svgf_atrous_gradient_depth(pixel, ivec2(1, 0), size);
+	float depth_up = svgf_atrous_gradient_depth(pixel, ivec2(0, -1), size);
+	float depth_down = svgf_atrous_gradient_depth(pixel, ivec2(0, 1), size);
 	float gradient_left = svgf_valid_view_z(depth_left) ? center_view_z - depth_left : 0.0;
 	float gradient_right = svgf_valid_view_z(depth_right) ? depth_right - center_view_z : gradient_left;
 	float gradient_up = svgf_valid_view_z(depth_up) ? center_view_z - depth_up : 0.0;
@@ -1077,18 +723,14 @@ void svgf_atrous_main() {
 			if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, size))) {
 				continue;
 			}
-			float sample_view_z = texelFetch(sampler2D(current_view_z_input, nearest_sampler), sample_pos, 0).r;
-			vec4 sample_encoded_normal = texelFetch(sampler2D(current_normal_roughness_input, nearest_sampler), sample_pos, 0);
-			vec3 sample_normal;
-			if (!svgf_valid_view_z(sample_view_z) || !svgf_decode_normal(sample_encoded_normal, sample_normal)) {
+			float sample_view_z = svgf_atrous_load_view_z(sample_pos, ivec2(x, y));
+			vec4 sample_encoded_normal = svgf_atrous_load_normal(sample_pos, ivec2(x, y));
+			vec3 sample_normal = svgf_atrous_decode_normal(sample_encoded_normal);
+			if (!svgf_valid_view_z(sample_view_z)) {
 				continue;
 			}
 			float normal_weight = pow(max(dot(center_normal, sample_normal), 0.0), normal_power);
-			if (specular_mode) {
-				float sample_packed_roughness_source = texelFetch(sampler2D(current_roughness_input, nearest_sampler), sample_pos, 0).a;
-				float sample_roughness = svgf_unpack_specular_roughness_source(sample_packed_roughness_source).x;
-				normal_weight *= exp2(-abs(sample_roughness - center_roughness) * 32.0);
-			}
+
 			if (normal_weight <= 1e-4) {
 				continue;
 			}
@@ -1096,22 +738,19 @@ void svgf_atrous_main() {
 			if (abs((sample_view_z - center_view_z) - expected_depth_delta) > plane_threshold) {
 				continue;
 			}
-			vec4 sample_signal = svgf_sanitize_signal(texelFetch(sampler2D(filtered_signal_input, nearest_sampler), sample_pos, 0));
+			vec4 sample_signal = svgf_atrous_load_signal(sample_pos, ivec2(x, y));
 			float sample_variance = sample_signal.a;
 			if (first_iteration) {
-				vec2 sample_moments = texelFetch(sampler2D(temporal_moments_input, nearest_sampler), sample_pos, 0).xy;
-				if (!svgf_finite_vec2(sample_moments)) {
-					continue;
-				}
+				vec2 sample_moments = svgf_atrous_load_moments(sample_pos, ivec2(x, y));
 				float sample_history_length = sample_encoded_normal.a * HISTORY_LENGTH_STORAGE_SCALE;
-				sample_variance = svgf_variance_from_moments(sample_moments, sample_history_length);
+				sample_variance = svgf_atrous_load_variance(sample_moments, sample_history_length, ivec2(x, y));
 				if (sample_history_length < 4.0) {
 					sample_variance = max(sample_variance, center_variance);
 				}
 			}
 
 			float kernel_weight = kernel[abs(x)] * kernel[abs(y)];
-			float sample_luminance = svgf_filter_luminance(sample_signal.rgb, specular_mode);
+			float sample_luminance = svgf_atrous_load_luminance(sample_signal.rgb, ivec2(x, y));
 			float luminance_delta = abs(center_luminance - sample_luminance) / luminance_scale;
 			float luminance_weight = exp(-luminance_delta);
 			float weight = kernel_weight * normal_weight * luminance_weight;
@@ -1135,13 +774,21 @@ void svgf_atrous_main() {
 
 #endif
 
+#if defined(SVGF_SPECULAR) || defined(MODE_SPECULAR_RECONSTRUCT) || defined(MODE_SPECULAR_SPATIAL)
+#include "hddagi_screen_probe_svgf_specular_inc.glsl"
+#endif
+
 void main() {
-#ifdef MODE_TEMPORAL
+#ifdef SVGF_SPECULAR
+	svgf_specular_temporal_main();
+#elif defined(MODE_SPECULAR_RECONSTRUCT)
+	svgf_specular_reconstruct_main();
+#elif defined(MODE_SPECULAR_SPATIAL)
+	svgf_specular_spatial_main();
+#elif defined(MODE_TEMPORAL)
 	svgf_temporal_main();
 #elif defined(MODE_HISTORY_FIX)
 	svgf_history_fix_main();
-#elif defined(MODE_SPECULAR_RECONSTRUCT)
-	svgf_specular_reconstruct_main();
 #elif defined(MODE_ATROUS)
 	svgf_atrous_main();
 #endif

@@ -411,8 +411,7 @@ Error RenderingServer::_surface_set_data(Array p_arrays, uint64_t p_format, uint
 		max_val = max_val.abs().max(min_val.abs());
 		max_val2 = max_val2.abs().max(min_val2.abs());
 
-		if (min_val.x >= 0.0 && min_val2.x >= 0.0 && max_val.x <= 1.0 && max_val2.x <= 1.0 &&
-				min_val.y >= 0.0 && min_val2.y >= 0.0 && max_val.y <= 1.0 && max_val2.y <= 1.0) {
+		if (min_val.x >= 0.0 && min_val2.x >= 0.0 && max_val.x <= 1.0 && max_val2.x <= 1.0 && min_val.y >= 0.0 && min_val2.y >= 0.0 && max_val.y <= 1.0 && max_val2.y <= 1.0) {
 			// When all channels are in the 0-1 range, we will compress to 16-bit without scaling to
 			// preserve the bits as best as possible.
 			r_uv_scale = Vector4(0.0, 0.0, 0.0, 0.0);
@@ -2236,8 +2235,7 @@ void RenderingServer::fix_surface_compatibility(RenderingServerTypes::SurfaceDat
 void RenderingServer::get_argument_options(const StringName &p_function, int p_idx, List<String> *r_options) const {
 	const String pf = p_function;
 	if (p_idx == 0) {
-		if (pf == "global_shader_parameter_set" || pf == "global_shader_parameter_set_override" ||
-				pf == "global_shader_parameter_get" || pf == "global_shader_parameter_get_type" || pf == "global_shader_parameter_remove") {
+		if (pf == "global_shader_parameter_set" || pf == "global_shader_parameter_set_override" || pf == "global_shader_parameter_get" || pf == "global_shader_parameter_get_type" || pf == "global_shader_parameter_remove") {
 			for (const StringName &E : global_shader_parameter_get_list()) {
 				r_options->push_back(E.string().quote());
 			}
@@ -3037,8 +3035,6 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_INTERNAL_BUFFER);
-	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBES);
-	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_REFLECTIONS);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_RT_SCENE_LOD);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_DLSS_RR_DIFFUSE_ALBEDO);
@@ -3116,8 +3112,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
 	ClassDB::bind_method(D_METHOD("environment_set_fog", "env", "enable", "light_color", "light_energy", "sun_scatter", "density", "height", "height_density", "aerial_perspective", "sky_affect", "fog_mode"), &RenderingServer::environment_set_fog, DEFVAL(RSE::ENV_FOG_MODE_EXPONENTIAL));
 	ClassDB::bind_method(D_METHOD("environment_set_fog_depth", "env", "curve", "begin", "end"), &RenderingServer::environment_set_fog_depth);
-	ClassDB::bind_method(D_METHOD("environment_set_hddagi", "env", "enable", "cascades", "cascade_format", "min_cell_size", "filter_probes", "bounce_feedback", "read_sky", "energy", "normal_bias", "reflection_bias", "probe_bias", "occlusion_bias", "filter_reflection", "filter_ambient"), &RenderingServer::environment_set_hddagi);
-	ClassDB::bind_method(D_METHOD("environment_set_hddagi_screen_probes", "env", "enable", "probe_size", "normal_bias", "mode"), &RenderingServer::environment_set_hddagi_screen_probes, DEFVAL(RSE::ENV_HDDAGI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED));
+	ClassDB::bind_method(D_METHOD("environment_set_hddagi", "env", "enable", "cascades", "cascade_format", "min_cell_size", "filter_probes", "bounce_feedback", "read_sky", "energy", "normal_bias", "reflection_bias", "probe_bias", "filter_reflection", "filter_ambient"), &RenderingServer::environment_set_hddagi);
+	ClassDB::bind_method(D_METHOD("environment_set_hddagi_screen_probes", "env", "enable", "normal_bias"), &RenderingServer::environment_set_hddagi_screen_probes);
 	ClassDB::bind_method(D_METHOD("environment_set_hddagi_camera_local_anchor_offset", "env", "offset"), &RenderingServer::environment_set_hddagi_camera_local_anchor_offset);
 	ClassDB::bind_method(D_METHOD("environment_set_hddagi_cascade_forward_offset", "env", "offset"), &RenderingServer::environment_set_hddagi_cascade_forward_offset);
 	ClassDB::bind_method(D_METHOD("environment_set_pathtracing", "env", "enable", "debug_mode", "samples_per_pixel", "max_bounces", "denoiser"), &RenderingServer::environment_set_pathtracing);
@@ -3189,15 +3185,11 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::ENV_SSIL_QUALITY_HIGH);
 	BIND_ENUM_CONSTANT(RSE::ENV_SSIL_QUALITY_ULTRA);
 
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16x8x16);
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16x16x16);
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT);
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT);
+	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16X8X16);
+	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16X16X16);
+	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT);
+	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT);
 	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CASCADE_FORMAT_MAX);
-
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED);
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_SCREEN_PROBE_MODE_DIRECTIONAL_GATHER);
-	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_SCREEN_PROBE_MODE_MAX);
 
 	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CONVERGE_IN_6_FRAMES);
 	BIND_ENUM_CONSTANT(RSE::ENV_HDDAGI_CONVERGE_IN_12_FRAMES);
@@ -3321,6 +3313,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_USE_DYNAMIC_GI);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_DRAW_NEXT_FRAME_IF_VISIBLE);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING);
+	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_HDDAGI_RIGID);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_MAX);
 
 	BIND_ENUM_CONSTANT(RSE::SHADOW_CASTING_SETTING_OFF);
@@ -3770,7 +3763,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/ao/denoise_iterations", PROPERTY_HINT_RANGE, "0,5,1"), 3);
 
 	GLOBAL_DEF("rendering/raytracing/gi/enabled", false);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/activation_mode", PROPERTY_HINT_ENUM, "Always,Replace DynamicGI (HDDAGI)"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/activation_mode", PROPERTY_HINT_ENUM, "Always,Replace SDFGI"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/gi/samples_per_pixel", PROPERTY_HINT_RANGE, "1,4,1"), 1);
 	GLOBAL_DEF("rendering/raytracing/gi/half_resolution", true);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/raytracing/gi/max_distance", PROPERTY_HINT_RANGE, "5.0,200.0,1.0"), 40.0);
@@ -3930,23 +3923,30 @@ void RenderingServer::init() {
 	}
 #endif
 
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_converge", PROPERTY_HINT_ENUM, "6 (Less Latency/Mem usage & Low Quality),12,18,24,32 (More Latency / Mem Usage & High Quality)"), 1);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_lights", PROPERTY_HINT_ENUM, "1 (Faster),2,4,8,16 (Slower)"), 2);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_inactive_probes", PROPERTY_HINT_ENUM, "1 (Faster),2,4,8 (Slower)"), 3);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_converge", PROPERTY_HINT_ENUM, "6 (Low Memory),12,18,24,32 (High Memory)"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_lights", PROPERTY_HINT_ENUM, "16 (Fast):4,8 (Fast):3,4 (Average):2,2 (Slow):1,1 (Slow):0"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/frames_to_update_inactive_probes", PROPERTY_HINT_ENUM, "8 (Fast):3,4 (Fast):2,2 (Average):1,1 (Slow):0"), 3);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/reflection_quality", PROPERTY_HINT_ENUM, "Disabled (Fastest):2,Probe Only (Fast):1,Full Trace (Slow):0"), 0);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/reflection_half_resolution", false);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/world_probe_validity", false);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/light_region_culling", true);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/fast_light_updates", true);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_history_mode", PROPERTY_HINT_ENUM, "Ring,Exponential Moving Average"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/hddagi/world_probe_light_response", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.25f);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_candidate_count", PROPERTY_HINT_RANGE, "1,8,1"), 1);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_denoiser", PROPERTY_HINT_ENUM, "Disabled:0,SVGF:1"), 0);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_denoiser_quality", PROPERTY_HINT_ENUM, "Low (Faster),Medium,High (Slower)"), 2);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_denoiser_temporal_only", false);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_detail_trace", false);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_detail_trace_quality", PROPERTY_HINT_ENUM, "High (Slow),Balanced,Performance (Fast)"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_spacing", PROPERTY_HINT_RANGE, "16,32,1"), 16);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_directional_adaptive", false);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_directional_screen_radiance", false);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter", true);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_guided_sampling", false);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_radiance_cache", PROPERTY_HINT_ENUM, "Disabled:0,Irradiance Cache:1"), 0);
-	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/hddagi/screen_probe_radiance_cache_minimum_cell_size", PROPERTY_HINT_RANGE, "0.001,1.0,0.001,or_greater,suffix:m"), 0.04);
-	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_radiance_cache_multibounce", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_denoiser_quality", PROPERTY_HINT_ENUM, "Low (Fast),Medium (Average),High (Slow)"), 2);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_detail_trace", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_detail_trace_quality", PROPERTY_HINT_ENUM, "Performance (Fast):2,Balanced (Average):1,High (Slow):0"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_diffuse_max_history_frames", PROPERTY_HINT_RANGE, "1,255,1"), 64);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_importance_sampling", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/screen_probe_specular_max_history_frames", PROPERTY_HINT_RANGE, "1,255,1"), 64);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_short_range_ao", false);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/hddagi/screen_probe_short_range_ao_radius", PROPERTY_HINT_RANGE, "0.01,1,0.01,suffix:m"), 0.3f);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/hddagi/screen_probe_short_range_ao_intensity", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.6f);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_specular_reflections", false);
+	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter", true);
 #ifndef DISABLE_DEPRECATED
 	GLOBAL_DEF_INTERNAL("rendering/global_illumination/sdfgi/probe_ray_count", 1);
 	GLOBAL_DEF_INTERNAL("rendering/global_illumination/sdfgi/frames_to_converge", 5);

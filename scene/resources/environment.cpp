@@ -516,7 +516,7 @@ float Environment::get_dynamic_gi_min_cell_size() const {
 void Environment::set_dynamic_gi_max_distance(float p_distance) {
 	p_distance /= 64.0;
 	for (int i = 0; i < dynamic_gi_cascades; i++) {
-		p_distance *= 0.5; //halve for each cascade
+		p_distance *= 0.5; // Halve the cell size for each cascade.
 	}
 	dynamic_gi_min_cell_size = p_distance;
 	_update_dynamic_gi();
@@ -612,25 +612,6 @@ bool Environment::is_dynamic_gi_screen_probes_enabled() const {
 	return dynamic_gi_screen_probes_enabled;
 }
 
-void Environment::set_dynamic_gi_screen_probe_mode(DynamicGIScreenProbeMode p_mode) {
-	ERR_FAIL_INDEX(int(p_mode), int(DYNAMIC_GI_SCREEN_PROBE_MODE_MAX));
-	dynamic_gi_screen_probe_mode = p_mode;
-	_update_dynamic_gi();
-}
-
-Environment::DynamicGIScreenProbeMode Environment::get_dynamic_gi_screen_probe_mode() const {
-	return dynamic_gi_screen_probe_mode;
-}
-
-void Environment::set_dynamic_gi_screen_probe_size(int p_size) {
-	dynamic_gi_screen_probe_size = CLAMP(p_size, 1, 32);
-	_update_dynamic_gi();
-}
-
-int Environment::get_dynamic_gi_screen_probe_size() const {
-	return dynamic_gi_screen_probe_size;
-}
-
 void Environment::set_dynamic_gi_screen_probe_normal_bias(float p_bias) {
 	dynamic_gi_screen_probe_normal_bias = CLAMP(p_bias, -8.0f, 8.0f);
 	_update_dynamic_gi();
@@ -672,15 +653,12 @@ void Environment::_update_dynamic_gi() {
 			dynamic_gi_normal_bias,
 			dynamic_gi_probe_bias,
 			dynamic_gi_probe_bias,
-			dynamic_gi_probe_bias,
 			true,
 			true);
 	RS::get_singleton()->environment_set_hddagi_screen_probes(
 			environment,
 			dynamic_gi_screen_probes_enabled,
-			dynamic_gi_screen_probe_size,
-			dynamic_gi_screen_probe_normal_bias,
-			RSE::EnvironmentHDDAGIScreenProbeMode(dynamic_gi_screen_probe_mode));
+			dynamic_gi_screen_probe_normal_bias);
 	RS::get_singleton()->environment_set_hddagi_camera_local_anchor_offset(environment, dynamic_gi_camera_local_anchor_offset);
 	RS::get_singleton()->environment_set_hddagi_cascade_forward_offset(environment, dynamic_gi_cascade_forward_offset);
 }
@@ -729,19 +707,19 @@ float Environment::get_sdfgi_cascade0_distance() const {
 void Environment::set_sdfgi_y_scale(SDFGIYScale p_y_scale) {
 	ERR_FAIL_INDEX(int(p_y_scale), 3);
 	static constexpr DynamicGICascadeFormat cascade_formats[3] = {
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT,
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT,
-		DYNAMIC_GI_CASCADE_FORMAT_16x16x16,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT,
+		DYNAMIC_GI_CASCADE_FORMAT_16X16X16,
 	};
 	set_dynamic_gi_cascade_format(cascade_formats[p_y_scale]);
 }
 
 Environment::SDFGIYScale Environment::get_sdfgi_y_scale() const {
 	switch (get_dynamic_gi_cascade_format()) {
-		case DYNAMIC_GI_CASCADE_FORMAT_16x8x16:
-		case DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT:
+		case DYNAMIC_GI_CASCADE_FORMAT_16X8X16:
+		case DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT:
 			return SDFGI_Y_SCALE_50_PERCENT;
-		case DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT:
+		case DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT:
 			return SDFGI_Y_SCALE_75_PERCENT;
 		default:
 			return SDFGI_Y_SCALE_100_PERCENT;
@@ -1671,10 +1649,6 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_dynamic_gi_probe_bias"), &Environment::get_dynamic_gi_probe_bias);
 	ClassDB::bind_method(D_METHOD("set_dynamic_gi_screen_probes_enabled", "enabled"), &Environment::set_dynamic_gi_screen_probes_enabled);
 	ClassDB::bind_method(D_METHOD("is_dynamic_gi_screen_probes_enabled"), &Environment::is_dynamic_gi_screen_probes_enabled);
-	ClassDB::bind_method(D_METHOD("set_dynamic_gi_screen_probe_mode", "mode"), &Environment::set_dynamic_gi_screen_probe_mode);
-	ClassDB::bind_method(D_METHOD("get_dynamic_gi_screen_probe_mode"), &Environment::get_dynamic_gi_screen_probe_mode);
-	ClassDB::bind_method(D_METHOD("set_dynamic_gi_screen_probe_size", "size"), &Environment::set_dynamic_gi_screen_probe_size);
-	ClassDB::bind_method(D_METHOD("get_dynamic_gi_screen_probe_size"), &Environment::get_dynamic_gi_screen_probe_size);
 	ClassDB::bind_method(D_METHOD("set_dynamic_gi_screen_probe_normal_bias", "bias"), &Environment::set_dynamic_gi_screen_probe_normal_bias);
 	ClassDB::bind_method(D_METHOD("get_dynamic_gi_screen_probe_normal_bias"), &Environment::get_dynamic_gi_screen_probe_normal_bias);
 	ClassDB::bind_method(D_METHOD("set_dynamic_gi_camera_local_anchor_offset", "offset"), &Environment::set_dynamic_gi_camera_local_anchor_offset);
@@ -1698,8 +1672,6 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dynamic_gi_normal_bias"), "set_dynamic_gi_normal_bias", "get_dynamic_gi_normal_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dynamic_gi_probe_bias"), "set_dynamic_gi_probe_bias", "get_dynamic_gi_probe_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "dynamic_gi_screen_probes_enabled"), "set_dynamic_gi_screen_probes_enabled", "is_dynamic_gi_screen_probes_enabled");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "dynamic_gi_screen_probe_mode", PROPERTY_HINT_ENUM, "Stochastic Integrated,Directional Gather"), "set_dynamic_gi_screen_probe_mode", "get_dynamic_gi_screen_probe_mode");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "dynamic_gi_screen_probe_size", PROPERTY_HINT_RANGE, "1,32,1"), "set_dynamic_gi_screen_probe_size", "get_dynamic_gi_screen_probe_size");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dynamic_gi_screen_probe_normal_bias", PROPERTY_HINT_RANGE, "-8,8,0.01"), "set_dynamic_gi_screen_probe_normal_bias", "get_dynamic_gi_screen_probe_normal_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "dynamic_gi_camera_local_anchor_offset", PROPERTY_HINT_NONE, "suffix:m"), "set_dynamic_gi_camera_local_anchor_offset", "get_dynamic_gi_camera_local_anchor_offset");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "dynamic_gi_cascade_forward_offset", PROPERTY_HINT_RANGE, "0,0.3,0.01"), "set_dynamic_gi_cascade_forward_offset", "get_dynamic_gi_cascade_forward_offset");
@@ -1988,14 +1960,11 @@ void Environment::_bind_methods() {
 	BIND_ENUM_CONSTANT(FOG_MODE_EXPONENTIAL);
 	BIND_ENUM_CONSTANT(FOG_MODE_DEPTH);
 
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16x8x16);
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16x16x16);
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16x16x16_75_PERCENT_HEIGHT);
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16x16x16_50_PERCENT_HEIGHT);
+	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16X8X16);
+	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16X16X16);
+	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16X16X16_75_PERCENT_HEIGHT);
+	BIND_ENUM_CONSTANT(DYNAMIC_GI_CASCADE_FORMAT_16X16X16_50_PERCENT_HEIGHT);
 
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED);
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_SCREEN_PROBE_MODE_DIRECTIONAL_GATHER);
-	BIND_ENUM_CONSTANT(DYNAMIC_GI_SCREEN_PROBE_MODE_MAX);
 #ifndef DISABLE_DEPRECATED
 	BIND_ENUM_CONSTANT(SDFGI_Y_SCALE_50_PERCENT);
 	BIND_ENUM_CONSTANT(SDFGI_Y_SCALE_75_PERCENT);

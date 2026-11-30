@@ -172,16 +172,13 @@ private:
 		float hddagi_normal_bias = 1.1;
 		float hddagi_reflection_bias = 1.1;
 		float hddagi_probe_bias = 1.1;
-		float hddagi_occlusion_bias = 1.1;
 		bool hddagi_filter_reflection = true;
 		bool hddagi_filter_ambient = true;
 		bool hddagi_screen_probes_enabled = false;
-		RSE::EnvironmentHDDAGIScreenProbeMode hddagi_screen_probe_mode = RSE::ENV_HDDAGI_SCREEN_PROBE_MODE_STOCHASTIC_INTEGRATED;
-		int hddagi_screen_probe_size = 1;
 		float hddagi_screen_probe_normal_bias = 1.1;
 		Vector3 hddagi_camera_local_anchor_offset;
 		float hddagi_cascade_forward_offset = 0.0;
-		RSE::EnvironmentHDDAGICascadeFormat hddagi_cascade_format = RSE::ENV_HDDAGI_CASCADE_FORMAT_16x16x16;
+		RSE::EnvironmentHDDAGICascadeFormat hddagi_cascade_format = RSE::ENV_HDDAGI_CASCADE_FORMAT_16X16X16;
 
 		// Pathtracing
 		bool pathtracing_enabled = false;
@@ -332,8 +329,8 @@ public:
 	float environment_get_ssil_normal_rejection(RID p_env) const;
 
 	// HDDAGI
-	void environment_set_hddagi(RID p_env, bool p_enable, int p_cascades, RSE::EnvironmentHDDAGICascadeFormat p_cascade_format, float p_min_cell_size, bool p_filter_probes, float p_bounce_feedback, bool p_read_sky, float p_energy, float p_normal_bias, float p_reflection_bias, float p_probe_bias, float p_occlusion_bias, bool p_filter_reflection, bool p_filter_ambient);
-	void environment_set_hddagi_screen_probes(RID p_env, bool p_enable, int p_probe_size, float p_normal_bias, RSE::EnvironmentHDDAGIScreenProbeMode p_mode);
+	void environment_set_hddagi(RID p_env, bool p_enable, int p_cascades, RSE::EnvironmentHDDAGICascadeFormat p_cascade_format, float p_min_cell_size, bool p_filter_probes, float p_bounce_feedback, bool p_read_sky, float p_energy, float p_normal_bias, float p_reflection_bias, float p_probe_bias, bool p_filter_reflection, bool p_filter_ambient);
+	void environment_set_hddagi_screen_probes(RID p_env, bool p_enable, float p_normal_bias);
 	void environment_set_hddagi_camera_local_anchor_offset(RID p_env, const Vector3 &p_offset);
 	void environment_set_hddagi_cascade_forward_offset(RID p_env, float p_offset);
 	Vector3 environment_get_hddagi_camera_local_anchor_offset(RID p_env) const;
@@ -341,7 +338,6 @@ public:
 	bool environment_get_hddagi_enabled(RID p_env) const;
 	int environment_get_hddagi_cascades(RID p_env) const;
 	float environment_get_hddagi_min_cell_size(RID p_env) const;
-	bool environment_get_hddagi_use_occlusion(RID p_env) const;
 	float environment_get_hddagi_bounce_feedback(RID p_env) const;
 	bool environment_get_hddagi_read_sky_light(RID p_env) const;
 	float environment_get_hddagi_energy(RID p_env) const;
@@ -350,12 +346,9 @@ public:
 	bool environment_get_hddagi_filter_probes(RID p_env) const;
 	float environment_get_hddagi_reflection_bias(RID p_env) const;
 	float environment_get_hddagi_probe_bias(RID p_env) const;
-	float environment_get_hddagi_occlusion_bias(RID p_env) const;
 	bool environment_get_hddagi_filter_reflection(RID p_env) const;
 	bool environment_get_hddagi_filter_ambient(RID p_env) const;
 	bool environment_get_hddagi_screen_probes_enabled(RID p_env) const;
-	RSE::EnvironmentHDDAGIScreenProbeMode environment_get_hddagi_screen_probe_mode(RID p_env) const;
-	int environment_get_hddagi_screen_probe_size(RID p_env) const;
 	float environment_get_hddagi_screen_probe_normal_bias(RID p_env) const;
 
 	// Pathtracing

@@ -180,6 +180,9 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	}
 
 	if (err != OK) {
+		// Retire cached pipelines before freeing their shader dependencies. A
+		// later successful hot reload must not free the same pipeline RIDs again.
+		pipeline_hash_map.clear_pipelines();
 		if (version.is_valid()) {
 			SceneShaderForwardClustered::singleton->shader.version_free(version);
 			version = RID();
@@ -190,7 +193,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	if (version.is_null()) {
 		version = SceneShaderForwardClustered::singleton->shader.version_create(false);
 	}
-
 	depth_draw = DepthDraw(depth_drawi);
 	if (depth_test_disabledi) {
 		depth_test = DEPTH_TEST_DISABLED;
