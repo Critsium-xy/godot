@@ -436,37 +436,75 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	if (new_surface.index_count) {
 		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
+		const uint32_t expected_index_bytes = new_surface.index_count * (is_index_16 ? sizeof(uint16_t) : sizeof(uint32_t));
+		const bool already_padded_16 = is_index_16 && (new_surface.index_count & 1) && (uint32_t)new_surface.index_data.size() == expected_index_bytes + sizeof(uint16_t);
 
-		if (supports_ray_query && is_index_16 && (new_surface.index_count & 1)) {
+		if (supports_rt && is_index_16 && (new_surface.index_count & 1)) {
 			// Pad odd 16-bit index buffers by 2 zero bytes so 4-byte uint BDA reads in HWRT shaders never read past buffer end.
-			Vector<uint8_t> padded_index_data;
-			padded_index_data.resize_initialized(new_surface.index_data.size() + sizeof(uint16_t));
-			memcpy(padded_index_data.ptrw(), new_surface.index_data.ptr(), new_surface.index_data.size());
-			s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_index_data, false, requested_storage_flag | rt_blas_flags);
-			s->index_buffer_size = padded_index_data.size();
+			// Meshes exported from RT-enabled builds may already carry those 2 trailing padding bytes; accept them without double-padding.
+			if (already_padded_16) {
+				s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count + 1, RD::INDEX_BUFFER_FORMAT_UINT16, new_surface.index_data, false, requested_storage_flag | rt_blas_flags);
+				s->index_buffer_size = new_surface.index_data.size();
+			} else if (new_surface.index_data.is_empty()) {
+				s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count + 1, RD::INDEX_BUFFER_FORMAT_UINT16, Vector<uint8_t>(), false, requested_storage_flag | rt_blas_flags);
+				s->index_buffer_size = (new_surface.index_count + 1) * sizeof(uint16_t);
+			} else {
+				Vector<uint8_t> padded_index_data;
+				padded_index_data.resize_initialized(new_surface.index_data.size() + sizeof(uint16_t));
+				memcpy(padded_index_data.ptrw(), new_surface.index_data.ptr(), new_surface.index_data.size());
+				s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_index_data, false, requested_storage_flag | rt_blas_flags);
+				s->index_buffer_size = padded_index_data.size();
+			}
+		} else if (already_padded_16) {
+			Vector<uint8_t> trimmed_index_data = new_surface.index_data;
+			trimmed_index_data.resize(expected_index_bytes);
+			s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, RD::INDEX_BUFFER_FORMAT_UINT16, trimmed_index_data, false, requested_storage_flag | rt_blas_flags);
+			s->index_buffer_size = trimmed_index_data.size();
 		} else {
 			s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag | rt_blas_flags);
 			s->index_buffer_size = new_surface.index_data.size();
 		}
 		s->index_count = new_surface.index_count;
-		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
+		if (s->index_buffer.is_valid()) {
+			s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
+		}
 		if (new_surface.lods.size()) {
 			s->lods = memnew_arr(Mesh::Surface::LOD, new_surface.lods.size());
 			s->lod_count = new_surface.lods.size();
 
 			for (int i = 0; i < new_surface.lods.size(); i++) {
-				uint32_t indices = new_surface.lods[i].index_data.size() / (is_index_16 ? 2 : 4);
+				const uint32_t lod_bytes = new_surface.lods[i].index_data.size();
+				const uint32_t raw_indices = lod_bytes / (is_index_16 ? 2 : 4);
+				// LODs saved from RT-enabled builds without trimming carry 2 trailing zero padding bytes on odd 16-bit triangle buffers.
+				const bool lod_already_padded_16 = is_index_16 && new_surface.primitive == RSE::PRIMITIVE_TRIANGLES &&
+						raw_indices > 1 && (raw_indices & 1) == 0 && (raw_indices % 3) == 1 &&
+						lod_bytes == raw_indices * sizeof(uint16_t) &&
+						new_surface.lods[i].index_data[lod_bytes - 2] == 0 &&
+						new_surface.lods[i].index_data[lod_bytes - 1] == 0;
+				const uint32_t indices = lod_already_padded_16 ? (raw_indices - 1) : raw_indices;
 				if (supports_rt && is_index_16 && (indices & 1)) {
-					Vector<uint8_t> padded_lod_data;
-					padded_lod_data.resize_initialized(new_surface.lods[i].index_data.size() + sizeof(uint16_t));
-					memcpy(padded_lod_data.ptrw(), new_surface.lods[i].index_data.ptr(), new_surface.lods[i].index_data.size());
-					s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_lod_data, false, requested_storage_flag | rt_blas_flags);
-					s->lods[i].index_buffer_size = padded_lod_data.size();
+					if (lod_already_padded_16) {
+						s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices + 1, RD::INDEX_BUFFER_FORMAT_UINT16, new_surface.lods[i].index_data, false, requested_storage_flag | rt_blas_flags);
+						s->lods[i].index_buffer_size = lod_bytes;
+					} else {
+						Vector<uint8_t> padded_lod_data;
+						padded_lod_data.resize_initialized(lod_bytes + sizeof(uint16_t));
+						memcpy(padded_lod_data.ptrw(), new_surface.lods[i].index_data.ptr(), lod_bytes);
+						s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices + 1, RD::INDEX_BUFFER_FORMAT_UINT16, padded_lod_data, false, requested_storage_flag | rt_blas_flags);
+						s->lods[i].index_buffer_size = padded_lod_data.size();
+					}
+				} else if (lod_already_padded_16) {
+					Vector<uint8_t> trimmed_lod_data = new_surface.lods[i].index_data;
+					trimmed_lod_data.resize(indices * sizeof(uint16_t));
+					s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, RD::INDEX_BUFFER_FORMAT_UINT16, trimmed_lod_data, false, requested_storage_flag | rt_blas_flags);
+					s->lods[i].index_buffer_size = trimmed_lod_data.size();
 				} else {
 					s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data, false, requested_storage_flag | rt_blas_flags);
-					s->lods[i].index_buffer_size = new_surface.lods[i].index_data.size();
+					s->lods[i].index_buffer_size = lod_bytes;
 				}
-				s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
+				if (s->lods[i].index_buffer.is_valid()) {
+					s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
+				}
 				s->lods[i].edge_length = new_surface.lods[i].edge_length;
 				s->lods[i].index_count = indices;
 			}
@@ -1031,15 +1069,28 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	sd.index_count = s.index_count;
 	sd.primitive = s.primitive;
 
-	if (sd.index_count) {
+	const bool is_index_16 = s.vertex_count <= 65536 && s.vertex_count > 0;
+	const uint32_t index_elem_size = is_index_16 ? sizeof(uint16_t) : sizeof(uint32_t);
+	if (sd.index_count && s.index_buffer.is_valid()) {
 		sd.index_data = RD::get_singleton()->buffer_get_data(s.index_buffer);
+		// Trim the 2-byte alignment padding added for odd 16-bit RT index buffers.
+		const uint32_t expected_index_bytes = s.index_count * index_elem_size;
+		if ((uint32_t)sd.index_data.size() > expected_index_bytes) {
+			sd.index_data.resize(expected_index_bytes);
+		}
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
 	for (uint32_t i = 0; i < s.lod_count; i++) {
 		RenderingServerTypes::SurfaceData::LOD lod;
 		lod.edge_length = s.lods[i].edge_length;
-		lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer);
+		if (s.lods[i].index_buffer.is_valid()) {
+			lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer);
+			const uint32_t expected_lod_bytes = s.lods[i].index_count * index_elem_size;
+			if ((uint32_t)lod.index_data.size() > expected_lod_bytes) {
+				lod.index_data.resize(expected_lod_bytes);
+			}
+		}
 		sd.lods.push_back(lod);
 	}
 

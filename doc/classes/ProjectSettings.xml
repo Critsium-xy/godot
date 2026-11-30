@@ -3094,6 +3094,9 @@
 			If [code]true[/code], disables the threaded optimization feature from the NVIDIA drivers, which are known to cause stuttering in most OpenGL applications.
 			[b]Note:[/b] This setting only works on Windows, as threaded optimization is disabled by default on other platforms.
 		</member>
+		<member name="rendering/global_illumination/gi/full_resolution_with_temporal_upscaling" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], keeps [VoxelGI] and Dynamic GI ([member Environment.dynamic_gi_enabled]) buffers at the viewport's full internal 3D resolution when a temporal upscaler (DLSS, FSR 2, or MetalFX Temporal) is already rendering below target resolution, even when [member rendering/global_illumination/gi/use_half_resolution] is enabled. Prevents double-downscaling GI (e.g. to 0.25× output resolution under 0.5× DLSS) and avoids edge combing artifacts in temporal reconstruction.
+		</member>
 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
 			If [code]true[/code], renders [VoxelGI] and Dynamic GI ([member Environment.dynamic_gi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or Dynamic GI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.

@@ -3830,6 +3830,31 @@ void GI::RenderBuffersGI::free_data() {
 	}
 }
 
+bool GI::is_using_half_resolution(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	if (!half_resolution) {
+		return false;
+	}
+	if (p_render_buffers.is_valid() && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/gi/full_resolution_with_temporal_upscaling")) {
+		const RSE::ViewportScaling3DMode scale_mode = p_render_buffers->get_scaling_3d_mode();
+		const bool is_temporal_upscaler =
+				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS ||
+				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 ||
+				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+		if (is_temporal_upscaler) {
+			const Size2i internal_size = p_render_buffers->get_internal_size();
+			const Size2i target_size = p_render_buffers->get_target_size();
+			if (internal_size.x < target_size.x || internal_size.y < target_size.y) {
+				// Avoid double-downscaling GI on top of a sub-native temporal upscaler
+				// (e.g. 0.5x DLSS -> 0.25x GI). gi.glsl point-samples (2x, 2y) of the
+				// jittered depth buffer without bilateral upsampling, which causes
+				// severe 1px combing artifacts that break DLSS/FSR2 reconstruction.
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddagi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, uint32_t p_view_count, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_cam_transform, const PagedArray<RID> &p_voxel_gi_instances) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -3847,12 +3872,13 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 	RENDER_TIMESTAMP("GI Receiver Processing Begin");
 
 	Size2i internal_size = p_render_buffers->get_internal_size();
+	const bool use_half_resolution = is_using_half_resolution(p_render_buffers);
 
-	if (rbgi->using_half_size_gi != half_resolution) {
+	if (rbgi->using_half_size_gi != use_half_resolution) {
 		p_render_buffers->clear_context(RB_SCOPE_GI);
 	}
 	Size2i gi_size = internal_size;
-	if (half_resolution) {
+	if (use_half_resolution) {
 		gi_size.x >>= 1;
 		gi_size.y >>= 1;
 	}
@@ -3904,7 +3930,7 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 		p_render_buffers->create_texture_view(RB_SCOPE_GI, RB_TEX_REFLECTION_U32, RB_TEX_REFLECTION, tv);
 		p_render_buffers->create_texture_view(RB_SCOPE_GI, RB_TEX_REFLECTION_U32_FILTERED, RB_TEX_REFLECTION_FILTERED, tv);
 
-		rbgi->using_half_size_gi = half_resolution;
+		rbgi->using_half_size_gi = use_half_resolution;
 	}
 
 	// Setup our scene data

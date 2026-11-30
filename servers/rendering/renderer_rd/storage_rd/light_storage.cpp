@@ -2755,12 +2755,14 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 	int best_size = -1; //best size found
 	int best_subdiv = -1; //subdiv for the best size
 
+	bool is_omni = li->light_type == RSE::LIGHT_OMNI;
+
 	//find the quadrants this fits into, and the best possible size it can fit into
 	for (int i = 0; i < 4; i++) {
 		int q = shadow_atlas->size_order[i];
 		int sd = shadow_atlas->quadrants[q].subdivision;
-		if (sd == 0) {
-			continue; //unused
+		if (sd == 0 || (is_omni && shadow_atlas->quadrants[q].shadows.size() < 2)) {
+			continue; //unused, or cannot fit the 2 contiguous slots required by omni shadows
 		}
 
 		int max_fit = quad_size / sd;
@@ -2777,6 +2779,9 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		}
 	}
 
+	if (is_omni && valid_quadrant_count == 0) {
+		return false;
+	}
 	ERR_FAIL_COND_V(valid_quadrant_count == 0, false);
 
 	uint64_t tick = OS::get_singleton()->get_ticks_msec();
@@ -2806,7 +2811,6 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		old_subdivision = shadow_atlas->quadrants[old_quadrant].subdivision;
 	}
 
-	bool is_omni = li->light_type == RSE::LIGHT_OMNI;
 	bool found_shadow = false;
 	int new_quadrant = -1;
 	int new_shadow = -1;
@@ -2856,6 +2860,15 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		shadow_atlas->shadow_owners[p_light_instance] = new_key;
 		//make it dirty, as it should redraw anyway
 		return true;
+	}
+
+	if (old_quadrant != SHADOW_INVALID) {
+		// Reallocation failed, so this light stays in its existing slot; sync its cached version
+		// so a single dirty update does not keep triggering full shadow redraws every frame.
+		shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].version = p_light_version;
+		if (old_key & OMNI_LIGHT_FLAG) {
+			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].version = p_light_version;
+		}
 	}
 
 	return should_redraw;

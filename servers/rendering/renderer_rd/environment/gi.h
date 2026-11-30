@@ -1110,7 +1110,7 @@ public:
 
 	void init(RendererRD::SkyRD *p_sky);
 	void free();
-	bool is_using_half_resolution() const { return half_resolution; }
+	bool is_using_half_resolution(const Ref<RenderSceneBuffersRD> &p_render_buffers = Ref<RenderSceneBuffersRD>()) const;
 
 	Ref<HDDAGI> create_hddagi(RID p_env, const Vector3 &p_world_anchor, const Vector3 &p_planar_world_forward, float p_cascade_forward_offset, uint32_t p_requested_history_size);
 

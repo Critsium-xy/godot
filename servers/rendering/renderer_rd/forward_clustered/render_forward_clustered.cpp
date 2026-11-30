@@ -2204,7 +2204,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	if (p_use_hddagi_screen_probes && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
 		Size2i gi_size = rb->get_internal_size();
-		if (gi.is_using_half_resolution()) {
+		if (gi.is_using_half_resolution(rb)) {
 			gi_size.x >>= 1;
 			gi_size.y >>= 1;
 		}
@@ -4726,6 +4726,8 @@ void RenderForwardClustered::_render_hddagi(Ref<RenderSceneBuffersRD> p_render_b
 		float v_size = half_size[up_axis];
 		float d_size = half_size[i] * 2.0;
 		scene_data.cam_projection.set_orthogonal(-h_size, h_size, -v_size, v_size, 0, d_size);
+		scene_data.view_count = 1;
+		scene_data.view_projection[0] = scene_data.cam_projection;
 		//print_line("pass: " + itos(i) + " cam hsize: " + rtos(h_size) + " vsize: " + rtos(v_size) + " dsize " + rtos(d_size));
 
 		Transform3D to_bounds;

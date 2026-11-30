@@ -1801,7 +1801,7 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(p_instance->base_data);
 		//make sure lights are updated if it casts shadow
 
-		if (geom->can_cast_shadows) {
+		if (p_instance->visible && geom->can_cast_shadows) {
 			for (const Instance *E : geom->lights) {
 				InstanceLightData *light = static_cast<InstanceLightData *>(E->base_data);
 				light->make_shadow_dirty();
