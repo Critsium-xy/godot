@@ -49,7 +49,7 @@ using namespace RendererSceneRenderImplementation;
 
 void RenderRaytracing::initialize(RenderForwardClustered *p_owner) {
 	owner = p_owner;
-	bindless_block = memnew(BindlessBlock);
+	bindless_block = owner ? owner->get_shared_bindless_block() : nullptr;
 
 	// Initialize merged MultiMesh BLAS compute shader.
 	Vector<String> merge_modes;
@@ -76,10 +76,8 @@ RenderRaytracing::~RenderRaytracing() {
 		mat_ubo_pool_buffer = RID();
 	}
 
-	if (bindless_block) {
-		memdelete(bindless_block);
-		bindless_block = nullptr;
-	}
+	// bindless_block is owned and shared by RenderForwardClustered across both HWRTScene and RenderRaytracing.
+	bindless_block = nullptr;
 	if (shader) {
 		memdelete(shader);
 		shader = nullptr;
@@ -613,10 +611,12 @@ void RenderRaytracing::prepare_frame() {
 	cache_hits = 0;
 	cache_misses = 0;
 
-	if (!bindless_block->is_initialized()) {
-		bindless_block->initialize(RD::get_singleton());
+	if (bindless_block) {
+		if (!bindless_block->is_initialized()) {
+			bindless_block->initialize(RD::get_singleton());
+		}
+		bindless_block->begin_frame(RSG::rasterizer->get_frame_number() + 1u);
 	}
-	bindless_block->begin_frame();
 }
 
 // ---------------------------------------------------------------------------
@@ -3019,7 +3019,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	return state;
 }
 
-bool RenderRaytracing::get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, const BindlessBlock *&r_bindless) const {
+bool RenderRaytracing::get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, BindlessBlock *&r_bindless) const {
 	r_tlas = RID();
 	r_geometry_buffer = RID();
 	r_material_buffer = RID();

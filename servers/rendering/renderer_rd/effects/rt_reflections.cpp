@@ -47,8 +47,7 @@ RTReflectionsEffect::RTReflectionsEffect() {
 		Vector<String> trace_modes;
 		trace_modes.push_back("\n#define MODE_OCTMAP_2D\n");
 		trace_modes.push_back("\n#define MODE_OCTMAP_ARRAY\n");
-		String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-		defines += "#define RT_REFL_MAX_LIGHTS " + itos(MAX_REFLECTION_LIGHTS) + "\n";
+		String defines = "\n#define RT_REFL_MAX_LIGHTS " + itos(MAX_REFLECTION_LIGHTS) + "\n";
 		trace_shader.initialize(trace_modes, defines);
 		trace_shader_version = trace_shader.version_create();
 		for (int i = 0; i < TRACE_MODE_MAX; i++) {
@@ -228,7 +227,8 @@ void RTReflectionsEffect::render(
 	const TraceMode trace_mode = p_env.radiance_is_array ? TRACE_MODE_OCTMAP_ARRAY : TRACE_MODE_OCTMAP_2D;
 	RID trace_shader_rid = trace_shader.version_get_shader(trace_shader_version, trace_mode);
 	RID scene_uniform_set = p_hwrt_scene.get_scene_uniform_set(trace_shader_rid, 0);
-	ERR_FAIL_COND(!scene_uniform_set.is_valid());
+	RID texture_uniform_set = p_hwrt_scene.get_texture_uniform_set(trace_shader_rid, 2);
+	ERR_FAIL_COND(!scene_uniform_set.is_valid() || !texture_uniform_set.is_valid());
 
 	RID radiance_tex = p_env.radiance_texture;
 	if (!radiance_tex.is_valid()) {
@@ -398,6 +398,7 @@ void RTReflectionsEffect::render(
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[trace_mode]);
 			rd->compute_list_bind_uniform_set(cl, scene_uniform_set, 0);
 			rd->compute_list_bind_uniform_set(cl, pass_uniform_set, 1);
+			rd->compute_list_bind_uniform_set(cl, texture_uniform_set, 2);
 			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 			rd->compute_list_end();
 		}

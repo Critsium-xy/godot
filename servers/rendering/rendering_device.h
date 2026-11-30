@@ -1079,6 +1079,11 @@ public:
 		bool immutable_sampler = false;
 		// This flag specifies that this uniform uses descriptor indexing. Note that his can only be used by the last uniform in the set.
 		bool variable_count = false;
+		// When variable_count is true, allocates at least this many descriptor slots in the set while only writing the initial ids.
+		uint32_t variable_count_capacity = 0;
+		// When true (with variable_count and SUPPORTS_BINDLESS_UPDATE_AFTER_BIND), the set supports in-place single-slot updates
+		// via uniform_set_update_texture_slots() and does not auto-invalidate when individual textures are freed.
+		bool update_after_bind = false;
 
 	private:
 		// In most cases only one ID is provided per binding, so avoid allocating memory unnecessarily for performance.
@@ -1182,14 +1187,27 @@ private:
 		// Stored for uniform set re-creation during texture replacement.
 		LocalVector<Uniform> bound_uniforms;
 		bool is_linear_pool = false;
+
+		// True UPDATE_AFTER_BIND bindless texture set state.
+		bool is_bindless_update_after_bind = false;
+		uint32_t bindless_binding = 0;
+		uint32_t bindless_capacity = 0;
+		TextureType bindless_texture_type = TEXTURE_TYPE_2D;
+		HashMap<uint32_t, RID> bindless_mutable_textures;
 	};
 
 	RID_Owner<UniformSet, true> uniform_set_owner;
 
 	void _uniform_set_update_shared(UniformSet *p_uniform_set);
 	void _uniform_set_update_clears(UniformSet *p_uniform_set);
+	void _uniform_set_collect_bindless_trackers(UniformSet *p_uniform_set, LocalVector<RDG::ResourceTracker *> &r_trackers, LocalVector<RDG::ResourceUsage> &r_usages);
 
 public:
+	struct BindlessTextureSlotUpdate {
+		uint32_t slot = 0;
+		RID texture;
+	};
+
 	/** Bake a set of uniforms that can be bound at runtime with the given shader.
 	 * @remark				Setting p_linear_pool = true while keeping the RID around for longer than the current frame will result in undefined behavior.
 	 * @param p_uniforms	The uniforms to bake into a set.
@@ -1201,6 +1219,7 @@ public:
 	 * @return				Baked descriptor set.
 	 */
 	RID uniform_set_create(const VectorView<Uniform> &p_uniforms, RID p_shader, uint32_t p_shader_set, bool p_linear_pool = false);
+	void uniform_set_update_texture_slots(RID p_uniform_set, uint32_t p_binding, const VectorView<BindlessTextureSlotUpdate> &p_updates);
 	bool uniform_set_is_valid(RID p_uniform_set);
 	void uniform_set_set_invalidation_callback(RID p_uniform_set, InvalidationCallback p_callback, void *p_userdata);
 

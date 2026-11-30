@@ -359,7 +359,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		RID pt_vfog_tlas;
 		RID pt_vfog_geom;
 		RID pt_vfog_mat;
-		const BindlessBlock *pt_vfog_bindless = nullptr;
+		BindlessBlock *pt_vfog_bindless = nullptr;
 		const bool vfog_pt_rt_shadows = vfog_enabled && raytracing != nullptr &&
 				raytracing->get_pt_shadow_scene_bindings(rt_state, pt_vfog_tlas, pt_vfog_geom, pt_vfog_mat, pt_vfog_bindless);
 

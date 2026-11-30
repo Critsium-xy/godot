@@ -243,9 +243,6 @@ void VolumetricCloudsRD::init() {
 		LightStorage *ls = LightStorage::get_singleton();
 		uint32_t max_dir_lights = (ls != nullptr && ls->get_max_directional_lights() > 0) ? ls->get_max_directional_lights() : 8;
 		String rm_defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(max_dir_lights) + "\n";
-#ifdef RAYTRACING_ENABLED
-		rm_defines += "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-#endif
 		raymarch_shader.initialize(rm_modes, rm_defines);
 		raymarch_shader_version = raymarch_shader.version_create();
 		raymarch_pipelines[0] = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
@@ -2352,13 +2349,18 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		{
 			int rm_variant = 0;
 			RID rt_scene_set;
+			RID rt_texture_set;
 #ifdef RAYTRACING_ENABLED
 			if (use_hwrt_shadows && volume_count > 0) {
 				RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
 				if (rt_sh.is_valid()) {
 					rt_scene_set = p_rt_shadows->hwrt_scene->get_scene_uniform_set(rt_sh, 1);
-					if (rt_scene_set.is_valid()) {
+					rt_texture_set = p_rt_shadows->hwrt_scene->get_texture_uniform_set(rt_sh, 2);
+					if (rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
 						rm_variant = 1;
+					} else {
+						rt_scene_set = RID();
+						rt_texture_set = RID();
 					}
 				}
 			}
@@ -2399,8 +2401,9 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
 			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, u20, u21, u22), 0);
-			if (rm_variant == 1 && rt_scene_set.is_valid()) {
+			if (rm_variant == 1 && rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
 				rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
+				rd->compute_list_bind_uniform_set(cl, rt_texture_set, 2);
 			}
 			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
 			rd->compute_list_end();

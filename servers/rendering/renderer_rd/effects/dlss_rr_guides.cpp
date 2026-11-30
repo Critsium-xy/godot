@@ -44,8 +44,7 @@ DLSSRRGuidesEffect::DLSSRRGuidesEffect() {
 	RD *rd = RD::get_singleton();
 	Vector<String> modes;
 	modes.push_back("");
-	String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-	shader.initialize(modes, defines);
+	shader.initialize(modes);
 	shader_version = shader.version_create();
 	RID shader_rid = shader.version_get_shader(shader_version, 0);
 	if (shader_rid.is_valid()) {
@@ -146,7 +145,8 @@ void DLSSRRGuidesEffect::generate(
 	RD *rd = RD::get_singleton();
 	RID shader_rid = shader.version_get_shader(shader_version, 0);
 	RID scene_uniform_set = p_hwrt_scene.get_scene_uniform_set(shader_rid, 0);
-	ERR_FAIL_COND(!scene_uniform_set.is_valid());
+	RID texture_uniform_set = p_hwrt_scene.get_texture_uniform_set(shader_rid, 2);
+	ERR_FAIL_COND(!scene_uniform_set.is_valid() || !texture_uniform_set.is_valid());
 
 	Projection correction;
 	correction.set_depth_correction(p_flip_y);
@@ -189,6 +189,7 @@ void DLSSRRGuidesEffect::generate(
 	rd->compute_list_bind_compute_pipeline(cl, pipeline);
 	rd->compute_list_bind_uniform_set(cl, scene_uniform_set, 0);
 	rd->compute_list_bind_uniform_set(cl, pass_uniform_set, 1);
+	rd->compute_list_bind_uniform_set(cl, texture_uniform_set, 2);
 	rd->compute_list_dispatch_threads(cl, screen_size.x, screen_size.y, 1);
 	rd->compute_list_end();
 	rd->draw_command_end_label();

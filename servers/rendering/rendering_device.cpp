@@ -4589,6 +4589,37 @@ void RenderingDevice::_uniform_set_update_clears(UniformSet *p_uniform_set) {
 	p_uniform_set->pending_clear_textures.clear();
 }
 
+void RenderingDevice::_uniform_set_collect_bindless_trackers(UniformSet *p_uniform_set, LocalVector<RDG::ResourceTracker *> &r_trackers, LocalVector<RDG::ResourceUsage> &r_usages) {
+	if (likely(p_uniform_set->bindless_mutable_textures.is_empty())) {
+		return;
+	}
+	r_trackers.clear();
+	r_usages.clear();
+	LocalVector<uint32_t> stale_slots;
+	for (const KeyValue<uint32_t, RID> &E : p_uniform_set->bindless_mutable_textures) {
+		Texture *texture = texture_owner.get_or_null(E.value);
+		if (texture == nullptr) {
+			stale_slots.push_back(E.key);
+			continue;
+		}
+		if (texture->pending_clear) {
+			_texture_check_pending_clear(E.value, texture);
+		}
+		RDG::ResourceTracker *tracker = texture->draw_tracker;
+		if (texture->shared_fallback != nullptr && texture->shared_fallback->texture.id != 0) {
+			_texture_update_shared_fallback(E.value, texture, false);
+			tracker = texture->shared_fallback->texture_tracker;
+		}
+		if (tracker != nullptr) {
+			r_trackers.push_back(tracker);
+			r_usages.push_back(RDG::RESOURCE_USAGE_TEXTURE_SAMPLE);
+		}
+	}
+	for (uint32_t slot : stale_slots) {
+		p_uniform_set->bindless_mutable_textures.erase(slot);
+	}
+}
+
 RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniforms, RID p_shader, uint32_t p_shader_set, bool p_linear_pool) {
 	_THREAD_SAFE_METHOD_
 
@@ -4620,6 +4651,12 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	Vector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
+	bool is_bindless_uab_set = false;
+	uint32_t bindless_uab_binding = 0;
+	uint32_t bindless_uab_capacity = 0;
+	TextureType bindless_uab_texture_type = TEXTURE_TYPE_2D;
+	HashMap<uint32_t, RID> bindless_mutable_textures;
+	const bool driver_supports_uab = has_feature(SUPPORTS_BINDLESS_UPDATE_AFTER_BIND);
 
 	for (uint32_t i = 0; i < set_uniform_count; i++) {
 		const ShaderUniform &set_uniform = set_uniforms[i];
@@ -4645,6 +4682,16 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 		// Mark immutable samplers to be skipped when creating uniform set.
 		driver_uniform.immutable_sampler = uniform.immutable_sampler;
 		driver_uniform.variable_count = uniform.variable_count;
+		driver_uniform.variable_count_capacity = uniform.variable_count_capacity;
+		driver_uniform.update_after_bind = uniform.update_after_bind && driver_supports_uab;
+
+		const bool is_uab_binding = set_uniform.unbounded && uniform.uniform_type == UNIFORM_TYPE_TEXTURE && uniform.variable_count && driver_uniform.update_after_bind;
+		if (is_uab_binding) {
+			is_bindless_uab_set = true;
+			bindless_uab_binding = uniform.binding;
+			bindless_uab_capacity = MAX(uniform.get_id_count(), uniform.variable_count_capacity);
+			bindless_uab_texture_type = set_uniform.texture_type;
+		}
 
 		switch (uniform.uniform_type) {
 			case UNIFORM_TYPE_SAMPLER: {
@@ -4742,36 +4789,53 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 					ERR_FAIL_COND_V_MSG(!(texture->usage_flags & TEXTURE_USAGE_SAMPLING_BIT), RID(),
 							"Texture (binding: " + itos(uniform.binding) + ", index " + itos(j) + ") needs the TEXTURE_USAGE_SAMPLING_BIT usage flag set in order to be used as uniform.");
 
-					if ((texture->usage_flags & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_INPUT_ATTACHMENT_BIT))) {
-						UniformSet::AttachableTexture attachable_texture;
-						attachable_texture.bind = set_uniform.binding;
-						attachable_texture.texture = texture->owner.is_valid() ? texture->owner : uniform.get_id(j);
-						attachable_textures.push_back(attachable_texture);
-					}
-
-					if (texture->pending_clear) {
-						pending_clear_textures.push_back(texture_id);
-					}
-
-					RDD::TextureID driver_id = texture->driver_id;
-					RDG::ResourceTracker *tracker = texture->draw_tracker;
-					if (texture->shared_fallback != nullptr && texture->shared_fallback->texture.id != 0) {
-						driver_id = texture->shared_fallback->texture;
-						tracker = texture->shared_fallback->texture_tracker;
-						shared_textures_to_update.push_back({ false, texture_id });
-					}
-
-					if (tracker != nullptr) {
-						draw_trackers.push_back(tracker);
-						draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_SAMPLE);
+					if (is_uab_binding) {
+						if (texture->pending_clear) {
+							_texture_check_pending_clear(texture_id, texture);
+						}
+						RDD::TextureID driver_id = texture->driver_id;
+						RDG::ResourceTracker *tracker = texture->draw_tracker;
+						if (texture->shared_fallback != nullptr && texture->shared_fallback->texture.id != 0) {
+							driver_id = texture->shared_fallback->texture;
+							tracker = texture->shared_fallback->texture_tracker;
+						}
+						if (tracker != nullptr) {
+							bindless_mutable_textures[j] = texture_id;
+						}
+						driver_uniform.ids.push_back(driver_id);
+						_check_transfer_worker_texture(texture);
 					} else {
-						untracked_usage[texture_id] = RDG::RESOURCE_USAGE_TEXTURE_SAMPLE;
+						if ((texture->usage_flags & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_INPUT_ATTACHMENT_BIT))) {
+							UniformSet::AttachableTexture attachable_texture;
+							attachable_texture.bind = set_uniform.binding;
+							attachable_texture.texture = texture->owner.is_valid() ? texture->owner : uniform.get_id(j);
+							attachable_textures.push_back(attachable_texture);
+						}
+
+						if (texture->pending_clear) {
+							pending_clear_textures.push_back(texture_id);
+						}
+
+						RDD::TextureID driver_id = texture->driver_id;
+						RDG::ResourceTracker *tracker = texture->draw_tracker;
+						if (texture->shared_fallback != nullptr && texture->shared_fallback->texture.id != 0) {
+							driver_id = texture->shared_fallback->texture;
+							tracker = texture->shared_fallback->texture_tracker;
+							shared_textures_to_update.push_back({ false, texture_id });
+						}
+
+						if (tracker != nullptr) {
+							draw_trackers.push_back(tracker);
+							draw_trackers_usage.push_back(RDG::RESOURCE_USAGE_TEXTURE_SAMPLE);
+						} else {
+							untracked_usage[texture_id] = RDG::RESOURCE_USAGE_TEXTURE_SAMPLE;
+						}
+
+						DEV_ASSERT(!texture->owner.is_valid() || texture_owner.get_or_null(texture->owner));
+
+						driver_uniform.ids.push_back(driver_id);
+						_check_transfer_worker_texture(texture);
 					}
-
-					DEV_ASSERT(!texture->owner.is_valid() || texture_owner.get_or_null(texture->owner));
-
-					driver_uniform.ids.push_back(driver_id);
-					_check_transfer_worker_texture(texture);
 				}
 			} break;
 			case UNIFORM_TYPE_IMAGE: {
@@ -5028,11 +5092,19 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	uniform_set.shader_set = p_shader_set;
 	uniform_set.shader_id = p_shader;
 	uniform_set.is_linear_pool = p_linear_pool;
+	uniform_set.is_bindless_update_after_bind = is_bindless_uab_set;
+	uniform_set.bindless_binding = bindless_uab_binding;
+	uniform_set.bindless_capacity = bindless_uab_capacity;
+	uniform_set.bindless_texture_type = bindless_uab_texture_type;
+	uniform_set.bindless_mutable_textures = std::move(bindless_mutable_textures);
 
 	// Store the original uniforms so the set can be re-created if a texture is replaced.
-	uniform_set.bound_uniforms.resize(uniform_count);
-	for (uint32_t i = 0; i < uniform_count; i++) {
-		uniform_set.bound_uniforms[i] = uniforms[i];
+	// UPDATE_AFTER_BIND bindless sets manage texture replacement in-place without rebuilding.
+	if (!is_bindless_uab_set) {
+		uniform_set.bound_uniforms.resize(uniform_count);
+		for (uint32_t i = 0; i < uniform_count; i++) {
+			uniform_set.bound_uniforms[i] = uniforms[i];
+		}
 	}
 
 	RID id = uniform_set_owner.make_rid(uniform_set);
@@ -5043,6 +5115,9 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	_add_dependency(id, p_shader);
 	for (uint32_t i = 0; i < uniform_count; i++) {
 		const Uniform &uniform = uniforms[i];
+		if (is_bindless_uab_set && uniform.binding == bindless_uab_binding && uniform.variable_count) {
+			continue; // Bindless UPDATE_AFTER_BIND slots are scrubbed/retired by the caller without invalidating the set.
+		}
 		int id_count = uniform.get_id_count();
 		for (int j = 0; j < id_count; j++) {
 			_add_dependency(id, uniform.get_id(j));
@@ -5050,6 +5125,57 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	}
 
 	return id;
+}
+
+void RenderingDevice::uniform_set_update_texture_slots(RID p_uniform_set, uint32_t p_binding, const VectorView<BindlessTextureSlotUpdate> &p_updates) {
+	_THREAD_SAFE_METHOD_
+
+	if (p_updates.size() == 0) {
+		return;
+	}
+
+	UniformSet *us = uniform_set_owner.get_or_null(p_uniform_set);
+	ERR_FAIL_NULL(us);
+	ERR_FAIL_COND_MSG(!us->is_bindless_update_after_bind, "Uniform set was not created with UPDATE_AFTER_BIND bindless support.");
+	ERR_FAIL_COND_MSG(p_binding != us->bindless_binding, "Binding index does not match the bindless binding of this uniform set.");
+
+	LocalVector<RDD::BindlessTextureSlotUpdate> driver_updates;
+	driver_updates.reserve(p_updates.size());
+
+	for (uint32_t i = 0; i < p_updates.size(); i++) {
+		const uint32_t slot = p_updates[i].slot;
+		const RID tex_rid = p_updates[i].texture;
+		ERR_CONTINUE_MSG(slot >= us->bindless_capacity, vformat("Bindless slot %d exceeds uniform set capacity %d.", slot, us->bindless_capacity));
+
+		Texture *texture = texture_owner.get_or_null(tex_rid);
+		ERR_CONTINUE_MSG(!texture, vformat("Bindless texture update at slot %d received invalid texture RID.", slot));
+		ERR_CONTINUE_MSG(texture->type != us->bindless_texture_type,
+				vformat("Bindless texture at slot %d has mismatched type (expected: %s, actual: %s).", slot, String(TEXTURE_TYPE_NAMES[us->bindless_texture_type]), String(TEXTURE_TYPE_NAMES[texture->type])));
+		ERR_CONTINUE_MSG(!(texture->usage_flags & TEXTURE_USAGE_SAMPLING_BIT), vformat("Bindless texture at slot %d is missing TEXTURE_USAGE_SAMPLING_BIT.", slot));
+
+		if (texture->pending_clear) {
+			_texture_check_pending_clear(tex_rid, texture);
+		}
+		_check_transfer_worker_texture(texture);
+
+		RDD::TextureID driver_id = texture->driver_id;
+		RDG::ResourceTracker *tracker = texture->draw_tracker;
+		if (texture->shared_fallback != nullptr && texture->shared_fallback->texture.id != 0) {
+			driver_id = texture->shared_fallback->texture;
+			tracker = texture->shared_fallback->texture_tracker;
+		}
+		if (tracker != nullptr) {
+			us->bindless_mutable_textures[slot] = tex_rid;
+		} else {
+			us->bindless_mutable_textures.erase(slot);
+		}
+
+		driver_updates.push_back({ slot, driver_id });
+	}
+
+	if (!driver_updates.is_empty()) {
+		driver->uniform_set_update_texture_slots(us->driver_id, p_binding, driver_updates);
+	}
 }
 
 bool RenderingDevice::uniform_set_is_valid(RID p_uniform_set) {
@@ -6368,6 +6494,14 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 				_uniform_set_update_clears(uniform_set);
 
 				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+				if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
+					LocalVector<RDG::ResourceTracker *> bl_trackers;
+					LocalVector<RDG::ResourceUsage> bl_usages;
+					_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
+					if (!bl_trackers.is_empty()) {
+						draw_graph.add_draw_list_usages(bl_trackers, bl_usages);
+					}
+				}
 				draw_list.state.sets[i].bound = true;
 
 				last_set_index = i;
@@ -6508,6 +6642,14 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 			_uniform_set_update_clears(uniform_set);
 
 			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
+				LocalVector<RDG::ResourceTracker *> bl_trackers;
+				LocalVector<RDG::ResourceUsage> bl_usages;
+				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
+				if (!bl_trackers.is_empty()) {
+					draw_graph.add_draw_list_usages(bl_trackers, bl_usages);
+				}
+			}
 
 			draw_list.state.sets[i].bound = true;
 		}
@@ -6896,6 +7038,14 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 			_uniform_set_update_shared(uniform_set);
 
 			draw_graph.add_raytracing_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
+				LocalVector<RDG::ResourceTracker *> bl_trackers;
+				LocalVector<RDG::ResourceUsage> bl_usages;
+				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
+				if (!bl_trackers.is_empty()) {
+					draw_graph.add_raytracing_list_usages(bl_trackers, bl_usages);
+				}
+			}
 
 			raytracing_list.state.sets[i].bound = true;
 		}
@@ -7217,6 +7367,14 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 			_uniform_set_update_clears(uniform_set);
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
+				LocalVector<RDG::ResourceTracker *> bl_trackers;
+				LocalVector<RDG::ResourceUsage> bl_usages;
+				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
+				if (!bl_trackers.is_empty()) {
+					draw_graph.add_compute_list_usages(bl_trackers, bl_usages);
+				}
+			}
 			_compute_list_add_tlas_blas_usages(uniform_set);
 			compute_list.state.sets[i].bound = true;
 		}
@@ -7355,6 +7513,14 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 			_uniform_set_update_clears(uniform_set);
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
+				LocalVector<RDG::ResourceTracker *> bl_trackers;
+				LocalVector<RDG::ResourceUsage> bl_usages;
+				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
+				if (!bl_trackers.is_empty()) {
+					draw_graph.add_compute_list_usages(bl_trackers, bl_usages);
+				}
+			}
 			_compute_list_add_tlas_blas_usages(uniform_set);
 			compute_list.state.sets[i].bound = true;
 		}

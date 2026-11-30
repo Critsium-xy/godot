@@ -539,13 +539,23 @@ public:
 		// sets, as it would be set previously when creating the pipeline layout.
 		bool immutable_sampler = false;
 		bool variable_count = false;
+		// When variable_count is true, allocates at least this many descriptors in the set
+		// (must be >= ids.size()) while only writing the initial ids.size() slots.
+		uint32_t variable_count_capacity = 0;
+		bool update_after_bind = false;
 
 		_FORCE_INLINE_ bool is_dynamic() const {
 			return type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		}
 	};
 
+	struct BindlessTextureSlotUpdate {
+		uint32_t slot = 0;
+		TextureID texture;
+	};
+
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) = 0;
+	virtual void uniform_set_update_texture_slots(UniformSetID p_uniform_set, uint32_t p_binding, VectorView<BindlessTextureSlotUpdate> p_updates) {}
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) {}
 	virtual void uniform_set_free(UniformSetID p_uniform_set) = 0;
 	virtual bool uniform_sets_have_linear_pools() const { return false; }

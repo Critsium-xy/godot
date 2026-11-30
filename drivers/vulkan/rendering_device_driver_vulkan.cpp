@@ -1085,6 +1085,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			descriptor_indexing_capabilities.descriptor_binding_partially_bound = device_features_vk_1_2.descriptorBindingPartiallyBound;
 			descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count = device_features_vk_1_2.descriptorBindingVariableDescriptorCount;
 			descriptor_indexing_capabilities.runtime_descriptor_array = device_features_vk_1_2.runtimeDescriptorArray;
+			descriptor_indexing_capabilities.descriptor_binding_sampled_image_update_after_bind = device_features_vk_1_2.descriptorBindingSampledImageUpdateAfterBind;
+			descriptor_indexing_capabilities.descriptor_binding_update_unused_while_pending = device_features_vk_1_2.descriptorBindingUpdateUnusedWhilePending;
 		} else {
 			if (enabled_device_extension_names.has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
 				shader_capabilities.shader_float16_is_supported = shader_features.shaderFloat16;
@@ -1095,6 +1097,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			}
 			if (enabled_device_extension_names.has(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
 				descriptor_indexing_nonuniform_sampled_image_support = descriptor_indexing_features.shaderSampledImageArrayNonUniformIndexing;
+				descriptor_indexing_capabilities.shader_sampled_image_array_non_uniform_indexing = descriptor_indexing_features.shaderSampledImageArrayNonUniformIndexing;
+				descriptor_indexing_capabilities.descriptor_binding_partially_bound = descriptor_indexing_features.descriptorBindingPartiallyBound;
+				descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count = descriptor_indexing_features.descriptorBindingVariableDescriptorCount;
+				descriptor_indexing_capabilities.runtime_descriptor_array = descriptor_indexing_features.runtimeDescriptorArray;
+				descriptor_indexing_capabilities.descriptor_binding_sampled_image_update_after_bind = descriptor_indexing_features.descriptorBindingSampledImageUpdateAfterBind;
+				descriptor_indexing_capabilities.descriptor_binding_update_unused_while_pending = descriptor_indexing_features.descriptorBindingUpdateUnusedWhilePending;
 			}
 			if (enabled_device_extension_names.has(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME)) {
 				vulkan_memory_model_support = vulkan_memory_model_features.vulkanMemoryModel;
@@ -1228,9 +1236,23 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_properties = &raytracing_properties;
 		}
 
+		VkPhysicalDeviceDescriptorIndexingProperties descriptor_indexing_properties = {};
+		const bool query_descriptor_indexing_props = physical_device_properties.apiVersion >= VK_API_VERSION_1_2 ||
+				enabled_device_extension_names.has(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+		if (query_descriptor_indexing_props) {
+			descriptor_indexing_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+			descriptor_indexing_properties.pNext = next_properties;
+			next_properties = &descriptor_indexing_properties;
+		}
+
 		physical_device_properties_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		physical_device_properties_2.pNext = next_properties;
 		functions.GetPhysicalDeviceProperties2(physical_device, &physical_device_properties_2);
+
+		if (query_descriptor_indexing_props) {
+			descriptor_indexing_capabilities.max_per_stage_update_after_bind_sampled_images = descriptor_indexing_properties.maxPerStageDescriptorUpdateAfterBindSampledImages;
+			descriptor_indexing_capabilities.max_descriptor_set_update_after_bind_sampled_images = descriptor_indexing_properties.maxDescriptorSetUpdateAfterBindSampledImages;
+		}
 
 		subgroup_capabilities.size = subgroup_properties.subgroupSize;
 		subgroup_capabilities.min_size = subgroup_properties.subgroupSize;
@@ -1431,6 +1453,8 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		descriptor_indexing_features.descriptorBindingPartiallyBound = descriptor_indexing_capabilities.descriptor_binding_partially_bound;
 		descriptor_indexing_features.descriptorBindingVariableDescriptorCount = descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count;
 		descriptor_indexing_features.runtimeDescriptorArray = descriptor_indexing_capabilities.runtime_descriptor_array;
+		descriptor_indexing_features.descriptorBindingSampledImageUpdateAfterBind = descriptor_indexing_capabilities.descriptor_binding_sampled_image_update_after_bind;
+		descriptor_indexing_features.descriptorBindingUpdateUnusedWhilePending = descriptor_indexing_capabilities.descriptor_binding_update_unused_while_pending;
 		create_info_next = &descriptor_indexing_features;
 	}
 
@@ -4431,6 +4455,22 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		}
 	}
 
+	const auto get_max_unbounded_sampled_images = [&]() -> uint32_t {
+		uint32_t stage_limit = physical_device_properties.limits.maxPerStageDescriptorSampledImages;
+		uint32_t set_limit = physical_device_properties.limits.maxDescriptorSetSampledImages;
+		if (descriptor_indexing_capabilities.supports_bindless_update_after_bind()) {
+			if (descriptor_indexing_capabilities.max_per_stage_update_after_bind_sampled_images > 0) {
+				stage_limit = descriptor_indexing_capabilities.max_per_stage_update_after_bind_sampled_images;
+			}
+			if (descriptor_indexing_capabilities.max_descriptor_set_update_after_bind_sampled_images > 0) {
+				set_limit = descriptor_indexing_capabilities.max_descriptor_set_update_after_bind_sampled_images;
+			}
+		}
+		// Reserve headroom for other sampled images bound in the same shader stage.
+		const uint32_t stage_headroom = (stage_limit > 64u) ? (stage_limit - 64u) : stage_limit;
+		return MAX(1u, MIN(VK_UNBOUNDED_DESCRIPTOR_COUNT, MIN(stage_headroom, set_limit)));
+	};
+
 	// Set bindings.
 	Vector<Vector<VkDescriptorSetLayoutBinding>> vk_set_bindings;
 	vk_set_bindings.resize(shader_refl.uniform_sets.size());
@@ -4466,13 +4506,11 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 				} break;
 				case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-					uint32_t max_unbounded = MIN(VK_UNBOUNDED_DESCRIPTOR_COUNT, MIN(physical_device_properties.limits.maxPerStageDescriptorSampledImages, physical_device_properties.limits.maxDescriptorSetSampledImages));
-					layout_binding.descriptorCount = uniform.unbounded ? MAX(1u, max_unbounded) : uniform.length;
+					layout_binding.descriptorCount = uniform.unbounded ? get_max_unbounded_sampled_images() : uniform.length;
 				} break;
 				case UNIFORM_TYPE_TEXTURE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-					uint32_t max_unbounded = MIN(VK_UNBOUNDED_DESCRIPTOR_COUNT, MIN(physical_device_properties.limits.maxPerStageDescriptorSampledImages, physical_device_properties.limits.maxDescriptorSetSampledImages));
-					layout_binding.descriptorCount = uniform.unbounded ? MAX(1u, max_unbounded) : uniform.length;
+					layout_binding.descriptorCount = uniform.unbounded ? get_max_unbounded_sampled_images() : uniform.length;
 				} break;
 				case UNIFORM_TYPE_IMAGE: {
 					layout_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -4629,24 +4667,38 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 
 		for (uint32_t i = 0; i < shader_refl.uniform_sets.size(); i++) {
 			bool has_unbounded = false;
+			bool has_unbounded_sampled_image = false;
 			for (uint32_t j = 0; j < shader_refl.uniform_sets[i].size(); j++) {
 				if (shader_refl.uniform_sets[i][j].unbounded) {
 					has_unbounded = true;
-					break;
+					const UniformType ut = shader_refl.uniform_sets[i][j].type;
+					if (ut == UNIFORM_TYPE_TEXTURE || ut == UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
+						has_unbounded_sampled_image = true;
+					}
 				}
 			}
 
 			const bool use_binding_flags = has_unbounded &&
 					descriptor_indexing_capabilities.descriptor_binding_partially_bound &&
 					descriptor_indexing_capabilities.descriptor_binding_variable_descriptor_count;
+			const bool use_update_after_bind = use_binding_flags &&
+					has_unbounded_sampled_image &&
+					descriptor_indexing_capabilities.supports_bindless_update_after_bind();
 			LocalVector<VkDescriptorBindingFlags> binding_flags;
 			VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags_info = {};
 			if (use_binding_flags) {
 				binding_flags.resize(vk_set_bindings[i].size());
 				for (uint32_t j = 0; j < binding_flags.size(); j++) {
-					binding_flags[j] = (j < shader_refl.uniform_sets[i].size() && shader_refl.uniform_sets[i][j].unbounded)
-							? (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-							: 0;
+					if (j < shader_refl.uniform_sets[i].size() && shader_refl.uniform_sets[i][j].unbounded) {
+						VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+						const UniformType ut = shader_refl.uniform_sets[i][j].type;
+						if (use_update_after_bind && (ut == UNIFORM_TYPE_TEXTURE || ut == UNIFORM_TYPE_SAMPLER_WITH_TEXTURE)) {
+							flags |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+						}
+						binding_flags[j] = flags;
+					} else {
+						binding_flags[j] = 0;
+					}
 				}
 				binding_flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
 				binding_flags_info.bindingCount = binding_flags.size();
@@ -4656,6 +4708,9 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 			// Empty ones are fine if they were not used according to spec (binding count will be 0).
 			VkDescriptorSetLayoutCreateInfo layout_create_info = {};
 			layout_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+			if (use_update_after_bind) {
+				layout_create_info.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+			}
 			layout_create_info.bindingCount = vk_set_bindings[i].size();
 			layout_create_info.pBindings = vk_set_bindings[i].ptr();
 			if (use_binding_flags) {
@@ -4751,6 +4806,7 @@ void RenderingDeviceDriverVulkan::shader_destroy_modules(ShaderID p_shader) {
 /*********************/
 VkDescriptorPool RenderingDeviceDriverVulkan::_descriptor_set_pool_create(const DescriptorSetPoolKey &p_key, bool p_linear_pool) {
 	// Here comes more vulkan API strangeness.
+	const uint32_t pool_max_sets = p_key.update_after_bind ? MIN(max_descriptor_sets_per_pool, 8u) : max_descriptor_sets_per_pool;
 	VkDescriptorPoolSize *vk_sizes = ALLOCA_ARRAY(VkDescriptorPoolSize, UNIFORM_TYPE_MAX);
 	uint32_t vk_sizes_count = 0;
 	{
@@ -4758,84 +4814,84 @@ VkDescriptorPool RenderingDeviceDriverVulkan::_descriptor_set_pool_create(const 
 		if (p_key.uniform_type[UNIFORM_TYPE_SAMPLER]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_SAMPLER;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_SAMPLER] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_SAMPLER] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_TEXTURE]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_TEXTURE] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_TEXTURE] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_IMAGE]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_IMAGE] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_IMAGE] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_TEXTURE_BUFFER] || p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-			curr_vk_size->descriptorCount = (p_key.uniform_type[UNIFORM_TYPE_TEXTURE_BUFFER] + p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER]) * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = (p_key.uniform_type[UNIFORM_TYPE_TEXTURE_BUFFER] + p_key.uniform_type[UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER]) * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_IMAGE_BUFFER]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_IMAGE_BUFFER] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_IMAGE_BUFFER] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_INPUT_ATTACHMENT]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_INPUT_ATTACHMENT] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_INPUT_ATTACHMENT] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
 		if (p_key.uniform_type[UNIFORM_TYPE_ACCELERATION_STRUCTURE]) {
 			*curr_vk_size = {};
 			curr_vk_size->type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_ACCELERATION_STRUCTURE] * max_descriptor_sets_per_pool;
+			curr_vk_size->descriptorCount = p_key.uniform_type[UNIFORM_TYPE_ACCELERATION_STRUCTURE] * pool_max_sets;
 			curr_vk_size++;
 			vk_sizes_count++;
 		}
@@ -4844,12 +4900,15 @@ VkDescriptorPool RenderingDeviceDriverVulkan::_descriptor_set_pool_create(const 
 
 	VkDescriptorPoolCreateInfo descriptor_set_pool_create_info = {};
 	descriptor_set_pool_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	if (linear_descriptor_pools_enabled && p_linear_pool) {
+	if (linear_descriptor_pools_enabled && p_linear_pool && !p_key.update_after_bind) {
 		descriptor_set_pool_create_info.flags = 0;
 	} else {
 		descriptor_set_pool_create_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; // Can't think how somebody may NOT need this flag.
 	}
-	descriptor_set_pool_create_info.maxSets = max_descriptor_sets_per_pool;
+	if (p_key.update_after_bind) {
+		descriptor_set_pool_create_info.flags |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+	}
+	descriptor_set_pool_create_info.maxSets = pool_max_sets;
 	descriptor_set_pool_create_info.poolSizeCount = vk_sizes_count;
 	descriptor_set_pool_create_info.pPoolSizes = vk_sizes;
 
@@ -5136,21 +5195,30 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 			}
 		}
 
+		uint32_t pool_descriptors = num_descriptors;
 		if (add_write) {
 			vk_writes[writes_amount].dstBinding = uniform.binding;
 			vk_writes[writes_amount].descriptorCount = num_descriptors;
 			if (uniform.variable_count) {
 				ERR_FAIL_COND_V_MSG(variable_descriptor_count > 0, UniformSetID(), "Trying to create a uniform set with multiple variable bindings. Only the last binding can be variable.");
-				variable_descriptor_count = num_descriptors;
+				variable_descriptor_count = MAX(num_descriptors, uniform.variable_count_capacity);
+				pool_descriptors = variable_descriptor_count;
+				if ((uniform.type == UNIFORM_TYPE_TEXTURE || uniform.type == UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) &&
+						descriptor_indexing_capabilities.supports_bindless_update_after_bind()) {
+					pool_key.update_after_bind = 1;
+				}
 			}
-			writes_amount++;
+			if (num_descriptors > 0) {
+				writes_amount++;
+			}
 		}
 
-		ERR_FAIL_COND_V_MSG(num_descriptors > MAX_UNIFORM_POOL_ELEMENT - pool_key.uniform_type[uniform.type], UniformSetID(), "Uniform set reached the limit of bindings for the same type (" + itos(MAX_UNIFORM_POOL_ELEMENT) + ").");
-		pool_key.uniform_type[uniform.type] += num_descriptors;
+		ERR_FAIL_COND_V_MSG(pool_descriptors > MAX_UNIFORM_POOL_ELEMENT - pool_key.uniform_type[uniform.type], UniformSetID(), "Uniform set reached the limit of bindings for the same type (" + itos(MAX_UNIFORM_POOL_ELEMENT) + ").");
+		pool_key.uniform_type[uniform.type] += pool_descriptors;
 	}
 
-	bool linear_pool = p_linear_pool_index >= 0;
+	bool linear_pool = p_linear_pool_index >= 0 && !pool_key.update_after_bind;
+	const uint32_t pool_max_sets = pool_key.update_after_bind ? MIN(max_descriptor_sets_per_pool, 8u) : max_descriptor_sets_per_pool;
 	DescriptorSetPools::Iterator pool_sets_it = linear_pool ? linear_descriptor_set_pools[p_linear_pool_index].find(pool_key) : descriptor_set_pools.find(pool_key);
 	if (!pool_sets_it) {
 		if (linear_pool) {
@@ -5178,7 +5246,7 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 
 	VkDescriptorSet vk_descriptor_set = VK_NULL_HANDLE;
 	for (KeyValue<VkDescriptorPool, uint32_t> &E : pool_sets_it->value) {
-		if (E.value < max_descriptor_sets_per_pool) {
+		if (E.value < pool_max_sets) {
 			descriptor_set_allocate_info.descriptorPool = E.key;
 			VkResult res = vkAllocateDescriptorSets(vk_device, &descriptor_set_allocate_info, &vk_descriptor_set);
 
@@ -5212,24 +5280,69 @@ RDD::UniformSetID RenderingDeviceDriverVulkan::uniform_set_create(VectorView<Bou
 	for (uint32_t i = 0; i < writes_amount; i++) {
 		vk_writes[i].dstSet = vk_descriptor_set;
 	}
-	vkUpdateDescriptorSets(vk_device, writes_amount, vk_writes, 0, nullptr);
+	if (writes_amount > 0) {
+		vkUpdateDescriptorSets(vk_device, writes_amount, vk_writes, 0, nullptr);
+	}
 
 	// Bookkeep.
 
 	UniformSetInfo *usi = VersatileResource::allocate<UniformSetInfo>(resources_allocator);
 	usi->vk_descriptor_set = vk_descriptor_set;
-	if (p_linear_pool_index >= 0) {
+	if (linear_pool) {
 		usi->vk_linear_descriptor_pool = descriptor_set_allocate_info.descriptorPool;
 	} else {
 		usi->vk_descriptor_pool = descriptor_set_allocate_info.descriptorPool;
 	}
 	usi->pool_sets_it = pool_sets_it;
+	usi->update_after_bind = pool_key.update_after_bind != 0;
 	usi->dynamic_buffers.resize(num_dynamic_buffers);
 	for (uint32_t i = 0u; i < num_dynamic_buffers; ++i) {
 		usi->dynamic_buffers[i] = dynamic_buffers[i];
 	}
 
 	return UniformSetID(usi);
+}
+
+void RenderingDeviceDriverVulkan::uniform_set_update_texture_slots(UniformSetID p_uniform_set, uint32_t p_binding, VectorView<BindlessTextureSlotUpdate> p_updates) {
+	if (p_updates.size() == 0) {
+		return;
+	}
+	const UniformSetInfo *usi = (const UniformSetInfo *)p_uniform_set.id;
+	ERR_FAIL_NULL(usi);
+	ERR_FAIL_COND(!usi->update_after_bind);
+
+	const uint32_t count = p_updates.size();
+	LocalVector<VkDescriptorImageInfo> img_infos;
+	LocalVector<VkWriteDescriptorSet> writes;
+	img_infos.resize(count);
+	writes.resize(count);
+
+	for (uint32_t i = 0; i < count; i++) {
+		const TextureInfo *tex_info = (const TextureInfo *)p_updates[i].texture.id;
+		ERR_FAIL_NULL(tex_info);
+#ifdef DEBUG_ENABLED
+		if (tex_info->transient) {
+			ERR_PRINT("TEXTURE_USAGE_TRANSIENT_BIT texture must not be used for sampling in a shader.");
+		}
+#endif
+
+		VkDescriptorImageInfo &img = img_infos[i];
+		img = {};
+		img.imageView = tex_info->vk_view;
+		img.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+		VkWriteDescriptorSet &w = writes[i];
+		w = {};
+		w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w.dstSet = usi->vk_descriptor_set;
+		w.dstBinding = p_binding;
+		w.dstArrayElement = p_updates[i].slot;
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		w.pImageInfo = &img;
+	}
+
+	vkUpdateDescriptorSets(vk_device, writes.size(), writes.ptr(), 0, nullptr);
 }
 
 void RenderingDeviceDriverVulkan::uniform_set_free(UniformSetID p_uniform_set) {
@@ -7771,6 +7884,12 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 #else
 			return false;
 #endif
+		}
+		case SUPPORTS_BINDLESS_TEXTURES: {
+			return descriptor_indexing_capabilities.supports_bindless_textures();
+		}
+		case SUPPORTS_BINDLESS_UPDATE_AFTER_BIND: {
+			return descriptor_indexing_capabilities.supports_bindless_update_after_bind();
 		}
 		case SUPPORTS_HDR_OUTPUT:
 #if defined(WINDOWS_ENABLED)

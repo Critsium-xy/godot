@@ -30,6 +30,8 @@
 
 #include "render_forward_clustered.h"
 
+#include "servers/rendering/renderer_rd/bindless_block.h"
+
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -1684,7 +1686,7 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 ////////////////////////////////////////////////////////////////////////////////
 // FOG SHADER
 
-void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces, bool p_use_pt_rt_shadows, RID p_pt_rt_tlas, RID p_pt_rt_geometry_buffer, RID p_pt_rt_material_buffer, const BindlessBlock *p_pt_rt_bindless) {
+void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces, bool p_use_pt_rt_shadows, RID p_pt_rt_tlas, RID p_pt_rt_geometry_buffer, RID p_pt_rt_material_buffer, BindlessBlock *p_pt_rt_bindless) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
 	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -7195,9 +7197,13 @@ RenderForwardClustered::RenderForwardClustered() {
 	dlss_effect = memnew(RendererRD::DLSSEffect);
 #endif
 	ss_effects = memnew(RendererRD::SSEffects);
+#if defined(RAYTRACING_ENABLED) || defined(PATHTRACING_ENABLED)
+	shared_bindless_block = memnew(BindlessBlock);
+#endif
 #ifdef RAYTRACING_ENABLED
 	if (RendererRD::HWRTScene::is_supported()) {
 		hwrt_scene = memnew(RendererRD::HWRTScene);
+		hwrt_scene->set_bindless_block(shared_bindless_block);
 #ifdef STREAMLINE_ENABLED
 		dlss_rr_guides_effect = memnew(RendererRD::DLSSRRGuidesEffect);
 #endif
@@ -7240,6 +7246,12 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (hwrt_scene != nullptr) {
 		memdelete(hwrt_scene);
 		hwrt_scene = nullptr;
+	}
+#endif
+#if defined(RAYTRACING_ENABLED) || defined(PATHTRACING_ENABLED)
+	if (shared_bindless_block != nullptr) {
+		memdelete(shared_bindless_block);
+		shared_bindless_block = nullptr;
 	}
 #endif
 

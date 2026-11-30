@@ -89,8 +89,10 @@ layout(set = 2, binding = 0) uniform texture2D pt_bindless_textures[];
 #else
 #ifdef ENABLE_HDDAGI
 #define HWRT_SCENE_SET 2
+#define HWRT_TEXTURE_SET 3
 #else
 #define HWRT_SCENE_SET 1
+#define HWRT_TEXTURE_SET 2
 #endif
 #include "../effects/hwrt_scene_inc.glsl"
 #endif // ENABLE_PT_RT_SHADOWS

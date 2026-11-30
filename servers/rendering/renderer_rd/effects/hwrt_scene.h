@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/renderer_rd/bindless_block.h"
 #include "servers/rendering/renderer_rd/shaders/effects/hwrt_scene_debug.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -50,7 +51,7 @@ namespace RendererRD {
 
 class HWRTScene {
 public:
-	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 512;
+	static constexpr uint32_t MAX_BINDLESS_TEXTURES = BindlessBlock::MAX_BINDLESS_TEXTURES;
 
 	enum MaskBits : uint8_t {
 		MASK_OPAQUE_SHADOW = (1 << 0),
@@ -186,7 +187,6 @@ private:
 
 	struct CachedSceneUniformSet {
 		RID uniform_set;
-		uint64_t texture_epoch = 0;
 		RID tlas;
 		RID instance_buffer;
 		RID material_buffer;
@@ -206,13 +206,10 @@ private:
 	uint32_t current_ring_slot = 0;
 	bool tlas_valid = false;
 
+	BindlessBlock *bindless_block = nullptr;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 	LocalVector<HWRTInstanceDataGPU> gpu_instances;
 	LocalVector<HWRTMaterialDataGPU> gpu_materials;
-	Vector<RID> bindless_textures;
-	uint64_t bindless_texture_last_used[MAX_BINDLESS_TEXTURES] = {};
-	HashMap<RID, int32_t> persistent_texture_map;
-	uint64_t texture_table_epoch = 1;
 	HashMap<RID, uint32_t> frame_material_map;
 
 	static _FORCE_INLINE_ uint64_t _make_surface_lod_key(uint32_t p_surface_index, uint32_t p_lod_index) {
@@ -253,11 +250,15 @@ private:
 public:
 	static bool is_supported();
 
+	void set_bindless_block(BindlessBlock *p_bindless_block) { bindless_block = p_bindless_block; }
+	BindlessBlock *get_bindless_block() const { return bindless_block; }
+
 	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false, bool p_include_ao = false);
 	bool is_valid() const { return tlas_valid && ring_slots[current_ring_slot].tlas.is_valid(); }
 
 	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }
 	RID get_scene_uniform_set(RID p_shader, uint32_t p_set) const;
+	RID get_texture_uniform_set(RID p_shader, uint32_t p_set) const;
 	const SceneStats &get_last_stats() const { return last_stats; }
 	bool has_vertex_displaced_shadow_casters() const { return last_stats.vertex_displaced_shadow_casters > 0; }
 	RID render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_projection, const Transform3D &p_cam_transform, uint32_t p_mode, float p_max_distance);

@@ -6,12 +6,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_nonuniform_qualifier : require
 
-#ifndef HWRT_MAX_BINDLESS_TEXTURES
-#define HWRT_MAX_BINDLESS_TEXTURES 512
-#endif
-
 #ifndef HWRT_SCENE_SET
 #define HWRT_SCENE_SET 0
+#endif
+
+#ifndef HWRT_TEXTURE_SET
+#define HWRT_TEXTURE_SET 2
 #endif
 
 #define HWRT_MASK_OPAQUE_SHADOW (1u << 0)
@@ -86,7 +86,9 @@ layout(set = HWRT_SCENE_SET, binding = 2, std430) restrict readonly buffer HWRTM
 hwrt_materials;
 
 layout(set = HWRT_SCENE_SET, binding = 3) uniform sampler hwrt_linear_repeat_sampler;
-layout(set = HWRT_SCENE_SET, binding = 4) uniform texture2D hwrt_textures[HWRT_MAX_BINDLESS_TEXTURES];
+
+// Unified global UPDATE_AFTER_BIND bindless texture array (shared with Path Tracing).
+layout(set = HWRT_TEXTURE_SET, binding = 0) uniform texture2D hwrt_textures[];
 
 uvec3 hwrt_fetch_triangle_indices(HWRTInstanceData inst, uint prim_id) {
 	if (!bool(inst.geometry_flags & HWRT_GEOM_FLAG_HAS_INDEX) || inst.index_address == uint64_t(0)) {
@@ -169,7 +171,7 @@ vec4 hwrt_evaluate_albedo_alpha(HWRTInstanceData inst, HWRTMaterialData mat, uin
 
 	uvec3 tri = hwrt_fetch_triangle_indices(inst, prim_id);
 
-	if (mat.albedo_tex_index >= 0 && mat.albedo_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+	if (mat.albedo_tex_index >= 0) {
 		vec2 uv = hwrt_fetch_triangle_uv(inst, tri, bary);
 		uv = uv * mat.uv1_scale_metallic.xy + mat.uv1_offset_trans.xy;
 		vec4 tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.albedo_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
@@ -254,7 +256,7 @@ void hwrt_evaluate_surface_material(
 		uv = uv * mat.uv1_scale_metallic.xy + mat.uv1_offset_trans.xy;
 	}
 
-	if (mat.albedo_tex_index >= 0 && mat.albedo_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+	if (mat.albedo_tex_index >= 0) {
 		vec4 tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.albedo_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0);
 		out_albedo *= tex;
 	}
@@ -264,8 +266,8 @@ void hwrt_evaluate_surface_material(
 		out_albedo *= vc;
 	}
 
-	bool has_rough_tex = (mat.roughness_tex_index >= 0 && mat.roughness_tex_index < HWRT_MAX_BINDLESS_TEXTURES);
-	bool has_metal_tex = (mat.metallic_tex_index >= 0 && mat.metallic_tex_index < HWRT_MAX_BINDLESS_TEXTURES);
+	bool has_rough_tex = (mat.roughness_tex_index >= 0);
+	bool has_metal_tex = (mat.metallic_tex_index >= 0);
 	uint r_ch = mat.texture_channels & 7u;
 	uint m_ch = (mat.texture_channels >> 3u) & 7u;
 
@@ -285,7 +287,7 @@ void hwrt_evaluate_surface_material(
 		}
 	}
 
-	if (mat.emission_tex_index >= 0 && mat.emission_tex_index < HWRT_MAX_BINDLESS_TEXTURES) {
+	if (mat.emission_tex_index >= 0) {
 		vec3 e_tex = textureLod(sampler2D(hwrt_textures[nonuniformEXT(mat.emission_tex_index)], hwrt_linear_repeat_sampler), uv, 0.0).rgb;
 		if (bool(mat.flags & HWRT_MAT_FLAG_EMISSION_MULTIPLY)) {
 			out_emission *= e_tex;

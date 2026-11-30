@@ -4,8 +4,6 @@ from misc.utility.scons_hints import *
 Import("env")
 
 renderer_rd_sources = [str(f) for f in Glob("*.cpp")]
-if not env["pathtracing"]:
-    renderer_rd_sources = [f for f in renderer_rd_sources if f != "bindless_block.cpp"]
 env.add_source_files(env.servers_sources, renderer_rd_sources)
 
 SConscript("effects/SCsub", exports={"env": env})

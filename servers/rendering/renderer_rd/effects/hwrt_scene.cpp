@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/templates/hash_set.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_geometry_instance.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -47,8 +48,9 @@ bool HWRTScene::is_supported() {
 	}
 	return rd->has_feature(RD::SUPPORTS_RAY_QUERY) &&
 			rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS) &&
-			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) >= MAX_BINDLESS_TEXTURES &&
-			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= (MAX_BINDLESS_TEXTURES + 32);
+			rd->has_feature(RD::SUPPORTS_BINDLESS_TEXTURES) &&
+			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) >= 512 &&
+			rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= 576;
 }
 
 RID HWRTScene::_get_or_build_surface_blas(RID p_mesh, uint32_t p_surface_index, const MeshStorage::MeshSurfaceRTData &p_rt_data) {
@@ -246,45 +248,22 @@ void HWRTScene::_prune_caches() {
 }
 
 int32_t HWRTScene::_register_frame_texture(RID p_rd_texture) {
-	if (!p_rd_texture.is_valid()) {
+	if (!p_rd_texture.is_valid() || !bindless_block || !bindless_block->is_initialized()) {
 		return -1;
 	}
-	int32_t *existing = persistent_texture_map.getptr(p_rd_texture);
-	if (existing) {
-		bindless_texture_last_used[*existing] = frame_counter;
-		return *existing;
+	uint32_t existing_index = 0;
+	if (bindless_block->try_get_texture_index(p_rd_texture, existing_index)) {
+		return int32_t(existing_index);
 	}
 	RD *rd = RD::get_singleton();
-	if (!rd->texture_is_valid(p_rd_texture) || rd->texture_get_format(p_rd_texture).texture_type != RD::TEXTURE_TYPE_2D) {
+	if (!rd->texture_is_valid(p_rd_texture)) {
 		return -1;
 	}
-
-	// Find a free slot or evict the least-recently-used slot from an earlier frame (never evict a current-frame slot).
-	int32_t chosen_slot = -1;
-	uint64_t oldest_frame = UINT64_MAX;
-	for (uint32_t i = 0; i < MAX_BINDLESS_TEXTURES; i++) {
-		uint64_t last_used = bindless_texture_last_used[i];
-		if (last_used == 0) {
-			chosen_slot = int32_t(i);
-			break;
-		}
-		if (last_used < frame_counter && last_used < oldest_frame) {
-			oldest_frame = last_used;
-			chosen_slot = int32_t(i);
-		}
-	}
-	if (chosen_slot < 0) {
+	const RD::TextureFormat fmt = rd->texture_get_format(p_rd_texture);
+	if (fmt.texture_type != RD::TEXTURE_TYPE_2D || !(fmt.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT)) {
 		return -1;
 	}
-
-	if (bindless_texture_last_used[chosen_slot] != 0) {
-		persistent_texture_map.erase(bindless_textures[chosen_slot]);
-	}
-	bindless_textures.write[chosen_slot] = p_rd_texture;
-	bindless_texture_last_used[chosen_slot] = frame_counter;
-	persistent_texture_map.insert(p_rd_texture, chosen_slot);
-	texture_table_epoch++;
-	return chosen_slot;
+	return int32_t(bindless_block->add_texture(p_rd_texture));
 }
 
 uint32_t HWRTScene::_register_frame_material(RID p_material, MaterialStorage::MaterialRTData &r_rt_data) {
@@ -445,47 +424,20 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 	frame_counter++;
 
-	RID default_white = texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-	if (bindless_textures.size() != int(MAX_BINDLESS_TEXTURES)) {
-		bindless_textures.resize(MAX_BINDLESS_TEXTURES);
-		for (uint32_t i = 0; i < MAX_BINDLESS_TEXTURES; i++) {
-			bindless_textures.write[i] = default_white;
-			bindless_texture_last_used[i] = 0;
+	if (bindless_block != nullptr) {
+		if (!bindless_block->is_initialized()) {
+			bindless_block->initialize(rd);
 		}
-		persistent_texture_map.clear();
-		texture_table_epoch++;
+		const uint64_t frame_id = RSG::rasterizer ? (RSG::rasterizer->get_frame_number() + 1u) : frame_counter;
+		bindless_block->begin_frame(frame_id);
 	}
 
-	// Invalidate cached MaterialRTData and persistent texture slots if any texture was replaced (e.g. texture streaming or hot reload).
+	// Invalidate cached MaterialRTData if any texture was replaced (e.g. texture streaming or hot reload)
+	// so materials re-resolve their new RD texture RIDs and register them in the shared BindlessBlock.
 	const uint64_t current_tex_epoch = texture_storage->get_rt_texture_replace_epoch();
 	if (cached_texture_replace_epoch != current_tex_epoch) {
 		material_cache.clear();
-		persistent_texture_map.clear();
-		for (uint32_t i = 0; i < MAX_BINDLESS_TEXTURES; i++) {
-			bindless_textures.write[i] = default_white;
-			bindless_texture_last_used[i] = 0;
-		}
-		texture_table_epoch++;
 		cached_texture_replace_epoch = current_tex_epoch;
-	} else if (!persistent_texture_map.is_empty()) {
-		// Evict any texture RID that was freed since the last frame so uniform_set_create never sees a dead RID.
-		LocalVector<RID> dead_textures;
-		for (const KeyValue<RID, int32_t> &E : persistent_texture_map) {
-			if (!rd->texture_is_valid(E.key)) {
-				dead_textures.push_back(E.key);
-			}
-		}
-		if (!dead_textures.is_empty()) {
-			for (const RID &dead : dead_textures) {
-				int32_t *slot = persistent_texture_map.getptr(dead);
-				if (slot) {
-					bindless_textures.write[*slot] = default_white;
-					bindless_texture_last_used[*slot] = 0;
-					persistent_texture_map.erase(dead);
-				}
-			}
-			texture_table_epoch++;
-		}
 	}
 
 	// Advance ring slot so multiple Editor viewports or in-flight GPU frames never clobber each other's TLAS/SSBOs.
@@ -1064,7 +1016,6 @@ RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
 	if (cached &&
 			cached->uniform_set.is_valid() &&
 			rd->uniform_set_is_valid(cached->uniform_set) &&
-			cached->texture_epoch == texture_table_epoch &&
 			cached->tlas == ring.tlas &&
 			cached->instance_buffer == ring.instance_buffer &&
 			cached->material_buffer == ring.material_buffer) {
@@ -1111,22 +1062,22 @@ RID HWRTScene::get_scene_uniform_set(RID p_shader, uint32_t p_set) const {
 		u.append_id(linear_repeat_sampler);
 		uniforms.push_back(u);
 	}
-	{
-		RD::Uniform u(RD::UNIFORM_TYPE_TEXTURE, 4, bindless_textures);
-		uniforms.push_back(u);
-	}
 
 	RID new_set = rd->uniform_set_create(uniforms, p_shader, p_set);
 	if (new_set.is_valid()) {
 		CachedSceneUniformSet entry;
 		entry.uniform_set = new_set;
-		entry.texture_epoch = texture_table_epoch;
 		entry.tlas = ring.tlas;
 		entry.instance_buffer = ring.instance_buffer;
 		entry.material_buffer = ring.material_buffer;
 		ring.uniform_sets[key] = entry;
 	}
 	return new_set;
+}
+
+RID HWRTScene::get_texture_uniform_set(RID p_shader, uint32_t p_set) const {
+	ERR_FAIL_COND_V(!is_valid() || !bindless_block || !bindless_block->is_initialized(), RID());
+	return bindless_block->get_compute_uniform_set(p_shader, p_set);
 }
 
 void HWRTScene::_ensure_debug_initialized() {
@@ -1140,8 +1091,7 @@ void HWRTScene::_ensure_debug_initialized() {
 
 	Vector<String> modes;
 	modes.push_back("");
-	String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(MAX_BINDLESS_TEXTURES) + "\n";
-	debug_shader.initialize(modes, defines);
+	debug_shader.initialize(modes);
 	debug_shader_version = debug_shader.version_create();
 	RID shader_rid = debug_shader.version_get_shader(debug_shader_version, 0);
 	if (shader_rid.is_valid()) {
@@ -1189,7 +1139,8 @@ RID HWRTScene::render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Pr
 	RID out_tex = p_render_buffers->get_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG);
 	RID shader_rid = debug_shader.version_get_shader(debug_shader_version, 0);
 	RID scene_set = get_scene_uniform_set(shader_rid, 0);
-	if (!out_tex.is_valid() || !scene_set.is_valid()) {
+	RID texture_set = get_texture_uniform_set(shader_rid, 2);
+	if (!out_tex.is_valid() || !scene_set.is_valid() || !texture_set.is_valid()) {
 		return RID();
 	}
 
@@ -1216,6 +1167,7 @@ RID HWRTScene::render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Pr
 	rd->compute_list_bind_compute_pipeline(cl, debug_pipeline);
 	rd->compute_list_bind_uniform_set(cl, scene_set, 0);
 	rd->compute_list_bind_uniform_set(cl, pass_set, 1);
+	rd->compute_list_bind_uniform_set(cl, texture_set, 2);
 	rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 	rd->compute_list_end();
 	rd->draw_command_end_label();
@@ -1269,12 +1221,6 @@ void HWRTScene::clear() {
 	}
 	current_ring_slot = 0;
 	tlas_valid = false;
-	persistent_texture_map.clear();
-	bindless_textures.clear();
-	for (uint32_t i = 0; i < MAX_BINDLESS_TEXTURES; i++) {
-		bindless_texture_last_used[i] = 0;
-	}
-	texture_table_epoch++;
 
 	for (const KeyValue<RID, CachedDynamicMeshInstance> &E : dynamic_blas_cache) {
 		if (rd) {

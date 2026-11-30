@@ -116,6 +116,23 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		bool descriptor_binding_partially_bound = false;
 		bool descriptor_binding_variable_descriptor_count = false;
 		bool runtime_descriptor_array = false;
+		bool descriptor_binding_sampled_image_update_after_bind = false;
+		bool descriptor_binding_update_unused_while_pending = false;
+		uint32_t max_per_stage_update_after_bind_sampled_images = 0;
+		uint32_t max_descriptor_set_update_after_bind_sampled_images = 0;
+
+		_FORCE_INLINE_ bool supports_bindless_textures() const {
+			return runtime_descriptor_array &&
+					descriptor_binding_partially_bound &&
+					descriptor_binding_variable_descriptor_count &&
+					shader_sampled_image_array_non_uniform_indexing;
+		}
+
+		_FORCE_INLINE_ bool supports_bindless_update_after_bind() const {
+			return supports_bindless_textures() &&
+					descriptor_binding_sampled_image_update_after_bind &&
+					descriptor_binding_update_unused_while_pending;
+		}
 	};
 
 	struct DeviceFunctions {
@@ -537,9 +554,14 @@ private:
 
 	struct DescriptorSetPoolKey {
 		uint32_t uniform_type[UNIFORM_TYPE_MAX] = {};
+		uint8_t update_after_bind = 0;
 
 		bool operator<(const DescriptorSetPoolKey &p_other) const {
-			return memcmp(uniform_type, p_other.uniform_type, sizeof(uniform_type)) < 0;
+			int cmp = memcmp(uniform_type, p_other.uniform_type, sizeof(uniform_type));
+			if (cmp != 0) {
+				return cmp < 0;
+			}
+			return update_after_bind < p_other.update_after_bind;
 		}
 	};
 
@@ -562,12 +584,14 @@ private:
 		VkDescriptorPool vk_linear_descriptor_pool = VK_NULL_HANDLE;
 		DescriptorSetPools::Iterator pool_sets_it;
 		TightLocalVector<const BufferInfo *, uint32_t> dynamic_buffers;
+		bool update_after_bind = false;
 	};
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
 
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
+	virtual void uniform_set_update_texture_slots(UniformSetID p_uniform_set, uint32_t p_binding, VectorView<BindlessTextureSlotUpdate> p_updates) override final;
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) override final;
 	virtual void uniform_set_free(UniformSetID p_uniform_set) override final;
 	virtual bool uniform_sets_have_linear_pools() const override final;

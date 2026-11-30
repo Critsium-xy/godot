@@ -52,8 +52,7 @@ RTGIEffect::RTGIEffect() {
 		trace_modes.push_back("\n#define MODE_SHARC_UPDATE\n#define MODE_OCTMAP_2D\n");
 		trace_modes.push_back("\n#define MODE_SHARC_UPDATE\n#define MODE_OCTMAP_ARRAY\n");
 		trace_modes.push_back("\n#define MODE_SHARC_RESOLVE\n");
-		String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-		defines += "#define RT_GI_MAX_LIGHTS " + itos(MAX_GI_LIGHTS) + "\n";
+		String defines = "\n#define RT_GI_MAX_LIGHTS " + itos(MAX_GI_LIGHTS) + "\n";
 		defines += "#define SHARC_CAPACITY " + itos(SHARC_CAPACITY) + "u\n";
 		trace_shader.initialize(trace_modes, defines);
 		trace_shader_version = trace_shader.version_create();
@@ -312,7 +311,8 @@ void RTGIEffect::render(
 	RID primary_scene_uset = p_hwrt_scene.get_scene_uniform_set(primary_shader_rid, 0);
 	RID spatial_scene_uset = p_hwrt_scene.get_scene_uniform_set(restir_spatial_shader_rid, 0);
 	RID sharc_scene_uset = p_hwrt_scene.get_scene_uniform_set(sharc_update_shader_rid, 0);
-	ERR_FAIL_COND(!primary_scene_uset.is_valid() || !spatial_scene_uset.is_valid() || !sharc_scene_uset.is_valid());
+	RID bindless_tex_uset = p_hwrt_scene.get_texture_uniform_set(primary_shader_rid, 2);
+	ERR_FAIL_COND(!primary_scene_uset.is_valid() || !spatial_scene_uset.is_valid() || !sharc_scene_uset.is_valid() || !bindless_tex_uset.is_valid());
 
 	const StringName &hist_irrad_read_name = (r_rt_buffers.history_index == 0) ? RB_RT_GI_HIST_IRRAD_A : RB_RT_GI_HIST_IRRAD_B;
 	const StringName &hist_irrad_write_name = (r_rt_buffers.history_index == 0) ? RB_RT_GI_HIST_IRRAD_B : RB_RT_GI_HIST_IRRAD_A;
@@ -489,6 +489,7 @@ void RTGIEffect::render(
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[sharc_update_mode]);
 			rd->compute_list_bind_uniform_set(cl, sharc_scene_uset, 0);
 			rd->compute_list_bind_uniform_set(cl, update_uset, 1);
+			rd->compute_list_bind_uniform_set(cl, bindless_tex_uset, 2);
 			rd->compute_list_dispatch_threads(cl, sharc_grid_size.x, sharc_grid_size.y, 1);
 			rd->compute_list_end();
 
@@ -525,6 +526,7 @@ void RTGIEffect::render(
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[primary_mode]);
 			rd->compute_list_bind_uniform_set(cl, primary_scene_uset, 0);
 			rd->compute_list_bind_uniform_set(cl, pass_uset, 1);
+			rd->compute_list_bind_uniform_set(cl, bindless_tex_uset, 2);
 			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 			rd->compute_list_end();
 		}
@@ -583,6 +585,7 @@ void RTGIEffect::render(
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[TRACE_MODE_RESTIR_SPATIAL]);
 			rd->compute_list_bind_uniform_set(cl, spatial_scene_uset, 0);
 			rd->compute_list_bind_uniform_set(cl, uset, 1);
+			rd->compute_list_bind_uniform_set(cl, bindless_tex_uset, 2);
 			rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 			rd->compute_list_end();
 		}

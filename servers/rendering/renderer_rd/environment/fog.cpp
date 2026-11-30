@@ -313,9 +313,6 @@ ALBEDO = vec3(1.0);
 	{
 		String defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(p_max_directional_lights) + "\n";
 		defines += "\n#define MAX_SKY_LOD " + itos(p_roughness_layers - 1) + ".0\n";
-#ifdef RAYTRACING_ENABLED
-		defines += "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-#endif
 		if (p_is_using_radiance_octmap_array) {
 			defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
 		}
@@ -375,11 +372,6 @@ ALBEDO = vec3(1.0);
 
 void Fog::free_fog_shader() {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	if (volumetric_fog.pt_rt_bindless_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(volumetric_fog.pt_rt_bindless_set)) {
-		RD::get_singleton()->free_rid(volumetric_fog.pt_rt_bindless_set);
-	}
-	volumetric_fog.pt_rt_bindless_set = RID();
-	volumetric_fog.pt_rt_bindless_version = 0;
 	for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
 		volumetric_fog.process_pipelines[i].free();
 	}
@@ -1277,6 +1269,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	}
 
 	RID rt_scene_set;
+	RID rt_texture_set;
 	RID pt_rt_bindless_set;
 #ifdef PATHTRACING_ENABLED
 	if (using_pt_rt_shadows) {
@@ -1287,18 +1280,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			RD::Uniform u_geom(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_settings.pt_rt_geometry_buffer);
 			RD::Uniform u_mat(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_settings.pt_rt_material_buffer);
 			rt_scene_set = uniform_set_cache->get_cache(pt_shader_rid, 1, u_tlas, u_geom, u_mat);
-
-			const uint64_t tex_ver = p_settings.pt_rt_bindless->get_texture_version();
-			if (!volumetric_fog.pt_rt_bindless_set.is_valid() ||
-					volumetric_fog.pt_rt_bindless_version != tex_ver ||
-					!RD::get_singleton()->uniform_set_is_valid(volumetric_fog.pt_rt_bindless_set)) {
-				if (volumetric_fog.pt_rt_bindless_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(volumetric_fog.pt_rt_bindless_set)) {
-					RD::get_singleton()->free_rid(volumetric_fog.pt_rt_bindless_set);
-				}
-				volumetric_fog.pt_rt_bindless_set = p_settings.pt_rt_bindless->create_external_uniform_set(pt_shader_rid, 2);
-				volumetric_fog.pt_rt_bindless_version = tex_ver;
-			}
-			pt_rt_bindless_set = volumetric_fog.pt_rt_bindless_set;
+			pt_rt_bindless_set = p_settings.pt_rt_bindless->get_compute_uniform_set(pt_shader_rid, 2);
 		}
 		if (!rt_scene_set.is_valid() || !pt_rt_bindless_set.is_valid()) {
 			rt_scene_set = RID();
@@ -1311,7 +1293,10 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	if (using_rt_shadows) {
 		RID rt_shader_rid = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(density_pipeline_idx));
 		rt_scene_set = p_settings.hwrt_scene->get_scene_uniform_set(rt_shader_rid, using_hddagi ? 2 : 1);
-		if (!rt_scene_set.is_valid()) {
+		rt_texture_set = p_settings.hwrt_scene->get_texture_uniform_set(rt_shader_rid, using_hddagi ? 3 : 2);
+		if (!rt_scene_set.is_valid() || !rt_texture_set.is_valid()) {
+			rt_scene_set = RID();
+			rt_texture_set = RID();
 			density_pipeline_idx = using_hddagi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
 		}
 	}
@@ -1338,8 +1323,9 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		if (using_hddagi) {
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->hddagi_uniform_set, 1);
 		}
-		if (rt_scene_set.is_valid()) {
+		if (rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rt_scene_set, using_hddagi ? 2 : 1);
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rt_texture_set, using_hddagi ? 3 : 2);
 		}
 	}
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);

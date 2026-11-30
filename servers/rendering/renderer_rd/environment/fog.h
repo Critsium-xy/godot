@@ -210,8 +210,6 @@ private:
 		RID process_shader_version;
 		PipelineDeferredRD process_pipelines[VOLUMETRIC_FOG_PROCESS_SHADER_MAX];
 		bool rt_shadows_supported = false;
-		RID pt_rt_bindless_set;
-		uint64_t pt_rt_bindless_version = 0;
 
 	} volumetric_fog;
 
@@ -399,7 +397,7 @@ public:
 		RID pt_rt_tlas;
 		RID pt_rt_geometry_buffer;
 		RID pt_rt_material_buffer;
-		const BindlessBlock *pt_rt_bindless = nullptr;
+		BindlessBlock *pt_rt_bindless = nullptr;
 		bool rt_colored_translucent = false;
 		uint32_t rt_max_translucent_bounces = 8;
 

@@ -492,7 +492,7 @@ public:
 	void cleanup_caches();
 
 	RTViewportState *build_tlas(const RenderDataRD *p_render_data, uint32_t p_rt_flags, bool p_include_translucent_shadows = false);
-	bool get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, const BindlessBlock *&r_bindless) const;
+	bool get_pt_shadow_scene_bindings(RTViewportState *p_state, RID &r_tlas, RID &r_geometry_buffer, RID &r_material_buffer, BindlessBlock *&r_bindless) const;
 	uint32_t gather_lights(const RenderDataRD *p_render_data, RT_LightData *r_light_data, uint32_t p_max_lights, uint32_t *r_area_light_count = nullptr);
 	RID update_uniform_set(RTViewportState *p_state, const RenderDataRD *p_render_data, uint32_t p_rt_flags, uint32_t p_scene_ubo_index = 0);
 

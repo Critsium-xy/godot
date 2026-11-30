@@ -45,8 +45,7 @@ RTShadowsEffect::RTShadowsEffect() {
 	{
 		Vector<String> trace_modes;
 		trace_modes.push_back("");
-		String defines = "\n#define HWRT_MAX_BINDLESS_TEXTURES " + itos(HWRTScene::MAX_BINDLESS_TEXTURES) + "\n";
-		trace_shader.initialize(trace_modes, defines);
+		trace_shader.initialize(trace_modes);
 		trace_shader_version = trace_shader.version_create();
 		RID shader_rid = trace_shader.version_get_shader(trace_shader_version, 0);
 		if (shader_rid.is_valid()) {
@@ -202,7 +201,8 @@ void RTShadowsEffect::render(
 
 	RID trace_shader_rid = trace_shader.version_get_shader(trace_shader_version, 0);
 	RID scene_uniform_set = p_hwrt_scene.get_scene_uniform_set(trace_shader_rid, 0);
-	ERR_FAIL_COND(!scene_uniform_set.is_valid());
+	RID texture_uniform_set = p_hwrt_scene.get_texture_uniform_set(trace_shader_rid, 2);
+	ERR_FAIL_COND(!scene_uniform_set.is_valid() || !texture_uniform_set.is_valid());
 
 	const StringName &hist_read_name = (r_rt_buffers.history_index == 0) ? RB_RT_SHADOWS_HIST_A : RB_RT_SHADOWS_HIST_B;
 	const StringName &hist_write_name = (r_rt_buffers.history_index == 0) ? RB_RT_SHADOWS_HIST_B : RB_RT_SHADOWS_HIST_A;
@@ -303,6 +303,7 @@ void RTShadowsEffect::render(
 				rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
 				rd->compute_list_bind_uniform_set(cl, scene_uniform_set, 0);
 				rd->compute_list_bind_uniform_set(cl, pass_uniform_set, 1);
+				rd->compute_list_bind_uniform_set(cl, texture_uniform_set, 2);
 				rd->compute_list_dispatch_threads(cl, screen_size.x, screen_size.y, 1);
 				rd->compute_list_end();
 			}
