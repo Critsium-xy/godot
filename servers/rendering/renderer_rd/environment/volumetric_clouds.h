@@ -37,7 +37,9 @@
 #include "core/templates/rid_owner.h"
 #include "core/variant/dictionary.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_composite.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_noise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_prepass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_raymarch.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_shadow.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_baked.glsl.gen.h"
@@ -69,6 +71,9 @@ public:
 		float cloud_floor = 1500.0f;
 		float cloud_ceiling = 7500.0f;
 		float cloud_scale = 1.0f;
+		float weather_noise_scale = 48000.0f;
+		float shape_noise_scale = 7500.0f;
+		float detail_noise_scale = 1200.0f;
 		float vertical_noise_detail = 1.0f;
 
 		float detail_erosion = 0.42f;
@@ -93,6 +98,7 @@ public:
 		Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
 		float ambient_sky_affect = 0.85f;
 		float aerial_perspective_distance = 65000.0f;
+		bool sky_ibl_enabled = true;
 		float sky_reflection_affect = 1.0f;
 		float sky_ambient_affect = 0.30f;
 
@@ -105,13 +111,15 @@ public:
 		float shadow_coverage_radius = 16000.0f;
 		float shadow_strength = 0.85f;
 		bool shadow_pcf_filter = true;
+		bool god_rays_enabled = true;
 		float god_rays_intensity = 0.35f;
 		float god_rays_density = 0.40f;
 		float god_rays_max_distance = 16000.0f;
 		float god_rays_threshold = 0.08f;
 		float god_rays_shadow_darkening = 0.35f;
 
-		int resolution_scale = 0; // 0 = Half, 1 = Quarter
+		int resolution_scale = 0; // 0 = Half, 1 = Quarter, 2 = Eighth
+		bool checkerboard_rendering = false;
 		int max_steps = 64;
 		int light_steps = 6;
 		float temporal_blend = 0.92f;
@@ -209,12 +217,14 @@ public:
 	public:
 		// Volumetric mode per-viewport textures.
 		Size2i render_size;
+		RID low_depth;
 		RID raw_color;
 		RID raw_depth;
 		RID history_color[2];
 		RID history_depth[2];
 		int history_index = 0;
 		bool history_valid = false;
+		bool last_checkerboard = false;
 
 		// Sky-Baked mode per-viewport triple-buffered octahedral textures.
 		int sky_baked_size = 0;
@@ -224,6 +234,7 @@ public:
 		int sky_baked_to_slot = 2;
 		int sky_baked_tile_idx = 0;
 		bool sky_baked_needs_full_init = true;
+		bool sky_baked_fast_preview = false;
 
 		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced CloudVolume3D Shadow Volume (R16F).
 		int shadow_map_size = 0;
@@ -237,7 +248,7 @@ public:
 		int last_render_mode = -1;
 		RID last_cloud_rid;
 		uint64_t last_cloud_version = 0;
-		Vector3 last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+		Vector3 last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
 
 		void ensure_volumetric_buffers(const Size2i &p_size);
 		void ensure_sky_baked_buffers(int p_size);
@@ -365,6 +376,11 @@ private:
 		uint32_t local_omni_indices[16];
 		uint32_t local_spot_indices[8];
 		uint32_t local_area_indices[8];
+
+		float weather_noise_scale;
+		float shape_noise_scale;
+		float detail_noise_scale;
+		uint32_t checkerboard_mode; // 0 = off, 1 = even parity (x+y)&1==0, 2 = odd parity (x+y)&1==1
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
@@ -374,7 +390,11 @@ private:
 	// Shaders & pipelines.
 	VolumetricCloudNoiseShaderRD noise_shader;
 	RID noise_shader_version;
-	RID noise_pipelines[3]; // 0 = shape 3D, 1 = detail 3D, 2 = weather 2D
+	RID noise_pipelines[4]; // 0 = shape 3D, 1 = detail 3D, 2 = weather 2D, 3 = 3D mip downsample
+
+	VolumetricCloudPrepassShaderRD prepass_shader;
+	RID prepass_shader_version;
+	RID prepass_pipeline;
 
 	VolumetricCloudSkyBakedShaderRD sky_baked_shader;
 	RID sky_baked_shader_version;
@@ -388,6 +408,10 @@ private:
 	VolumetricCloudTemporalShaderRD temporal_shader;
 	RID temporal_shader_version;
 	RID temporal_pipeline;
+
+	VolumetricCloudDenoiseShaderRD denoise_shader;
+	RID denoise_shader_version;
+	RID denoise_pipeline;
 
 	VolumetricCloudCompositeShaderRD composite_shader;
 	RID composite_shader_version;
@@ -408,7 +432,9 @@ private:
 	RID linear_clamp_mip_sampler;
 
 	// Lazy procedural noise textures (generated once on first cloud render).
+	static constexpr int SHAPE_3D_MIP_LEVELS = 4;
 	RID default_shape_3d;
+	RID default_shape_3d_mips[SHAPE_3D_MIP_LEVELS];
 	RID default_detail_3d;
 	RID default_weather_2d;
 	bool noises_generated = false;
@@ -426,10 +452,10 @@ private:
 	bool refl_needs_full_init = true;
 	RID refl_last_cloud_rid;
 	uint64_t refl_last_cloud_version = 0;
-	Vector3 refl_last_sun_dir = Vector3(2.0f, 2.0f, 2.0f);
+	Vector3 refl_last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
 	Color refl_last_primary_color = Color(-1.0f, -1.0f, -1.0f);
 	float refl_last_primary_energy = -1.0f;
-	Vector3 refl_last_secondary_dir = Vector3(2.0f, 2.0f, 2.0f);
+	Vector3 refl_last_secondary_dir = Vector3(0.0f, 0.0f, 0.0f);
 	Color refl_last_secondary_color = Color(-1.0f, -1.0f, -1.0f);
 	float refl_last_secondary_energy = -1.0f;
 	Vector3 refl_cycle_cam_pos;
@@ -437,9 +463,24 @@ private:
 	Vector3 refl_last_cam_pos;
 	uint32_t refl_dirty_counter = 0;
 
+	struct ResolvedCloudTextures {
+		RID weather_rd;
+		RID shape_rd;
+		RID detail_rd;
+		RID hp1_rd;
+		RID hp2_rd;
+		RID default_white_rd;
+		bool has_hp1 = false;
+		bool has_hp2 = false;
+	};
+
+	static const CloudData &_get_standalone_cloud_data();
 	void _ensure_default_noises();
 	void _ensure_refl_octmap();
 	void _free_volume_baked_textures(CloudVolumeData *p_vd);
+	ResolvedCloudTextures _resolve_cloud_textures(const CloudData *p_cd) const;
+	void _fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, double p_time) const;
+	void _dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height);
 	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
@@ -467,6 +508,7 @@ public:
 	void set_active_scenario(RID p_scenario) { active_scenario = p_scenario; }
 
 	bool is_sky_cloud_active(RID p_cloud_rid) const;
+	bool is_sky_ibl_active(RID p_cloud_rid) const;
 	bool has_visible_cloud_volumes() const;
 	bool is_cloud_active(RID p_cloud_rid) const;
 	float get_sky_reflection_affect(RID p_cloud_rid) const;

@@ -17,6 +17,13 @@ layout(set = 0, binding = 6) uniform sampler2D height_profile_1_tex;
 layout(set = 0, binding = 7) uniform sampler2D height_profile_2_tex;
 layout(set = 0, binding = 8) uniform sampler2D transmittance_lut;
 
+// Non-periodic 2D hash (no diagonal lattice artifacts under octahedral magnification).
+float vc_hash12(vec2 p) {
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
 void main() {
 	ivec2 local_px = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(local_px, vc.tile_size))) {
@@ -37,11 +44,12 @@ void main() {
 		return;
 	}
 
-	// Use coherent midpoint (0.5) for low-res reflection cache (<=256) so mirror/water reflections
-	// have zero static grain; use deterministic IGN jitter for full-res Sky-Baked clouds.
-	float jitter = (vc.sky_baked_size.x <= 256) ? 0.5 : fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+	// Use coherent midpoint (0.5) for low-res reflection cache (<=256); for full-res Sky-Baked
+	// (3x finer steps + 4-tap cubic B-spline upsample, no TAA), keep shadow-march coherent (jitter_lighting=false)
+	// so multi-kilometer shadow probes never mottle, and apply only gentle view-step jitter (±15%) to break up rings.
+	float jitter = (vc.sky_baked_size.x <= 256) ? 0.5 : mix(0.5, vc_hash12(vec2(px)), 0.30);
 	float cloud_dist = 0.0;
-	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, 200000.0, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
+	vec4 cloud = vc_march_cloud(vc.cam_pos, rd, 200000.0, jitter, false, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
 
 	// Smoothly fade near-horizon tangent rays to prevent octahedral stretching streaks.
 	float horizon_fade = smoothstep(-0.01, 0.05, rd.y);

@@ -45,6 +45,7 @@ public:
 	enum ResolutionScale {
 		RESOLUTION_HALF,
 		RESOLUTION_QUARTER,
+		RESOLUTION_EIGHTH,
 	};
 
 private:
@@ -60,6 +61,9 @@ private:
 	float cloud_floor = 1500.0f;
 	float cloud_ceiling = 7500.0f;
 	float cloud_scale = 1.0f;
+	float weather_noise_scale = 48000.0f;
+	float shape_noise_scale = 7500.0f;
+	float detail_noise_scale = 1200.0f;
 	float vertical_noise_detail = 1.0f;
 
 	// Nubis shaping & cloud type.
@@ -89,6 +93,7 @@ private:
 	float aerial_perspective_distance = 65000.0f;
 
 	// Sky IBL (Specular Reflections vs Diffuse Ambient).
+	bool sky_ibl_enabled = true;
 	float sky_reflection_affect = 1.0f;
 	float sky_ambient_affect = 0.30f;
 
@@ -103,6 +108,7 @@ private:
 	float shadow_coverage_radius = 16000.0f;
 	float shadow_strength = 0.85f;
 	bool shadow_pcf_filter = true;
+	bool god_rays_enabled = true;
 	float god_rays_intensity = 0.35f;
 	float god_rays_density = 0.40f;
 	float god_rays_max_distance = 16000.0f;
@@ -111,6 +117,7 @@ private:
 
 	// Quality & denoising.
 	ResolutionScale resolution_scale = RESOLUTION_HALF;
+	bool checkerboard_rendering = false;
 	int max_steps = 64;
 	int light_steps = 6;
 	float temporal_blend = 0.92f;
@@ -156,6 +163,15 @@ public:
 
 	void set_cloud_scale(float p_val);
 	float get_cloud_scale() const;
+
+	void set_weather_noise_scale(float p_val);
+	float get_weather_noise_scale() const;
+
+	void set_shape_noise_scale(float p_val);
+	float get_shape_noise_scale() const;
+
+	void set_detail_noise_scale(float p_val);
+	float get_detail_noise_scale() const;
 
 	void set_vertical_noise_detail(float p_val);
 	float get_vertical_noise_detail() const;
@@ -220,6 +236,9 @@ public:
 	void set_aerial_perspective_distance(float p_val);
 	float get_aerial_perspective_distance() const;
 
+	void set_sky_ibl_enabled(bool p_enabled);
+	bool is_sky_ibl_enabled() const;
+
 	void set_sky_reflection_affect(float p_val);
 	float get_sky_reflection_affect() const;
 
@@ -250,6 +269,9 @@ public:
 	void set_shadow_pcf_filter(bool p_enable);
 	bool get_shadow_pcf_filter() const;
 
+	void set_god_rays_enabled(bool p_enabled);
+	bool is_god_rays_enabled() const;
+
 	void set_god_rays_intensity(float p_val);
 	float get_god_rays_intensity() const;
 
@@ -267,6 +289,9 @@ public:
 
 	void set_resolution_scale(ResolutionScale p_scale);
 	ResolutionScale get_resolution_scale() const;
+
+	void set_checkerboard_rendering(bool p_enabled);
+	bool is_checkerboard_rendering() const;
 
 	void set_max_steps(int p_steps);
 	int get_max_steps() const;

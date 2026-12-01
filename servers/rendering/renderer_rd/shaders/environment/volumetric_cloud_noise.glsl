@@ -6,13 +6,18 @@
 
 // One-time GPU procedural generator for tileable 3D/2D volumetric cloud noise textures.
 // Modes:
-//   MODE_SHAPE_3D   : 128^3 RGBA8 (R = Perlin-Worley FBM, G/B/A = 3 Worley FBM octaves)
-//   MODE_DETAIL_3D  : 32^3  RGBA8 (R/G/B = high-freq Worley octaves, A = curl scalar)
-//   MODE_WEATHER_2D : 512^2 RGBA8 (R = coverage macro, G = cloud type, B = height mod)
+//   MODE_SHAPE_3D      : 128^3 RGBA8 (R = Perlin-Worley FBM, G/B/A = 3 Worley FBM octaves)
+//   MODE_DETAIL_3D     : 32^3  RGBA8 (R/G/B = high-freq Worley octaves, A = curl scalar)
+//   MODE_WEATHER_2D    : 512^2 RGBA8 (R = coverage macro, G = cloud type, B/A = smooth macro domain warp XZ)
+//   MODE_DOWNSAMPLE_3D : 2x2x2 box-filter mipmap downsample for 3D shape noise
 
 #if defined(MODE_SHAPE_3D) || defined(MODE_DETAIL_3D)
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(rgba8, set = 0, binding = 0) uniform restrict writeonly image3D out_tex_3d;
+#elif defined(MODE_DOWNSAMPLE_3D)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform sampler3D src_tex_3d;
+layout(rgba8, set = 0, binding = 1) uniform restrict writeonly image3D out_tex_3d;
 #else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(rgba8, set = 0, binding = 0) uniform restrict writeonly image2D out_tex_2d;
@@ -128,6 +133,15 @@ void main() {
 	float curl = perlin_fbm(uvw + vec3(0.37, 0.19, 0.71), 4.0, 3);
 	imageStore(out_tex_3d, pos, vec4(w0, w1, w2, curl));
 
+#elif defined(MODE_DOWNSAMPLE_3D)
+	ivec3 pos = ivec3(gl_GlobalInvocationID.xyz);
+	if (any(greaterThanEqual(pos, ivec3(params.size)))) {
+		return;
+	}
+	// Single trilinear fetch at the exact center of the 2x2x2 source voxel block performs an exact 8-tap box filter.
+	vec3 uvw = (vec3(pos) + 0.5) / float(params.size);
+	imageStore(out_tex_3d, pos, textureLod(src_tex_3d, uvw, 0.0));
+
 #else
 	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(pos, ivec2(params.size)))) {
@@ -138,7 +152,8 @@ void main() {
 	float cov = perlin_fbm(vec3(uv, 0.15), 3.0, 4);
 	cov = smoothstep(0.22, 0.78, cov);
 	float ctype = perlin_fbm(vec3(uv.yx + vec2(0.41, 0.73), 0.65), 2.0, 3);
-	float hmod = perlin_fbm(vec3(uv + vec2(0.19, 0.53), 0.35), 4.0, 3);
-	imageStore(out_tex_2d, pos, vec4(cov, ctype, hmod, 1.0));
+	float warp_x = perlin_fbm(vec3(uv + vec2(0.19, 0.53), 0.35), 2.0, 3);
+	float warp_z = perlin_fbm(vec3(uv.yx + vec2(0.73, 0.29), 0.85), 2.0, 3);
+	imageStore(out_tex_2d, pos, vec4(cov, ctype, warp_x, warp_z));
 #endif
 }

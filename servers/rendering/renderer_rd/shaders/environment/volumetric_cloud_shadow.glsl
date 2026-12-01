@@ -56,7 +56,7 @@ void main() {
 	for (int i = 0; i < SHADOW_STEPS; ++i) {
 		float t = (float(i) + 0.5) * ds;
 		vec3 pos = ro + rd * t;
-		float d = vc_sample_density(pos, false, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex);
+		float d = vc_sample_density(pos, 0.0, 0.0, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, 0.5);
 		od_sky += d * ds;
 	}
 

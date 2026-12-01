@@ -46,6 +46,9 @@ void VolumetricCloud::_sync_params() {
 	d["cloud_floor"] = cloud_floor;
 	d["cloud_ceiling"] = cloud_ceiling;
 	d["cloud_scale"] = cloud_scale;
+	d["weather_noise_scale"] = weather_noise_scale;
+	d["shape_noise_scale"] = shape_noise_scale;
+	d["detail_noise_scale"] = detail_noise_scale;
 	d["vertical_noise_detail"] = vertical_noise_detail;
 
 	d["detail_erosion"] = detail_erosion;
@@ -70,6 +73,7 @@ void VolumetricCloud::_sync_params() {
 	d["ambient_color"] = ambient_color;
 	d["ambient_sky_affect"] = ambient_sky_affect;
 	d["aerial_perspective_distance"] = aerial_perspective_distance;
+	d["sky_ibl_enabled"] = sky_ibl_enabled;
 	d["sky_reflection_affect"] = sky_reflection_affect;
 	d["sky_ambient_affect"] = sky_ambient_affect;
 
@@ -82,6 +86,7 @@ void VolumetricCloud::_sync_params() {
 	d["shadow_coverage_radius"] = shadow_coverage_radius;
 	d["shadow_strength"] = shadow_strength;
 	d["shadow_pcf_filter"] = shadow_pcf_filter;
+	d["god_rays_enabled"] = god_rays_enabled;
 	d["god_rays_intensity"] = god_rays_intensity;
 	d["god_rays_density"] = god_rays_density;
 	d["god_rays_max_distance"] = god_rays_max_distance;
@@ -89,6 +94,7 @@ void VolumetricCloud::_sync_params() {
 	d["god_rays_shadow_darkening"] = god_rays_shadow_darkening;
 
 	d["resolution_scale"] = int(resolution_scale);
+	d["checkerboard_rendering"] = checkerboard_rendering;
 	d["max_steps"] = max_steps;
 	d["light_steps"] = light_steps;
 	d["temporal_blend"] = temporal_blend;
@@ -152,6 +158,24 @@ void VolumetricCloud::set_cloud_scale(float p_val) {
 	_sync_params();
 }
 float VolumetricCloud::get_cloud_scale() const { return cloud_scale; }
+
+void VolumetricCloud::set_weather_noise_scale(float p_val) {
+	weather_noise_scale = MAX(p_val, 500.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_weather_noise_scale() const { return weather_noise_scale; }
+
+void VolumetricCloud::set_shape_noise_scale(float p_val) {
+	shape_noise_scale = MAX(p_val, 100.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_shape_noise_scale() const { return shape_noise_scale; }
+
+void VolumetricCloud::set_detail_noise_scale(float p_val) {
+	detail_noise_scale = MAX(p_val, 25.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_detail_noise_scale() const { return detail_noise_scale; }
 
 void VolumetricCloud::set_vertical_noise_detail(float p_val) {
 	vertical_noise_detail = MAX(p_val, 0.05f);
@@ -279,6 +303,12 @@ void VolumetricCloud::set_aerial_perspective_distance(float p_val) {
 }
 float VolumetricCloud::get_aerial_perspective_distance() const { return aerial_perspective_distance; }
 
+void VolumetricCloud::set_sky_ibl_enabled(bool p_enabled) {
+	sky_ibl_enabled = p_enabled;
+	_sync_params();
+}
+bool VolumetricCloud::is_sky_ibl_enabled() const { return sky_ibl_enabled; }
+
 void VolumetricCloud::set_sky_reflection_affect(float p_val) {
 	sky_reflection_affect = CLAMP(p_val, 0.0f, 1.0f);
 	_sync_params();
@@ -339,6 +369,12 @@ void VolumetricCloud::set_shadow_pcf_filter(bool p_enable) {
 }
 bool VolumetricCloud::get_shadow_pcf_filter() const { return shadow_pcf_filter; }
 
+void VolumetricCloud::set_god_rays_enabled(bool p_enabled) {
+	god_rays_enabled = p_enabled;
+	_sync_params();
+}
+bool VolumetricCloud::is_god_rays_enabled() const { return god_rays_enabled; }
+
 void VolumetricCloud::set_god_rays_intensity(float p_val) {
 	god_rays_intensity = MAX(p_val, 0.0f);
 	_sync_params();
@@ -374,6 +410,12 @@ void VolumetricCloud::set_resolution_scale(ResolutionScale p_scale) {
 	_sync_params();
 }
 VolumetricCloud::ResolutionScale VolumetricCloud::get_resolution_scale() const { return resolution_scale; }
+
+void VolumetricCloud::set_checkerboard_rendering(bool p_enabled) {
+	checkerboard_rendering = p_enabled;
+	_sync_params();
+}
+bool VolumetricCloud::is_checkerboard_rendering() const { return checkerboard_rendering; }
 
 void VolumetricCloud::set_max_steps(int p_steps) {
 	max_steps = CLAMP(p_steps, 16, 256);
@@ -459,6 +501,12 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_cloud_ceiling"), &VolumetricCloud::get_cloud_ceiling);
 	ClassDB::bind_method(D_METHOD("set_cloud_scale", "scale"), &VolumetricCloud::set_cloud_scale);
 	ClassDB::bind_method(D_METHOD("get_cloud_scale"), &VolumetricCloud::get_cloud_scale);
+	ClassDB::bind_method(D_METHOD("set_weather_noise_scale", "scale_m"), &VolumetricCloud::set_weather_noise_scale);
+	ClassDB::bind_method(D_METHOD("get_weather_noise_scale"), &VolumetricCloud::get_weather_noise_scale);
+	ClassDB::bind_method(D_METHOD("set_shape_noise_scale", "scale_m"), &VolumetricCloud::set_shape_noise_scale);
+	ClassDB::bind_method(D_METHOD("get_shape_noise_scale"), &VolumetricCloud::get_shape_noise_scale);
+	ClassDB::bind_method(D_METHOD("set_detail_noise_scale", "scale_m"), &VolumetricCloud::set_detail_noise_scale);
+	ClassDB::bind_method(D_METHOD("get_detail_noise_scale"), &VolumetricCloud::get_detail_noise_scale);
 	ClassDB::bind_method(D_METHOD("set_vertical_noise_detail", "detail"), &VolumetricCloud::set_vertical_noise_detail);
 	ClassDB::bind_method(D_METHOD("get_vertical_noise_detail"), &VolumetricCloud::get_vertical_noise_detail);
 
@@ -504,6 +552,8 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ambient_sky_affect"), &VolumetricCloud::get_ambient_sky_affect);
 	ClassDB::bind_method(D_METHOD("set_aerial_perspective_distance", "distance"), &VolumetricCloud::set_aerial_perspective_distance);
 	ClassDB::bind_method(D_METHOD("get_aerial_perspective_distance"), &VolumetricCloud::get_aerial_perspective_distance);
+	ClassDB::bind_method(D_METHOD("set_sky_ibl_enabled", "enabled"), &VolumetricCloud::set_sky_ibl_enabled);
+	ClassDB::bind_method(D_METHOD("is_sky_ibl_enabled"), &VolumetricCloud::is_sky_ibl_enabled);
 	ClassDB::bind_method(D_METHOD("set_sky_reflection_affect", "affect"), &VolumetricCloud::set_sky_reflection_affect);
 	ClassDB::bind_method(D_METHOD("get_sky_reflection_affect"), &VolumetricCloud::get_sky_reflection_affect);
 	ClassDB::bind_method(D_METHOD("set_sky_ambient_affect", "affect"), &VolumetricCloud::set_sky_ambient_affect);
@@ -526,6 +576,8 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &VolumetricCloud::get_shadow_strength);
 	ClassDB::bind_method(D_METHOD("set_shadow_pcf_filter", "enabled"), &VolumetricCloud::set_shadow_pcf_filter);
 	ClassDB::bind_method(D_METHOD("get_shadow_pcf_filter"), &VolumetricCloud::get_shadow_pcf_filter);
+	ClassDB::bind_method(D_METHOD("set_god_rays_enabled", "enabled"), &VolumetricCloud::set_god_rays_enabled);
+	ClassDB::bind_method(D_METHOD("is_god_rays_enabled"), &VolumetricCloud::is_god_rays_enabled);
 	ClassDB::bind_method(D_METHOD("set_god_rays_intensity", "intensity"), &VolumetricCloud::set_god_rays_intensity);
 	ClassDB::bind_method(D_METHOD("get_god_rays_intensity"), &VolumetricCloud::get_god_rays_intensity);
 	ClassDB::bind_method(D_METHOD("set_god_rays_density", "density"), &VolumetricCloud::set_god_rays_density);
@@ -539,6 +591,8 @@ void VolumetricCloud::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_resolution_scale", "scale"), &VolumetricCloud::set_resolution_scale);
 	ClassDB::bind_method(D_METHOD("get_resolution_scale"), &VolumetricCloud::get_resolution_scale);
+	ClassDB::bind_method(D_METHOD("set_checkerboard_rendering", "enabled"), &VolumetricCloud::set_checkerboard_rendering);
+	ClassDB::bind_method(D_METHOD("is_checkerboard_rendering"), &VolumetricCloud::is_checkerboard_rendering);
 	ClassDB::bind_method(D_METHOD("set_max_steps", "steps"), &VolumetricCloud::set_max_steps);
 	ClassDB::bind_method(D_METHOD("get_max_steps"), &VolumetricCloud::get_max_steps);
 	ClassDB::bind_method(D_METHOD("set_light_steps", "steps"), &VolumetricCloud::set_light_steps);
@@ -573,6 +627,10 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_floor", PROPERTY_HINT_RANGE, "-500,15000,10,or_greater,suffix:m"), "set_cloud_floor", "get_cloud_floor");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_ceiling", PROPERTY_HINT_RANGE, "100,30000,10,or_greater,suffix:m"), "set_cloud_ceiling", "get_cloud_ceiling");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cloud_scale", PROPERTY_HINT_RANGE, "0.01,4,0.01,or_greater"), "set_cloud_scale", "get_cloud_scale");
+	ADD_SUBGROUP("Noise Scales", "");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "weather_noise_scale", PROPERTY_HINT_RANGE, "5000,200000,500,or_greater,suffix:m"), "set_weather_noise_scale", "get_weather_noise_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shape_noise_scale", PROPERTY_HINT_RANGE, "500,60000,100,or_greater,suffix:m"), "set_shape_noise_scale", "get_shape_noise_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "detail_noise_scale", PROPERTY_HINT_RANGE, "100,10000,25,or_greater,suffix:m"), "set_detail_noise_scale", "get_detail_noise_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "vertical_noise_detail", PROPERTY_HINT_RANGE, "0.1,16,0.05,or_greater"), "set_vertical_noise_detail", "get_vertical_noise_detail");
 
 	ADD_GROUP("Nubis Detail & Cloud Type", "");
@@ -598,6 +656,7 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "aerial_perspective_distance", PROPERTY_HINT_RANGE, "1000,300000,500,or_greater,suffix:m"), "set_aerial_perspective_distance", "get_aerial_perspective_distance");
 
 	ADD_SUBGROUP("Sky IBL (Cubemap)", "sky_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "sky_ibl_enabled"), "set_sky_ibl_enabled", "is_sky_ibl_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sky_reflection_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sky_reflection_affect", "get_sky_reflection_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sky_ambient_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sky_ambient_affect", "get_sky_ambient_affect");
 
@@ -612,6 +671,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_coverage_radius", PROPERTY_HINT_RANGE, "50,64000,50,or_greater,suffix:m"), "set_shadow_coverage_radius", "get_shadow_coverage_radius");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_shadow_strength", "get_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "shadow_pcf_filter"), "set_shadow_pcf_filter", "get_shadow_pcf_filter");
+	ADD_SUBGROUP("God Rays", "god_rays_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "god_rays_enabled"), "set_god_rays_enabled", "is_god_rays_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_intensity", PROPERTY_HINT_RANGE, "0,3,0.02,or_greater"), "set_god_rays_intensity", "get_god_rays_intensity");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_density", PROPERTY_HINT_RANGE, "0,2,0.02,or_greater"), "set_god_rays_density", "get_god_rays_density");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_max_distance", PROPERTY_HINT_RANGE, "500,40000,250,or_greater,suffix:m"), "set_god_rays_max_distance", "get_god_rays_max_distance");
@@ -619,7 +680,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "god_rays_shadow_darkening", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_god_rays_shadow_darkening", "get_god_rays_shadow_darkening");
 
 	ADD_GROUP("Quality & Denoising", "");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter"), "set_resolution_scale", "get_resolution_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter,Eighth"), "set_resolution_scale", "get_resolution_scale");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "checkerboard_rendering"), "set_checkerboard_rendering", "is_checkerboard_rendering");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_steps", PROPERTY_HINT_RANGE, "16,256,1"), "set_max_steps", "get_max_steps");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "light_steps", PROPERTY_HINT_RANGE, "2,16,1"), "set_light_steps", "get_light_steps");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "temporal_blend", PROPERTY_HINT_RANGE, "0,0.98,0.01"), "set_temporal_blend", "get_temporal_blend");
@@ -641,6 +703,7 @@ void VolumetricCloud::_bind_methods() {
 
 	BIND_ENUM_CONSTANT(RESOLUTION_HALF);
 	BIND_ENUM_CONSTANT(RESOLUTION_QUARTER);
+	BIND_ENUM_CONSTANT(RESOLUTION_EIGHTH);
 }
 
 VolumetricCloud::VolumetricCloud() {

@@ -776,6 +776,10 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (vc.checkerboard_mode > 0u) {
+		int parity = int(vc.checkerboard_mode - 1u);
+		px.x = px.x * 2 + ((px.y + parity) & 1);
+	}
 	if (any(greaterThanEqual(px, vc.render_size))) {
 		return;
 	}
@@ -788,24 +792,20 @@ void main() {
 	view_far.xyz /= view_far.w;
 	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
 
-	// Reconstruct linear scene distance from reverse-Z depth buffer (0.0 = sky/far).
-	float raw_z = textureLod(depth_tex, uv, 0.0).r;
-	float scene_dist = 200000.0;
-	if (raw_z > 1e-6) {
-		vec4 view_p = vc.inv_projection * vec4(ndc, raw_z, 1.0);
-		view_p.xyz /= view_p.w;
-		scene_dist = length(view_p.xyz);
-	}
+	// Read conservative furthest linear scene distance precomputed by volumetric_cloud_prepass.
+	float scene_dist = texelFetch(depth_tex, px, 0).r;
 
 	float jitter = vc_temporal_jitter(px, vc.frame_index);
 	float cloud_dist = scene_dist;
 	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
 
 	if (vc.sky_cloud_active > 0.5) {
-		cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
-		vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
-		cloud.rgb = cloud.rgb * shafts.a + shafts.rgb;
-		cloud.a *= shafts.a;
+		cloud = vc_march_cloud(vc.cam_pos, rd, scene_dist, jitter, true, sky_lut, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, transmittance_lut, cloud_dist);
+		if ((vc.god_rays_intensity > 0.001 || vc.god_rays_shadow_darkening > 0.001) && vc.god_rays_density > 0.001 && vc.shadow_map_bounds.z > 0.0) {
+			vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, scene_dist, jitter, transmittance_lut, cloud_shadow_map);
+			cloud.rgb = cloud.rgb * shafts.a + shafts.rgb;
+			cloud.a *= shafts.a;
+		}
 	}
 
 	if (vc.cloud_volume_count > 0) {

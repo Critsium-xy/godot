@@ -15,6 +15,38 @@ layout(set = 0, binding = 3) uniform sampler2D sky_baked_from_tex;
 layout(set = 0, binding = 4) uniform sampler2D sky_baked_to_tex;
 layout(set = 0, binding = 6) uniform sampler2D cloud_shadow_map;
 layout(set = 0, binding = 7) uniform sampler2D transmittance_lut;
+
+// Ringing-free 4-tap cubic B-spline filter (shared UVs/weights when cross-fading two octahedral snapshots).
+void vc_bicubic_coords(vec2 uv, vec2 tex_size, out vec2 tc0, out vec2 tc1, out vec2 g1) {
+	vec2 p = uv * tex_size - 0.5;
+	vec2 i = floor(p);
+	vec2 f = p - i;
+	vec2 f2 = f * f;
+	vec2 f3 = f2 * f;
+
+	vec2 w0 = (1.0 / 6.0) * (1.0 - 3.0 * f + 3.0 * f2 - f3);
+	vec2 w1 = (1.0 / 6.0) * (4.0 - 6.0 * f2 + 3.0 * f3);
+	vec2 w2 = (1.0 / 6.0) * (1.0 + 3.0 * f + 3.0 * f2 - f3);
+	vec2 w3 = (1.0 / 6.0) * f3;
+
+	vec2 g0 = w0 + w1;
+	g1 = w2 + w3;
+	vec2 h0 = (w1 / max(g0, vec2(1e-5))) - 0.5 + i;
+	vec2 h1 = (w3 / max(g1, vec2(1e-5))) + 1.5 + i;
+
+	vec2 inv_size = 1.0 / tex_size;
+	vec2 half_px = vec2(0.5) * inv_size;
+	tc0 = clamp(h0 * inv_size, half_px, vec2(1.0) - half_px);
+	tc1 = clamp(h1 * inv_size, half_px, vec2(1.0) - half_px);
+}
+
+vec4 vc_fetch_bicubic(sampler2D tex, vec2 tc0, vec2 tc1, vec2 g1) {
+	vec4 s00 = textureLod(tex, vec2(tc0.x, tc0.y), 0.0);
+	vec4 s10 = textureLod(tex, vec2(tc1.x, tc0.y), 0.0);
+	vec4 s01 = textureLod(tex, vec2(tc0.x, tc1.y), 0.0);
+	vec4 s11 = textureLod(tex, vec2(tc1.x, tc1.y), 0.0);
+	return mix(mix(s00, s10, g1.x), mix(s01, s11, g1.x), g1.y);
+}
 #else
 layout(set = 0, binding = 3) uniform sampler2D cloud_color_tex;
 layout(set = 0, binding = 4) uniform sampler2D cloud_depth_tex;
@@ -50,44 +82,66 @@ void main() {
 
 #ifdef MODE_SKY_BAKED
 	// Sky-Baked mode: ultra-low-cost, zero-noise octahedral clouds + world-space 3D God Rays.
+	bool is_sky = full_z <= 1e-6;
+	bool god_rays_active = (vc.god_rays_intensity > 0.001 || vc.god_rays_shadow_darkening > 0.001) && vc.god_rays_density > 0.001 && vc.shadow_map_bounds.z > 0.0;
+	if (!is_sky && !god_rays_active) {
+		return;
+	}
+
 	vec2 ndc = uv * 2.0 - 1.0;
 	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
 	view_far.xyz /= view_far.w;
 	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
 
-	float full_dist = 200000.0;
-	if (full_z > 1e-6) {
-		vec4 view_p = vc.inv_projection * vec4(ndc, full_z, 1.0);
-		view_p.xyz /= view_p.w;
-		full_dist = length(view_p.xyz);
-	}
-
 	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
 	float cloud_view_z = 200000.0;
-	if (full_z <= 1e-6) {
+	if (is_sky) {
 		vec2 oct_uv = vc_dir_to_oct(rd);
-		vec4 c_from = textureLod(sky_baked_from_tex, oct_uv, 0.0);
-		vec4 c_to = textureLod(sky_baked_to_tex, oct_uv, 0.0);
-		cloud = mix(c_from, c_to, clamp(vc.sky_baked_blend, 0.0, 1.0));
-		float t_start, t_end;
-		if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
-			cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
+		vec2 baked_sz = vec2(max(vc.sky_baked_size, ivec2(1)));
+		vec2 tc0, tc1, g1;
+		vc_bicubic_coords(oct_uv, baked_sz, tc0, tc1, g1);
+
+		float b = clamp(vc.sky_baked_blend, 0.0, 1.0);
+		if (b <= 0.001) {
+			cloud = vc_fetch_bicubic(sky_baked_from_tex, tc0, tc1, g1);
+		} else if (b >= 0.999) {
+			cloud = vc_fetch_bicubic(sky_baked_to_tex, tc0, tc1, g1);
+		} else {
+			vec4 c_from = vc_fetch_bicubic(sky_baked_from_tex, tc0, tc1, g1);
+			vec4 c_to = vc_fetch_bicubic(sky_baked_to_tex, tc0, tc1, g1);
+			cloud = mix(c_from, c_to, b);
+		}
+
+		if (vc.volumetric_fog_enabled > 0.5) {
+			float t_start, t_end;
+			if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
+				cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
+			}
 		}
 	}
 
-	float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
-	vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+	vec4 shafts = vec4(0.0, 0.0, 0.0, 1.0);
+	if (god_rays_active) {
+		float full_dist = 200000.0;
+		if (!is_sky) {
+			vec4 view_p = vc.inv_projection * vec4(ndc, full_z, 1.0);
+			view_p.xyz /= view_p.w;
+			full_dist = length(view_p.xyz);
+		}
+		float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+		shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+	}
 
 	if (cloud.a >= 0.999 && shafts.a >= 0.999 && dot(shafts.rgb, vec3(1.0)) <= 1e-4) {
 		return;
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_z <= 1e-6) * shafts.a + shafts.rgb;
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, is_sky) * shafts.a + shafts.rgb;
 	imageStore(scene_color_io, px, scene);
 
 #else
-	// Volumetric mode: depth-aware bilateral upsample + gentle transmittance-aware spatial denoise.
+	// Volumetric mode: depth-aware 2x2 bilateral upsample (spatial denoise already ran at low-res in volumetric_cloud_denoise).
 	vec2 ndc = uv * 2.0 - 1.0;
 	float full_dist = 200000.0;
 	if (full_z > 1e-6) {
@@ -111,53 +165,56 @@ void main() {
 	vec4 accum = vec4(0.0);
 	float accum_cloud_dist = 0.0;
 	float wsum = 0.0;
-	bool full_is_sky = full_dist > 150000.0;
+	bool full_is_sky = full_dist > VC_SKY_DIST_THRESHOLD;
 
 	for (int k = 0; k < 4; ++k) {
 		ivec2 lp = clamp(base_px + OFF2[k], ivec2(0), vc.render_size - ivec2(1));
-		vec4 c = texelFetch(cloud_color_tex, lp, 0);
 		vec2 d_info = texelFetch(cloud_depth_tex, lp, 0).rg;
 		float low_scene_dist = d_info.g;
-		bool low_is_sky = low_scene_dist > 150000.0;
+		bool low_is_sky = low_scene_dist > VC_SKY_DIST_THRESHOLD;
 
-		float depth_w = 1.0;
+		// Hard sky/foreground silhouette isolation: never bleed bright HDR sky clouds onto dark foreground
+		// foliage/mountains (or dark foreground onto sky gaps between leaves).
 		if (full_is_sky != low_is_sky) {
-			depth_w = 0.02;
-		} else if (!full_is_sky) {
-			float rel_err = abs(full_dist - low_scene_dist) / max(min(full_dist, low_scene_dist), 5.0);
-			depth_w = exp(-rel_err * 12.0);
+			continue;
 		}
 
-		float w = bil_w[k] * depth_w;
+		float depth_w = 1.0;
+		if (!full_is_sky) {
+			float rel_err = abs(full_dist - low_scene_dist) / max(min(full_dist, low_scene_dist), 5.0);
+			depth_w = exp(-rel_err * 16.0);
+			// Reject clouds that lie behind this full-res foreground pixel (e.g. a cell whose furthest depth saw deeper terrain).
+			if (low_scene_dist > full_dist * 1.12 && d_info.r > full_dist * 1.05) {
+				depth_w = 0.0;
+			}
+		}
+
+		// Small epsilon prevents dropping the sole matching silhouette neighbor when frac_uv lands on 0 or 1.
+		float w = (bil_w[k] + 1e-4) * depth_w;
+		if (w <= 1e-6) {
+			continue;
+		}
+		vec4 c = texelFetch(cloud_color_tex, lp, 0);
 		accum += c * w;
 		accum_cloud_dist += d_info.r * w;
 		wsum += w;
 	}
 
-	vec4 cloud = (wsum > 1e-5) ? (accum / wsum) : textureLod(cloud_color_tex, uv, 0.0);
-	float cloud_dist = (wsum > 1e-5) ? (accum_cloud_dist / wsum) : textureLod(cloud_depth_tex, uv, 0.0).r;
-
-	// Optional gentle depth-aware cross filter (uses depth + transmittance, avoiding noisy-luma self-lock).
-	if (vc.spatial_denoise_strength > 0.001) {
-		const ivec2 CROSS[4] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-		ivec2 center_lp = clamp(ivec2(uv * vec2(vc.render_size)), ivec2(0), vc.render_size - ivec2(1));
-		vec4 smooth_c = cloud;
-		float smooth_w = 1.0;
-		for (int k = 0; k < 4; ++k) {
-			ivec2 np = clamp(center_lp + CROSS[k], ivec2(0), vc.render_size - ivec2(1));
-			vec4 nc = texelFetch(cloud_color_tex, np, 0);
-			float n_scene_dist = texelFetch(cloud_depth_tex, np, 0).g;
-			bool n_is_sky = n_scene_dist > 150000.0;
-			if (n_is_sky != full_is_sky) {
-				continue;
-			}
-			float dw = full_is_sky ? 1.0 : exp(-abs(full_dist - n_scene_dist) / max(full_dist * 0.08, 5.0));
-			float tw = exp(-abs(nc.a - cloud.a) * 3.0);
-			float w = 0.35 * dw * tw;
-			smooth_c += nc * w;
-			smooth_w += w;
-		}
-		cloud = mix(cloud, smooth_c / smooth_w, clamp(vc.spatial_denoise_strength, 0.0, 1.0) * 0.65);
+	vec4 cloud;
+	float cloud_dist;
+	if (wsum > 1e-5) {
+		cloud = accum / wsum;
+		cloud_dist = accum_cloud_dist / wsum;
+	} else if (full_is_sky) {
+		// Furthest-depth prepass guarantees the enclosing low-res texel is sky for every sky pixel.
+		ivec2 self_lp = clamp(ivec2(uv * vec2(vc.render_size)), ivec2(0), vc.render_size - ivec2(1));
+		cloud = texelFetch(cloud_color_tex, self_lp, 0);
+		cloud_dist = texelFetch(cloud_depth_tex, self_lp, 0).r;
+	} else {
+		// Thin foreground silhouette (e.g. tree branch / leaf) whose 4 low-res neighbors all touched sky:
+		// never fall back to sampling bright sky clouds onto foreground geometry.
+		cloud = vec4(0.0, 0.0, 0.0, 1.0);
+		cloud_dist = full_dist;
 	}
 
 	if (cloud.a >= 0.999 && dot(cloud.rgb, vec3(1.0)) <= 1e-4) {
@@ -165,9 +222,12 @@ void main() {
 	}
 
 	vec4 scene = imageLoad(scene_color_io, px);
-	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
-	view_far.xyz /= view_far.w;
-	float cloud_view_z = cloud_dist * abs(normalize(view_far.xyz).z);
+	float cloud_view_z = cloud_dist;
+	if (vc.volumetric_fog_enabled > 0.5) {
+		vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+		view_far.xyz /= view_far.w;
+		cloud_view_z = cloud_dist * abs(normalize(view_far.xyz).z);
+	}
 	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_is_sky);
 	imageStore(scene_color_io, px, scene);
 #endif
