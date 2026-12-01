@@ -436,7 +436,7 @@ void SkyRD::ReflectionData::create_diffuse_ambient_layer(bool p_use_arrays, uint
 				uv_border_size);
 	}
 
-	const uint32_t sample_count = MAX(p_sky_ggx_samples_quality, 32u);
+	const uint32_t sample_count = MAX(p_sky_ggx_samples_quality, 16u);
 	if (p_use_arrays) {
 		const int last_layer = int(layers.size()) - 1;
 		if (last_layer > 0 && !layers[last_layer].mipmaps.is_empty()) {
@@ -1588,7 +1588,8 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		if (sky_mode == RSE::SKY_MODE_REALTIME) {
 			sky->reflection.create_reflection_fast_filter(sky_use_octmap_array);
 			if (separate_diffuse) {
-				sky->reflection.create_diffuse_ambient_layer(sky_use_octmap_array, sky_ggx_samples_quality);
+				// 16 -> 64 GGX hemisphere samples (single workgroup pass): smooth low-frequency diffuse ambient at half cost.
+				sky->reflection.create_diffuse_ambient_layer(sky_use_octmap_array, MIN(sky_ggx_samples_quality, 16u));
 			}
 			if (sky_use_octmap_array) {
 				sky->reflection.update_reflection_mipmaps(0, sky->reflection.layers.size());

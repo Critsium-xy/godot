@@ -1378,8 +1378,12 @@ bool VolumetricCloudsRD::update_reflection_cache(
 		return was_active;
 	}
 	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
-	if (!cd) {
-		return false;
+	if (!cd || (cd->sky_reflection_affect <= 0.0005f && cd->sky_ambient_affect <= 0.0005f)) {
+		bool was_active = refl_last_cloud_rid.is_valid();
+		refl_last_cloud_rid = RID();
+		refl_last_cloud_version = 0;
+		refl_dirty_counter = 0;
+		return was_active;
 	}
 
 	_ensure_default_noises();

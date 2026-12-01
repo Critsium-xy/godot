@@ -66,10 +66,12 @@ void main() {
 
 	// For diffuse ambient IBL, soft-compress extreme sunlit cloud HDR spikes relative to the underlying
 	// sky luminance so bright white silver-linings do not overpower the blue-sky hemisphere integral.
+	// Scale the knee by cloud opacity (1 - T) because cloud_rgb is premultiplied by Beer-Lambert opacity.
 	if (so.hdr_limit_ratio > 0.0) {
+		float opacity = max(1.0 - cloud.a, 1e-4);
 		float sky_lum = max(dot(sky_col.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.05 * so.exposure_scale);
 		float cloud_lum = dot(cloud_rgb, vec3(0.2126, 0.7152, 0.0722));
-		float knee = sky_lum * so.hdr_limit_ratio;
+		float knee = sky_lum * so.hdr_limit_ratio * opacity;
 		if (cloud_lum > knee && cloud_lum > 1e-5) {
 			float excess = cloud_lum - knee;
 			float compressed = knee + excess / (1.0 + excess / max(knee, 1e-4));
