@@ -567,9 +567,12 @@ vec4 vc_march_cloud(
 
 	vec3 sky_ambient = vc.ambient_color;
 	if (vc.sky_lut_active > 0.5 && vc.ambient_sky_affect > 0.001) {
-		vec3 dome = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0)) * 0.45 +
-				vc_sample_sky_lut(sky_lut, normalize(vec3(vc.sun_direction.x, 0.35, vc.sun_direction.z))) * 0.55;
-		sky_ambient = mix(vc.ambient_color, dome * 1.15, vc.ambient_sky_affect);
+		// Weight heavily toward zenith Rayleigh blue sky rather than whitish sun-horizon Mie haze
+		// so cloud undersides retain natural cool blue-grey shadows instead of washing out white.
+		vec3 zenith_sky = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0));
+		vec3 mid_sky = vc_sample_sky_lut(sky_lut, normalize(vec3(-vc.sun_direction.x * 0.35, 0.55, -vc.sun_direction.z * 0.35)));
+		vec3 dome = zenith_sky * 0.70 + mid_sky * 0.30;
+		sky_ambient = mix(vc.ambient_color, dome, vc.ambient_sky_affect);
 	}
 
 	int steps = clamp(vc.max_steps, 16, 256);

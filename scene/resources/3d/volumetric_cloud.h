@@ -88,6 +88,10 @@ private:
 	float ambient_sky_affect = 0.85f;
 	float aerial_perspective_distance = 65000.0f;
 
+	// Sky IBL (Specular Reflections vs Diffuse Ambient).
+	float sky_reflection_affect = 1.0f;
+	float sky_ambient_affect = 0.30f;
+
 	// Wind.
 	Vector2 wind_direction = Vector2(1.0f, 0.3f);
 	float wind_speed = 25.0f;
@@ -215,6 +219,12 @@ public:
 
 	void set_aerial_perspective_distance(float p_val);
 	float get_aerial_perspective_distance() const;
+
+	void set_sky_reflection_affect(float p_val);
+	float get_sky_reflection_affect() const;
+
+	void set_sky_ambient_affect(float p_val);
+	float get_sky_ambient_affect() const;
 
 	void set_wind_direction(Vector2 p_dir);
 	Vector2 get_wind_direction() const;

@@ -93,6 +93,8 @@ public:
 		Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
 		float ambient_sky_affect = 0.85f;
 		float aerial_perspective_distance = 65000.0f;
+		float sky_reflection_affect = 1.0f;
+		float sky_ambient_affect = 0.30f;
 
 		Vector2 wind_direction = Vector2(1.0f, 0.3f);
 		float wind_speed = 25.0f;
@@ -467,6 +469,8 @@ public:
 	bool is_sky_cloud_active(RID p_cloud_rid) const;
 	bool has_visible_cloud_volumes() const;
 	bool is_cloud_active(RID p_cloud_rid) const;
+	float get_sky_reflection_affect(RID p_cloud_rid) const;
+	float get_sky_ambient_affect(RID p_cloud_rid) const;
 
 	struct TransparentOcclusionData {
 		bool active = false;
@@ -497,7 +501,9 @@ public:
 			const Size2i &p_octmap_size,
 			float p_border_size_y,
 			float p_exposure_scale,
-			RID p_cloud_rid);
+			RID p_cloud_rid,
+			float p_cloud_affect = 1.0f,
+			float p_hdr_limit_ratio = 0.0f);
 
 	struct RTShadowSettings {
 		bool enabled = false;

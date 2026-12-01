@@ -70,6 +70,8 @@ void VolumetricCloud::_sync_params() {
 	d["ambient_color"] = ambient_color;
 	d["ambient_sky_affect"] = ambient_sky_affect;
 	d["aerial_perspective_distance"] = aerial_perspective_distance;
+	d["sky_reflection_affect"] = sky_reflection_affect;
+	d["sky_ambient_affect"] = sky_ambient_affect;
 
 	d["wind_direction"] = wind_direction;
 	d["wind_speed"] = wind_speed;
@@ -276,6 +278,18 @@ void VolumetricCloud::set_aerial_perspective_distance(float p_val) {
 	_sync_params();
 }
 float VolumetricCloud::get_aerial_perspective_distance() const { return aerial_perspective_distance; }
+
+void VolumetricCloud::set_sky_reflection_affect(float p_val) {
+	sky_reflection_affect = CLAMP(p_val, 0.0f, 1.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_sky_reflection_affect() const { return sky_reflection_affect; }
+
+void VolumetricCloud::set_sky_ambient_affect(float p_val) {
+	sky_ambient_affect = CLAMP(p_val, 0.0f, 1.0f);
+	_sync_params();
+}
+float VolumetricCloud::get_sky_ambient_affect() const { return sky_ambient_affect; }
 
 void VolumetricCloud::set_wind_direction(Vector2 p_dir) {
 	wind_direction = p_dir;
@@ -490,6 +504,10 @@ void VolumetricCloud::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_ambient_sky_affect"), &VolumetricCloud::get_ambient_sky_affect);
 	ClassDB::bind_method(D_METHOD("set_aerial_perspective_distance", "distance"), &VolumetricCloud::set_aerial_perspective_distance);
 	ClassDB::bind_method(D_METHOD("get_aerial_perspective_distance"), &VolumetricCloud::get_aerial_perspective_distance);
+	ClassDB::bind_method(D_METHOD("set_sky_reflection_affect", "affect"), &VolumetricCloud::set_sky_reflection_affect);
+	ClassDB::bind_method(D_METHOD("get_sky_reflection_affect"), &VolumetricCloud::get_sky_reflection_affect);
+	ClassDB::bind_method(D_METHOD("set_sky_ambient_affect", "affect"), &VolumetricCloud::set_sky_ambient_affect);
+	ClassDB::bind_method(D_METHOD("get_sky_ambient_affect"), &VolumetricCloud::get_sky_ambient_affect);
 
 	ClassDB::bind_method(D_METHOD("set_wind_direction", "direction"), &VolumetricCloud::set_wind_direction);
 	ClassDB::bind_method(D_METHOD("get_wind_direction"), &VolumetricCloud::get_wind_direction);
@@ -578,6 +596,8 @@ void VolumetricCloud::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "ambient_color", PROPERTY_HINT_COLOR_NO_ALPHA), "set_ambient_color", "get_ambient_color");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ambient_sky_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_ambient_sky_affect", "get_ambient_sky_affect");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "aerial_perspective_distance", PROPERTY_HINT_RANGE, "1000,300000,500,or_greater,suffix:m"), "set_aerial_perspective_distance", "get_aerial_perspective_distance");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sky_reflection_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sky_reflection_affect", "get_sky_reflection_affect");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sky_ambient_affect", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_sky_ambient_affect", "get_sky_ambient_affect");
 
 	ADD_GROUP("Wind", "");
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR2, "wind_direction"), "set_wind_direction", "get_wind_direction");

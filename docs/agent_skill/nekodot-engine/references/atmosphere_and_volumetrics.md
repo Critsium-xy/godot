@@ -23,7 +23,9 @@ Assigned to `Environment.volumetric_cloud` (`Resource` class `VolumetricCloud`).
   - **Ground Shadows & 3D Cloud-Gap God Rays**:
     - `cast_shadows` (`true`), `shadow_map_size` (`512`), `shadow_coverage_radius` (`16000m`, min `50m`), `shadow_strength` (`0.85`), `shadow_pcf_filter` (`true`).
     - `god_rays_intensity`, `god_rays_density`, `god_rays_max_distance`, `god_rays_threshold`, `god_rays_shadow_darkening` (integrates automatically with `VolumetricFog`).
-  - **IBL / Reflection Integration**: Automatically injected into `SkyRD` radiance octmap via a decoupled 256×256 amortized reflection cache so SSR, IBL, and RT Reflections reflect the volumetric clouds.
+  - **IBL / Reflection Integration**: Automatically injected into `SkyRD` radiance octmap via a decoupled 192×192 amortized reflection cache with **separate specular reflection vs diffuse ambient control**:
+    - `sky_reflection_affect` (`0..1`, default `1.0`): cloud strength in specular sky reflections (water/glass/metals/SSR/RT Reflections).
+    - `sky_ambient_affect` (`0..1`, default `0.30`): cloud strength in diffuse sky ambient light (coarsest irradiance layer, with hue-preserving soft-knee HDR spike compression so partly-cloudy skies preserve crisp blue-sky shadows instead of washing out white).
 
 ---
 

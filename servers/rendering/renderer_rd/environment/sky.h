@@ -214,6 +214,8 @@ public:
 		RID radiance_base_octmap;
 		RID downsampled_radiance_octmap;
 		DownsampleLayer downsampled_layer;
+		RID downsampled_diffuse_octmap;
+		DownsampleLayer downsampled_diffuse_layer;
 		RID coefficient_buffer;
 
 		bool dirty = true;
@@ -223,6 +225,8 @@ public:
 
 		void clear_reflection_data();
 		void update_reflection_data(int p_size, int p_mipmaps, bool p_use_array, RID p_base_oct, int p_base_layer, bool p_low_quality, int p_roughness_layers, RD::DataFormat p_texture_format, float p_border_size);
+		void ensure_diffuse_downsample(RD::DataFormat p_texture_format);
+		void create_diffuse_ambient_layer(bool p_use_arrays, uint32_t p_sky_ggx_samples_quality);
 		void create_reflection_fast_filter(bool p_use_arrays);
 		void create_reflection_importance_sample(bool p_use_arrays, int p_base_layer, uint32_t p_sky_ggx_samples_quality);
 		void update_reflection_mipmaps(int p_start, int p_end);
@@ -281,6 +285,7 @@ public:
 
 		ReflectionData reflection;
 		bool dirty = false;
+		bool has_separate_diffuse_layer = false;
 		int processing_layer = 0;
 		Sky *dirty_list = nullptr;
 		float baked_exposure = 1.0;

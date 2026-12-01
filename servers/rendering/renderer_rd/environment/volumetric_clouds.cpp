@@ -584,6 +584,8 @@ void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
 	rc("ambient_color", cd->ambient_color);
 	rf("ambient_sky_affect", cd->ambient_sky_affect);
 	rf("aerial_perspective_distance", cd->aerial_perspective_distance);
+	rf("sky_reflection_affect", cd->sky_reflection_affect);
+	rf("sky_ambient_affect", cd->sky_ambient_affect);
 
 	rv2("wind_direction", cd->wind_direction);
 	rf("wind_speed", cd->wind_speed);
@@ -774,6 +776,16 @@ bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
 	}
 	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
 	return cd != nullptr && cd->enabled && cd->density > 0.0001f && cd->coverage > 0.0001f;
+}
+
+float VolumetricCloudsRD::get_sky_reflection_affect(RID p_cloud_rid) const {
+	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	return cd ? CLAMP(cd->sky_reflection_affect, 0.0f, 1.0f) : 0.0f;
+}
+
+float VolumetricCloudsRD::get_sky_ambient_affect(RID p_cloud_rid) const {
+	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	return cd ? CLAMP(cd->sky_ambient_affect, 0.0f, 1.0f) : 0.0f;
 }
 
 int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance, RID *r_custom_ad, RID *r_custom_em) {
@@ -1479,8 +1491,10 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.sun_color[0] = p_primary_color.r;
 	u.sun_color[1] = p_primary_color.g;
 	u.sun_color[2] = p_primary_color.b;
-	// Compensate slightly for skipping high-frequency detail erosion in the low-res reflection cache.
-	u.coverage = CLAMP(cd->coverage - CLAMP(cd->detail_erosion, 0.0f, 1.0f) * 0.06f, 0.0f, 1.0f);
+	// Compensate for skipping high-frequency 3D detail erosion in the low-res reflection cache so
+	// cloud coverage/opacity in the sky octmap matches the eroded visual silhouette of the main view.
+	const float detail_comp = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
+	u.coverage = CLAMP(cd->coverage - detail_comp * 0.16f, 0.0f, 1.0f);
 
 	Color amb_lin = cd->ambient_color.srgb_to_linear();
 	u.ambient_color[0] = amb_lin.r;
@@ -1488,7 +1502,7 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.ambient_color[2] = amb_lin.b;
 	u.ambient_sky_affect = CLAMP(cd->ambient_sky_affect, 0.0f, 1.0f);
 
-	u.density = MAX(cd->density, 0.0f);
+	u.density = MAX(cd->density * (1.0f - detail_comp * 0.15f), 0.0f);
 	u.cloud_floor = cd->cloud_floor;
 	u.cloud_ceiling = MAX(cd->cloud_ceiling, cd->cloud_floor + 50.0f);
 	u.cloud_scale = sc;
@@ -1646,8 +1660,10 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 		const Size2i &p_octmap_size,
 		float p_border_size_y,
 		float p_exposure_scale,
-		RID p_cloud_rid) {
-	if (!is_sky_cloud_active(p_cloud_rid) || !p_octmap_view.is_valid() || !refl_cloud_octmap[0].is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
+		RID p_cloud_rid,
+		float p_cloud_affect,
+		float p_hdr_limit_ratio) {
+	if (!is_sky_cloud_active(p_cloud_rid) || p_cloud_affect <= 0.0005f || !p_octmap_view.is_valid() || !refl_cloud_octmap[0].is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
 		return;
 	}
 
@@ -1659,13 +1675,17 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 		float border_size_y;
 		float exposure_scale;
 		float blend;
-		float pad[3];
+		float cloud_affect;
+		float hdr_limit_ratio;
+		float pad0;
 	} so = {
 		{ p_octmap_size.x, p_octmap_size.y },
 		p_border_size_y,
 		p_exposure_scale,
 		CLAMP(refl_blend, 0.0f, 1.0f),
-		{ 0.0f, 0.0f, 0.0f }
+		CLAMP(p_cloud_affect, 0.0f, 1.0f),
+		MAX(p_hdr_limit_ratio, 0.0f),
+		0.0f
 	};
 
 	rd->draw_command_begin_label("VolumetricCloud: Composite Reflection Cache to Sky Octmap");

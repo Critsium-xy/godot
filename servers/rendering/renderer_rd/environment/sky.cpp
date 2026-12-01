@@ -276,6 +276,11 @@ void SkyRD::ReflectionData::clear_reflection_data() {
 	}
 	downsampled_radiance_octmap = RID();
 	downsampled_layer.mipmaps.clear();
+	if (downsampled_diffuse_octmap.is_valid()) {
+		RD::get_singleton()->free_rid(downsampled_diffuse_octmap);
+	}
+	downsampled_diffuse_octmap = RID();
+	downsampled_diffuse_layer.mipmaps.clear();
 	coefficient_buffer = RID();
 }
 
@@ -372,6 +377,90 @@ void SkyRD::ReflectionData::update_reflection_data(int p_size, int p_mipmaps, bo
 			mmh = MAX(1u, mmh >> 1);
 		}
 	}
+}
+
+void SkyRD::ReflectionData::ensure_diffuse_downsample(RD::DataFormat p_texture_format) {
+	if (downsampled_layer.mipmaps.is_empty()) {
+		return;
+	}
+	const Size2i base_size = downsampled_layer.mipmaps[0].size;
+	const uint32_t mip_count = downsampled_layer.mipmaps.size();
+	if (downsampled_diffuse_octmap.is_valid() && downsampled_diffuse_layer.mipmaps.size() == mip_count && downsampled_diffuse_layer.mipmaps[0].size == base_size) {
+		return;
+	}
+
+	if (downsampled_diffuse_octmap.is_valid()) {
+		RD::get_singleton()->free_rid(downsampled_diffuse_octmap);
+		downsampled_diffuse_octmap = RID();
+	}
+	downsampled_diffuse_layer.mipmaps.clear();
+
+	RD::TextureFormat tf;
+	tf.format = p_texture_format;
+	tf.width = base_size.width;
+	tf.height = base_size.height;
+	tf.mipmaps = mip_count;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+
+	downsampled_diffuse_octmap = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	ERR_FAIL_COND(!downsampled_diffuse_octmap.is_valid());
+	RD::get_singleton()->set_resource_name(downsampled_diffuse_octmap, "Downsampled Diffuse Sky Octmap");
+
+	uint32_t mmw = tf.width;
+	uint32_t mmh = tf.height;
+	downsampled_diffuse_layer.mipmaps.resize(mip_count);
+	for (uint32_t j = 0; j < mip_count; j++) {
+		ReflectionData::DownsampleLayer::Mipmap &mm = downsampled_diffuse_layer.mipmaps[j];
+		mm.size.width = mmw;
+		mm.size.height = mmh;
+		mm.view = RD::get_singleton()->texture_create_shared_from_slice(RD::TextureView(), downsampled_diffuse_octmap, 0, j);
+		RD::get_singleton()->set_resource_name(mm.view, "Downsampled Diffuse Sky Octmap Mip " + itos(j));
+		mmw = MAX(1u, mmw >> 1);
+		mmh = MAX(1u, mmh >> 1);
+	}
+}
+
+void SkyRD::ReflectionData::create_diffuse_ambient_layer(bool p_use_arrays, uint32_t p_sky_ggx_samples_quality) {
+	RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton();
+	ERR_FAIL_NULL_MSG(copy_effects, "Effects haven't been initialized");
+	if (!downsampled_diffuse_octmap.is_valid() || downsampled_diffuse_layer.mipmaps.is_empty()) {
+		return;
+	}
+
+	RD::get_singleton()->draw_command_begin_label("Filter Diffuse Sky Ambient Octmap");
+	for (uint32_t i = 1; i < downsampled_diffuse_layer.mipmaps.size(); i++) {
+		copy_effects->octmap_downsample(
+				downsampled_diffuse_layer.mipmaps[i - 1].view,
+				downsampled_diffuse_layer.mipmaps[i].view,
+				downsampled_diffuse_layer.mipmaps[i].size,
+				uv_border_size);
+	}
+
+	const uint32_t sample_count = MAX(p_sky_ggx_samples_quality, 32u);
+	if (p_use_arrays) {
+		const int last_layer = int(layers.size()) - 1;
+		if (last_layer > 0 && !layers[last_layer].mipmaps.is_empty()) {
+			copy_effects->octmap_roughness(
+					downsampled_diffuse_octmap,
+					layers[last_layer].mipmaps[0].view,
+					sample_count,
+					1.0f,
+					downsampled_diffuse_layer.mipmaps[0].size.x,
+					layers[last_layer].mipmaps[0].size.x,
+					uv_border_size);
+		}
+	} else if (!layers.is_empty() && layers[0].mipmaps.size() > 1) {
+		const int last_mip = int(layers[0].mipmaps.size()) - 1;
+		copy_effects->octmap_roughness(
+				downsampled_diffuse_octmap,
+				layers[0].mipmaps[last_mip].view,
+				sample_count,
+				1.0f,
+				downsampled_diffuse_layer.mipmaps[0].size.x,
+				layers[0].mipmaps[last_mip].size.x,
+				uv_border_size);
+	}
+	RD::get_singleton()->draw_command_end_label();
 }
 
 void SkyRD::ReflectionData::create_reflection_fast_filter(bool p_use_arrays) {
@@ -1444,38 +1533,89 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 		RD::get_singleton()->draw_command_end_label();
 
-		// Fast 1-fetch composite of the cached 256x256 cloud reflection map onto the sky radiance octmap
+		// Fast 1-fetch composite of the cached cloud reflection map onto the sky radiance octmap
 		// before mipmap/roughness filtering (~0.02 ms, zero raymarching).
+		// Separately builds a diffuse-ambient base (with sky_ambient_affect + HDR highlight compression)
+		// so clouds keep crisp bright reflections in water/metals without washing out blue-sky shadows.
 		bool octmap_has_storage = !RendererRD::CopyEffects::get_singleton()->get_raster_effects().has_flag(RendererRD::CopyEffects::RASTER_EFFECT_OCTMAP);
+		bool separate_diffuse = false;
 		if (octmap_has_storage && texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && VolumetricCloudsRD::get_singleton()) {
+			VolumetricCloudsRD *vc = VolumetricCloudsRD::get_singleton();
 			RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_env);
-			if (VolumetricCloudsRD::get_singleton()->is_cloud_active(cloud_rid) && sky->reflection.layers.size() > 0 && sky->reflection.layers[0].mipmaps.size() > 0) {
-				VolumetricCloudsRD::get_singleton()->composite_to_sky_octmap(
-						sky->reflection.layers[0].mipmaps[0].view,
-						sky->reflection.layers[0].mipmaps[0].size,
-						1.0f - sky->uv_border_size * 2.0f,
-						p_luminance_multiplier * p_brightness_multiplier,
-						cloud_rid);
+			if (vc->is_sky_cloud_active(cloud_rid) && sky->reflection.layers.size() > 0 && sky->reflection.layers[0].mipmaps.size() > 0) {
+				const float sky_refl_affect = vc->get_sky_reflection_affect(cloud_rid);
+				const float sky_amb_affect = vc->get_sky_ambient_affect(cloud_rid);
+				const float exposure_scale = p_luminance_multiplier * p_brightness_multiplier;
+				const float border_size_y = 1.0f - sky->uv_border_size * 2.0f;
+
+				if (max_processing_layer > 1 && (sky_refl_affect > 0.0005f || sky_amb_affect > 0.0005f)) {
+					sky->reflection.ensure_diffuse_downsample(texture_format);
+					if (sky->reflection.downsampled_diffuse_octmap.is_valid() && !sky->reflection.downsampled_diffuse_layer.mipmaps.is_empty()) {
+						RendererRD::CopyEffects::get_singleton()->octmap_downsample(
+								sky->reflection.radiance_base_octmap,
+								sky->reflection.downsampled_diffuse_layer.mipmaps[0].view,
+								sky->reflection.downsampled_diffuse_layer.mipmaps[0].size,
+								sky->uv_border_size);
+						if (sky_amb_affect > 0.0005f) {
+							vc->composite_to_sky_octmap(
+									sky->reflection.downsampled_diffuse_layer.mipmaps[0].view,
+									sky->reflection.downsampled_diffuse_layer.mipmaps[0].size,
+									border_size_y,
+									exposure_scale,
+									cloud_rid,
+									sky_amb_affect,
+									1.35f);
+						}
+						separate_diffuse = true;
+					}
+				}
+
+				if (sky_refl_affect > 0.0005f) {
+					vc->composite_to_sky_octmap(
+							sky->reflection.layers[0].mipmaps[0].view,
+							sky->reflection.layers[0].mipmaps[0].size,
+							border_size_y,
+							exposure_scale,
+							cloud_rid,
+							sky_refl_affect,
+							0.0f);
+				}
 			}
 		}
 
+		sky->has_separate_diffuse_layer = separate_diffuse;
+
 		if (sky_mode == RSE::SKY_MODE_REALTIME) {
 			sky->reflection.create_reflection_fast_filter(sky_use_octmap_array);
+			if (separate_diffuse) {
+				sky->reflection.create_diffuse_ambient_layer(sky_use_octmap_array, sky_ggx_samples_quality);
+			}
 			if (sky_use_octmap_array) {
 				sky->reflection.update_reflection_mipmaps(0, sky->reflection.layers.size());
 			}
 		} else {
 			if (update_single_frame) {
-				for (int i = 1; i < max_processing_layer; i++) {
+				const int specular_end = separate_diffuse ? (max_processing_layer - 1) : max_processing_layer;
+				for (int i = 1; i < specular_end; i++) {
 					sky->reflection.create_reflection_importance_sample(sky_use_octmap_array, i, sky_ggx_samples_quality);
+				}
+				if (separate_diffuse) {
+					sky->reflection.create_diffuse_ambient_layer(sky_use_octmap_array, sky_ggx_samples_quality);
 				}
 				if (sky_use_octmap_array) {
 					sky->reflection.update_reflection_mipmaps(0, sky->reflection.layers.size());
 				}
 			} else {
+				if (separate_diffuse) {
+					sky->reflection.create_diffuse_ambient_layer(sky_use_octmap_array, sky_ggx_samples_quality);
+				}
 				if (sky_use_octmap_array) {
-					// Multi-Frame so just update the first array level
+					// Multi-Frame so just update the first array level (plus diffuse layer when separated).
 					sky->reflection.update_reflection_mipmaps(0, 1);
+					if (separate_diffuse && sky->reflection.layers.size() > 1) {
+						const int diffuse_layer = int(sky->reflection.layers.size()) - 1;
+						sky->reflection.update_reflection_mipmaps(diffuse_layer, diffuse_layer + 1);
+					}
 				}
 			}
 			sky->processing_layer = 1;
@@ -1485,13 +1625,19 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 	} else {
 		if (sky_mode == RSE::SKY_MODE_INCREMENTAL && sky->processing_layer < max_processing_layer) {
-			sky->reflection.create_reflection_importance_sample(sky_use_octmap_array, sky->processing_layer, sky_ggx_samples_quality);
+			if (!sky->has_separate_diffuse_layer || sky->processing_layer < max_processing_layer - 1) {
+				sky->reflection.create_reflection_importance_sample(sky_use_octmap_array, sky->processing_layer, sky_ggx_samples_quality);
 
-			if (sky_use_octmap_array) {
-				sky->reflection.update_reflection_mipmaps(sky->processing_layer, sky->processing_layer + 1);
+				if (sky_use_octmap_array) {
+					sky->reflection.update_reflection_mipmaps(sky->processing_layer, sky->processing_layer + 1);
+				}
 			}
 
 			sky->processing_layer++;
+			if (sky->has_separate_diffuse_layer && sky->processing_layer == max_processing_layer - 1) {
+				// Diffuse layer was already filtered on frame 0; finish the incremental cycle cleanly.
+				sky->processing_layer = max_processing_layer;
+			}
 		}
 	}
 }
