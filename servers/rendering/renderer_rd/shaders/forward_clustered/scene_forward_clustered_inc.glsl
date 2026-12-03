@@ -361,7 +361,8 @@ struct ImplementationData {
 	vec4 cloud_shadow_light_dir_ceiling; // xyz = world light dir toward sun/moon, w = cloud_ceiling
 	vec4 cloud_vol_shadow_bounds; // xy = vol_center_xz, z = vol_inv_size (0 = disabled), w = vol_min_y
 	vec4 cloud_vol_shadow_light_dir_max_y; // xyz = world light dir toward sun/moon, w = vol_max_y
-	vec4 cloud_trans_params; // x = transparent occlusion active (1.0/0.0), yzw = reserved
+	vec4 cloud_trans_params; // x = transparent occlusion active (1.0/0.0), y = local volume shadow count for local lights, zw = reserved
+	vec4 local_vol_shadow_bounds_sphere; // xyz = world bounding sphere center of shadow-casting LocalVolume3Ds, w = radius
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -553,7 +554,7 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 		}
 	}
 
-	// 2. Ground-level CloudVolume3D dedicated 3D height-sliced shadow volume (hardware trilinear, zero upward projection).
+	// 2. Ground-level LocalVolume3D dedicated 3D height-sliced shadow volume (hardware trilinear, zero upward projection).
 	float vol_inv_size = implementation_data.cloud_vol_shadow_bounds.z;
 	if (vol_inv_size > 0.0 && dot(world_light_dir, implementation_data.cloud_vol_shadow_light_dir_max_y.xyz) >= 0.92) {
 		float vol_min_y = implementation_data.cloud_vol_shadow_bounds.w;
@@ -564,7 +565,7 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 			vec2 ref_xz = world_pos.xz + implementation_data.cloud_vol_shadow_light_dir_max_y.xz * t_ref;
 			vec2 vuv = (ref_xz - implementation_data.cloud_vol_shadow_bounds.xy) * vol_inv_size + 0.5;
 			if (all(greaterThanEqual(vuv, vec2(0.0))) && all(lessThanEqual(vuv, vec2(1.0)))) {
-				float y_span = max(vol_max_y - vol_min_y, 0.5);
+				float y_span = max(vol_max_y - vol_min_y, 1.0);
 				float vw = clamp((world_pos.y - vol_min_y) / y_span, 0.0, 1.0);
 				float s_vol = textureLod(sampler3D(cloud_vol_shadow_map, SAMPLER_LINEAR_CLAMP), vec3(vuv, vw), 0.0).r;
 				float inv_slices = 1.0 / max(float(textureSize(sampler3D(cloud_vol_shadow_map, SAMPLER_LINEAR_CLAMP), 0).z), 1.0);
@@ -575,6 +576,257 @@ float sample_cloud_shadow(vec3 world_pos, vec3 world_light_dir) {
 	}
 
 	return total_shadow;
+}
+
+#define CLUSTERED_LOCAL_VOL_SHADOWS_SUPPORTED
+
+struct LocalVolShadowGPU {
+	vec4 inv_xform_row0; // world-to-local row 0 (xyz = basis row 0, w = tx)
+	vec4 inv_xform_row1; // world-to-local row 1 (xyz = basis row 1, w = ty)
+	vec4 inv_xform_row2; // world-to-local row 2 (xyz = basis row 2, w = tz)
+	vec4 half_size_shape; // xyz = half_size, w = shape (0=BOX, 1=ELLIPSOID, 2=CYLINDER)
+	vec4 density_cov_fade_blend; // x = density, y = coverage, z = edge_fade, w = blend_mode (0=ADD, 1=SUBTRACT)
+	vec4 albedo_scale; // rgb = linear albedo, w = noise_scale
+	vec4 wind_detail_shadow; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
+	vec4 shadow_optical; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
+	vec4 emission_rgb_energy; // rgb = linear emission * energy, w = emission_energy
+	vec4 custom_params; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), y = receive_shadow (0/1), zw = reserved
+};
+
+layout(set = 1, binding = 49, std430) restrict readonly buffer LocalVolShadowBuffer {
+	LocalVolShadowGPU data[];
+}
+local_vol_shadows;
+
+layout(set = 1, binding = 50) uniform texture3D local_vol_shape_tex;
+layout(set = 1, binding = 51) uniform texture3D local_vol_custom_ad[8];
+
+vec3 lvs_to_local_pos(LocalVolShadowGPU v, vec3 p) {
+	return vec3(
+			dot(v.inv_xform_row0.xyz, p) + v.inv_xform_row0.w,
+			dot(v.inv_xform_row1.xyz, p) + v.inv_xform_row1.w,
+			dot(v.inv_xform_row2.xyz, p) + v.inv_xform_row2.w);
+}
+
+vec3 lvs_to_local_dir(LocalVolShadowGPU v, vec3 d) {
+	return vec3(
+			dot(v.inv_xform_row0.xyz, d),
+			dot(v.inv_xform_row1.xyz, d),
+			dot(v.inv_xform_row2.xyz, d));
+}
+
+bool lvs_intersect_box(vec3 local_ro, vec3 local_rd, vec3 half_size, out float t0, out float t1) {
+	vec3 inv_d = 1.0 / mix(local_rd, vec3(1e-6), lessThan(abs(local_rd), vec3(1e-6)));
+	vec3 t_a = (-half_size - local_ro) * inv_d;
+	vec3 t_b = (half_size - local_ro) * inv_d;
+	vec3 t_min = min(t_a, t_b);
+	vec3 t_max = max(t_a, t_b);
+	t0 = max(t_min.x, max(t_min.y, t_min.z));
+	t1 = min(t_max.x, min(t_max.y, t_max.z));
+	return t1 > t0;
+}
+
+float lvs_shape_weight(vec3 local_p, vec3 half_size, float shape, float edge_fade) {
+	vec3 q = local_p / max(half_size, vec3(0.05));
+	float inside;
+	if (shape < 0.5) {
+		vec3 d = 1.0 - abs(q);
+		inside = min(d.x, min(d.y, d.z));
+	} else if (shape < 1.5) {
+		inside = 1.0 - length(q);
+	} else {
+		inside = min(1.0 - length(q.xz), 1.0 - abs(q.y));
+	}
+	return smoothstep(0.0, max(edge_fade, 0.01), inside);
+}
+
+float lvs_remap(float v, float lo1, float hi1, float lo2, float hi2) {
+	return lo2 + (v - lo1) * (hi2 - lo2) / max(hi1 - lo1, 1e-6);
+}
+
+float lvs_sample_custom_d(int slot, vec3 uvw) {
+	switch (slot) {
+		case 0:
+			return textureLod(sampler3D(local_vol_custom_ad[0], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 1:
+			return textureLod(sampler3D(local_vol_custom_ad[1], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 2:
+			return textureLod(sampler3D(local_vol_custom_ad[2], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 3:
+			return textureLod(sampler3D(local_vol_custom_ad[3], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 4:
+			return textureLod(sampler3D(local_vol_custom_ad[4], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 5:
+			return textureLod(sampler3D(local_vol_custom_ad[5], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		case 6:
+			return textureLod(sampler3D(local_vol_custom_ad[6], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+		default:
+			return textureLod(sampler3D(local_vol_custom_ad[7], SAMPLER_LINEAR_CLAMP), uvw, 0.0).a;
+	}
+}
+
+float lvs_eval_volume_density_local(LocalVolShadowGPU v, vec3 world_pos, vec3 lp) {
+	float str = v.wind_detail_shadow.w;
+	if (str <= 0.001) {
+		return 0.0;
+	}
+	vec3 half_size = v.half_size_shape.xyz;
+	bool is_sub = (v.density_cov_fade_blend.w > 0.5);
+	float vol_dens = v.density_cov_fade_blend.x;
+	int mat_slot = int(round(v.custom_params.x));
+	if (mat_slot >= 0 && mat_slot < 8) {
+		vec3 uvw = clamp(lp / max(half_size * 2.0, vec3(0.1)) + 0.5, vec3(0.0), vec3(1.0));
+		float d = max(lvs_sample_custom_d(mat_slot, uvw), 0.0);
+		if (is_sub) {
+			return d * max(vol_dens, 0.05) * 4.0;
+		}
+		float vol_abs = max(v.shadow_optical.y, 0.05);
+		return d * max(vol_dens, 0.01) * vol_abs * str * 2.53;
+	}
+	float softness = clamp(v.shadow_optical.x, 0.0, 1.0);
+	float fade = mix(v.density_cov_fade_blend.z, max(v.density_cov_fade_blend.z, 0.65), softness);
+	float shape_w = lvs_shape_weight(lp, half_size, v.half_size_shape.w, fade);
+	if (shape_w <= 0.001) {
+		return 0.0;
+	}
+	if (is_sub) {
+		return shape_w * max(vol_dens, 0.05) * 4.0;
+	}
+	float cov = v.density_cov_fade_blend.y;
+	float n_scale = max(v.albedo_scale.w, 0.05);
+	vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
+	vec4 shape_s = textureLod(sampler3D(local_vol_shape_tex, SAMPLER_LINEAR_REPEAT), wpos / (24.0 * n_scale), 0.0);
+	float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
+	float base_c = lvs_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0) * shape_w;
+	float d = clamp(lvs_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+	float penumbra = mix(d, d * shape_w, softness);
+	float vol_abs = max(v.shadow_optical.y, 0.05);
+	return penumbra * vol_dens * vol_abs * str * 2.53;
+}
+
+float lvs_eval_volume_density(LocalVolShadowGPU v, vec3 world_pos) {
+	vec3 lp = lvs_to_local_pos(v, world_pos);
+	if (any(greaterThan(abs(lp), v.half_size_shape.xyz))) {
+		return 0.0;
+	}
+	return lvs_eval_volume_density_local(v, world_pos, lp);
+}
+
+float sample_local_volume_shadow(vec3 world_pos, vec3 light_world_pos, float step_jitter) {
+	int vol_count = min(int(implementation_data.cloud_trans_params.y + 0.5), 32);
+	if (vol_count <= 0) {
+		return 1.0;
+	}
+	vec3 seg = light_world_pos - world_pos;
+	float seg_len = length(seg);
+	if (seg_len <= 0.01) {
+		return 1.0;
+	}
+	vec3 rd = seg / seg_len;
+	// Fast segment-vs-merged-bounding-sphere early-out before touching the SSBO.
+	vec4 bsphere = implementation_data.local_vol_shadow_bounds_sphere;
+	if (bsphere.w > 0.0) {
+		vec3 to_center = bsphere.xyz - world_pos;
+		float proj = clamp(dot(to_center, rd), 0.0, seg_len);
+		vec3 closest = to_center - rd * proj;
+		if (dot(closest, closest) > bsphere.w * bsphere.w) {
+			return 1.0;
+		}
+	}
+	float t_hi_limit = seg_len - 0.005;
+
+	uint hit_mask = 0u;
+	uint sub_mask = 0u;
+	float t_min = t_hi_limit;
+	float t_max = 0.005;
+
+	for (int i = 0; i < vol_count; i++) {
+		LocalVolShadowGPU v = local_vol_shadows.data[i];
+		if (v.wind_detail_shadow.w <= 0.001) {
+			continue;
+		}
+		vec3 lro = lvs_to_local_pos(v, world_pos);
+		vec3 lrd = lvs_to_local_dir(v, rd);
+		float t0, t1;
+		if (!lvs_intersect_box(lro, lrd, v.half_size_shape.xyz, t0, t1)) {
+			continue;
+		}
+		t0 = max(t0, 0.005);
+		t1 = min(t1, t_hi_limit);
+		if (t1 <= t0 + 0.001) {
+			continue;
+		}
+		if (v.density_cov_fade_blend.w > 0.5) {
+			sub_mask |= (1u << uint(i));
+		} else {
+			hit_mask |= (1u << uint(i));
+			t_min = min(t_min, t0);
+			t_max = max(t_max, t1);
+		}
+	}
+
+	if (hit_mask == 0u || t_max <= t_min + 0.001) {
+		return 1.0;
+	}
+
+	float od = 0.0;
+	if (sub_mask == 0u) {
+		uint hm = hit_mask;
+		while (hm != 0u) {
+			int idx = findLSB(hm);
+			hm &= hm - 1u;
+			LocalVolShadowGPU v = local_vol_shadows.data[idx];
+			vec3 lro = lvs_to_local_pos(v, world_pos);
+			vec3 lrd = lvs_to_local_dir(v, rd);
+			float t0, t1;
+			if (!lvs_intersect_box(lro, lrd, v.half_size_shape.xyz, t0, t1)) {
+				continue;
+			}
+			t0 = max(t0, 0.005);
+			t1 = min(t1, t_hi_limit);
+			float span = t1 - t0;
+			if (span <= 0.001) {
+				continue;
+			}
+			int steps = clamp(int(ceil(span * 1.25)), 8, 12);
+			float ds = span / float(steps);
+			for (int s = 0; s < steps; s++) {
+				float t = t0 + (float(s) + step_jitter) * ds;
+				od += lvs_eval_volume_density_local(v, world_pos + rd * t, lro + lrd * t) * ds;
+				if (od > 5.5) {
+					return exp(-od);
+				}
+			}
+		}
+	} else {
+		float span = t_max - t_min;
+		int steps = clamp(int(ceil(span * 1.5)), 10, 14);
+		float ds = span / float(steps);
+		for (int s = 0; s < steps; s++) {
+			float t = t_min + (float(s) + step_jitter) * ds;
+			vec3 p = world_pos + rd * t;
+			float add_d = 0.0;
+			float sub_d = 0.0;
+			uint hm = hit_mask;
+			while (hm != 0u) {
+				int idx = findLSB(hm);
+				hm &= hm - 1u;
+				add_d += lvs_eval_volume_density(local_vol_shadows.data[idx], p);
+			}
+			uint sm = sub_mask;
+			while (sm != 0u) {
+				int idx = findLSB(sm);
+				sm &= sm - 1u;
+				sub_d += lvs_eval_volume_density(local_vol_shadows.data[idx], p);
+			}
+			od += max(add_d - sub_d, 0.0) * ds;
+			if (od > 5.5) {
+				break;
+			}
+		}
+	}
+
+	return exp(-od);
 }
 
 #endif

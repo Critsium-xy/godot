@@ -228,7 +228,8 @@ void main() {
 		view_far.xyz /= view_far.w;
 		cloud_view_z = cloud_dist * abs(normalize(view_far.xyz).z);
 	}
-	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, full_is_sky);
+	bool is_sky_cloud = full_is_sky && (vc.volumetric_fog_enabled < 0.5 || cloud_view_z * vc.volumetric_fog_inv_length >= 1.0);
+	scene.rgb = vc_composite_with_vfog(scene.rgb, cloud, uv, cloud_view_z, is_sky_cloud);
 	imageStore(scene_color_io, px, scene);
 #endif
 }

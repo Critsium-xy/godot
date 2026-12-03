@@ -54,41 +54,29 @@ layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
 layout(set = 0, binding = 22) uniform sampler area_light_sampler;
 
 vec4 vc_sample_custom_ad(int slot, vec3 uvw) {
-	if (slot == 0) {
-		return textureLod(custom_vol_albedo_density[0], uvw, 0.0);
-	} else if (slot == 1) {
-		return textureLod(custom_vol_albedo_density[1], uvw, 0.0);
-	} else if (slot == 2) {
-		return textureLod(custom_vol_albedo_density[2], uvw, 0.0);
-	} else if (slot == 3) {
-		return textureLod(custom_vol_albedo_density[3], uvw, 0.0);
-	} else if (slot == 4) {
-		return textureLod(custom_vol_albedo_density[4], uvw, 0.0);
-	} else if (slot == 5) {
-		return textureLod(custom_vol_albedo_density[5], uvw, 0.0);
-	} else if (slot == 6) {
-		return textureLod(custom_vol_albedo_density[6], uvw, 0.0);
+	switch (slot) {
+		case 0: return textureLod(custom_vol_albedo_density[0], uvw, 0.0);
+		case 1: return textureLod(custom_vol_albedo_density[1], uvw, 0.0);
+		case 2: return textureLod(custom_vol_albedo_density[2], uvw, 0.0);
+		case 3: return textureLod(custom_vol_albedo_density[3], uvw, 0.0);
+		case 4: return textureLod(custom_vol_albedo_density[4], uvw, 0.0);
+		case 5: return textureLod(custom_vol_albedo_density[5], uvw, 0.0);
+		case 6: return textureLod(custom_vol_albedo_density[6], uvw, 0.0);
+		default: return textureLod(custom_vol_albedo_density[7], uvw, 0.0);
 	}
-	return textureLod(custom_vol_albedo_density[7], uvw, 0.0);
 }
 
 vec3 vc_sample_custom_em(int slot, vec3 uvw) {
-	if (slot == 0) {
-		return textureLod(custom_vol_emission[0], uvw, 0.0).rgb;
-	} else if (slot == 1) {
-		return textureLod(custom_vol_emission[1], uvw, 0.0).rgb;
-	} else if (slot == 2) {
-		return textureLod(custom_vol_emission[2], uvw, 0.0).rgb;
-	} else if (slot == 3) {
-		return textureLod(custom_vol_emission[3], uvw, 0.0).rgb;
-	} else if (slot == 4) {
-		return textureLod(custom_vol_emission[4], uvw, 0.0).rgb;
-	} else if (slot == 5) {
-		return textureLod(custom_vol_emission[5], uvw, 0.0).rgb;
-	} else if (slot == 6) {
-		return textureLod(custom_vol_emission[6], uvw, 0.0).rgb;
+	switch (slot) {
+		case 0: return textureLod(custom_vol_emission[0], uvw, 0.0).rgb;
+		case 1: return textureLod(custom_vol_emission[1], uvw, 0.0).rgb;
+		case 2: return textureLod(custom_vol_emission[2], uvw, 0.0).rgb;
+		case 3: return textureLod(custom_vol_emission[3], uvw, 0.0).rgb;
+		case 4: return textureLod(custom_vol_emission[4], uvw, 0.0).rgb;
+		case 5: return textureLod(custom_vol_emission[5], uvw, 0.0).rgb;
+		case 6: return textureLod(custom_vol_emission[6], uvw, 0.0).rgb;
+		default: return textureLod(custom_vol_emission[7], uvw, 0.0).rgb;
 	}
-	return textureLod(custom_vol_emission[7], uvw, 0.0).rgb;
 }
 
 struct VolSample {
@@ -121,7 +109,6 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		float blend_mode = v.density_cov_fade_blend.w;
 		int mat_slot = int(round(v.custom_params.x));
 		if (mat_slot >= 0 && mat_slot < 8) {
-			// Baked FogMaterial / shader_type fog local 3D field.
 			vec3 uvw = clamp(lp / max(half_size * 2.0, vec3(0.1)) + 0.5, vec3(0.0), vec3(1.0));
 			vec4 ad = vc_sample_custom_ad(mat_slot, uvw);
 			float d = max(ad.a, 0.0);
@@ -166,36 +153,25 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		if (shape_w <= 0.001) {
 			continue;
 		}
-
 		if (blend_mode > 0.5) {
-			// SUBTRACT: carve smooth hole in overlapping volumes.
 			sub_dens += shape_w * max(vol_dens, 0.05) * 4.0;
 			continue;
 		}
 
-		float cov = v.density_cov_fade_blend.y;
-		float n_scale = max(v.albedo_scale.w, 0.05);
-		vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
-		vec3 shape_uv = wpos / (24.0 * n_scale);
-		vec4 shape_s = textureLod(shape_tex, shape_uv, 0.0);
-		float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
-		float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0);
-		base_c *= shape_w;
-
-		float d = clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+		float d = vc_vol_procedural_base_density(world_pos, shape_w, v, shape_tex);
 		if (d <= 0.001) {
 			continue;
 		}
 
 		float det_ero = v.wind_detail_shadow.z;
 		if (high_detail && det_ero > 0.001) {
-			vec3 det_uv = wpos / (7.5 * n_scale);
-			vec3 det_s = textureLod(detail_tex, det_uv, 0.0).rgb;
+			float n_scale = max(v.albedo_scale.w, 0.05);
+			vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
+			vec3 det_s = textureLod(detail_tex, wpos / (7.5 * n_scale), 0.0).rgb;
 			float det_fbm = det_s.r * 0.625 + det_s.g * 0.25 + det_s.b * 0.125;
 			float erosion = (1.0 - det_fbm) * det_ero * mix(0.28, 0.82, 1.0 - d);
 			d = clamp(vc_remap(d, erosion, 1.0, 0.0, 1.0), 0.0, 1.0);
 		}
-		// Crisp cumulus billow shaping so local volumes look like sculpted clouds/smoke instead of soft mist.
 		d = smoothstep(0.0, 0.55, d);
 
 		float contrib = d * vol_dens * 4.5;
@@ -341,6 +317,51 @@ float vc_sample_directional_shadow(vec3 view_pos, int dl_idx) {
 	return mix(1.0 - directional_lights.data[dl_idx].shadow_opacity, 1.0, shadow);
 }
 
+vec3 vc_eval_dir_geo_shadow(vec3 pos, vec3 view_pos, vec3 light_dir, int dl_idx, float recv_shadow) {
+	if (dl_idx < 0 || recv_shadow <= 0.001) {
+		return vec3(1.0);
+	}
+	vec3 s_vis = vec3(1.0);
+#ifdef ENABLE_RT_SHADOWS
+	if (directional_lights.data[dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
+		bool rt_allow_colored = bool(vc.rt_shadow_flags & 1u);
+		uint rt_max_bounces = max((vc.rt_shadow_flags >> 8u) & 0xFFu, 1u);
+		float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[dl_idx].shadow_opacity, directional_lights.data[dl_idx].rt_shadow_index);
+		vec3 rt_vis = vc_trace_rt_shadow(pos, light_dir, 1e6, rt_allow_colored, rt_max_bounces);
+		s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
+	} else
+#endif
+	if (directional_lights.data[dl_idx].shadow_opacity > 0.001) {
+		s_vis = vec3(vc_sample_directional_shadow(view_pos, dl_idx));
+	}
+	return mix(vec3(1.0), s_vis, recv_shadow);
+}
+
+// Shared local light self-shadowing + phase + optional HWRT shadow helper for Omni / Spot / Area lights.
+vec3 vc_eval_local_light_scatter(vec3 pos, vec3 rd, vec3 to_l_world, vec3 l_dir_world, float d_raw, float att, vec3 light_color, float anisotropy, vec3 geo_shadow) {
+	float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
+	float p_od = mid_d * d_raw * 0.63;
+	float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
+	float p_phase = mix(VC_INV_4PI, vc_hg_phase(dot(rd, l_dir_world), anisotropy), 0.65);
+	return max(light_color, vec3(0.0)) * geo_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+}
+
+float vc_sample_dual_paraboloid_shadow(vec3 view_pos, mat4 shadow_mat, vec4 uv_rect, vec2 flip_offset, bool use_flip, float shadow_bias, float inv_range, float shadow_opacity) {
+	vec3 local_vert = (shadow_mat * vec4(view_pos, 1.0)).xyz;
+	float shadow_len = length(local_vert);
+	vec3 shadow_sample = local_vert / max(shadow_len, 1e-6);
+	if (use_flip && shadow_sample.z >= 0.0) {
+		uv_rect.xy += flip_offset;
+	}
+	shadow_sample.z = 1.0 + abs(shadow_sample.z);
+	vec3 spos = vec3(shadow_sample.xy / shadow_sample.z, shadow_len - shadow_bias);
+	spos.z = 1.0 - spos.z * inv_range;
+	spos.xy = uv_rect.xy + clamp(spos.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0)) * uv_rect.zw;
+	float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
+	float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_range, 1e-5) * 10.0);
+	return mix(1.0 - shadow_opacity, 1.0, s);
+}
+
 vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, out float out_vol_dist) {
 	out_vol_dist = scene_dist;
 	int count = min(vc.cloud_volume_count, 32);
@@ -354,7 +375,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
 		if (v.density_cov_fade_blend.w > 0.5) {
-			continue; // Skip SUBTRACT volumes for bounding span
+			continue;
 		}
 		vec3 lro = vc_vol_to_local_pos(v, ro);
 		vec3 lrd = vc_vol_to_local_dir(v, rd);
@@ -376,7 +397,6 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
-	// Insertion-sort spans by t0 and merge overlapping intervals.
 	for (int i = 1; i < span_count; ++i) {
 		vec2 key = spans[i];
 		int j = i - 1;
@@ -407,16 +427,19 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float ds = total_len / float(total_steps);
 	float light_ds_base = clamp(total_len * 0.055, 0.5, 25.0);
 
-	// Primary sun/moon light with atmospheric transmittance tint.
+	// Independent LocalVolume3D optical defaults (decoupled from sky VolumetricCloud parameters).
+	const float LV_BACK_ANISO = -0.25;
+	const float LV_POWDER_STR = 0.65;
+	const float LV_SILVER_STR = 0.55;
+	const int LV_OCTAVES = 3;
+
 	vec3 sun_dir = vc.sun_direction;
 	vec3 sun_col = vc.sun_color * vc.sun_energy;
 	if (vc.transmittance_lut_active > 0.5) {
 		sun_col *= vc_sample_transmittance(transmittance_lut, max(ro.y, 10.0), sun_dir.y);
 	}
-	float sun_elev = smoothstep(-0.04, 0.08, sun_dir.y);
-	sun_col *= sun_elev;
+	sun_col *= smoothstep(-0.04, 0.08, sun_dir.y);
 
-	// Optional secondary directional light (e.g., Moon).
 	vec3 sec_dir = vc.secondary_light_dir;
 	vec3 sec_col = vc.secondary_light_color * vc.secondary_light_energy;
 	bool has_sec_light = vc.secondary_light_energy > 0.001 && sec_dir.y > -0.04;
@@ -426,9 +449,9 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		}
 		sec_col *= smoothstep(-0.04, 0.08, sec_dir.y);
 	}
-	float sec_phase = has_sec_light ? vc_dual_lobe_phase(dot(rd, sec_dir)) : 0.0;
+	float sec_cos = has_sec_light ? dot(rd, sec_dir) : 0.0;
+	float sec_phase = has_sec_light ? mix(vc_hg_phase(sec_cos, 0.55), vc_hg_phase(sec_cos, LV_BACK_ANISO), 0.28) : 0.0;
 
-	// Sky ambient irradiance.
 	vec3 sky_amb = vc.ambient_color;
 	if (vc.sky_lut_active > 0.5) {
 		vec3 sky_up = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0));
@@ -437,11 +460,8 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	}
 
 	float cos_theta = dot(rd, sun_dir);
-	float phase = vc_dual_lobe_phase(cos_theta);
-	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * vc.silver_lining_intensity * 0.65;
-	int octaves = clamp(vc.multi_scatter_octaves, 1, 4);
+	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * LV_SILVER_STR * 0.65;
 
-	// Match primary/secondary directional lights to Godot's PSSM / RT DirectionalLights buffer once per pixel.
 	int primary_dl_idx = -1;
 	int secondary_dl_idx = -1;
 	if (vc.directional_light_count > 0u) {
@@ -473,7 +493,6 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		if (transmittance < 0.015) {
 			break;
 		}
-		// Map uniform active-length coordinate onto the merged disjoint volume spans.
 		float u_dist = (float(s) + jitter) * ds;
 		float t = spans[merged_count - 1].y;
 		float rem = u_dist;
@@ -492,10 +511,10 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			continue;
 		}
 
-		float local_abs = vc.light_absorption * vs.absorption;
-		float local_phase = mix(vc_hg_phase(cos_theta, vs.anisotropy), vc_hg_phase(cos_theta, vc.back_anisotropy), 0.25);
+		// Per-volume absorption (scaled by 1.15 baseline to preserve default optical thickness independently of sky clouds).
+		float local_abs = vs.absorption * 1.15;
+		float local_phase = mix(vc_hg_phase(cos_theta, vs.anisotropy), vc_hg_phase(cos_theta, LV_BACK_ANISO), 0.25);
 
-		// 4-step lightweight self-shadow march along sun_dir (weighted by per-volume absorption).
 		float od_light = 0.0;
 		float lt = light_ds_base * 0.5;
 		float lstep = light_ds_base;
@@ -505,66 +524,35 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			lt += lstep;
 			lstep *= 1.65;
 		}
+		od_light *= 1.15;
 
-		// Multi-scattering Beer-Lambert + Beer-Powder.
 		float ms_scatter = 0.0;
 		float a_att = 1.0;
 		float b_att = 1.0;
 		float c_att = 1.0;
-		for (int o = 0; o < octaves; ++o) {
-			float b_beer = exp(-od_light * vc.light_absorption * b_att);
-			float p_o = mix(vc_hg_phase(cos_theta * c_att, vs.anisotropy), vc_hg_phase(cos_theta * c_att, vc.back_anisotropy), 0.25);
-			float p_term = mix(p_o, local_phase + silver_peak, (o == 0) ? 1.0 : 0.0);
+		for (int o = 0; o < LV_OCTAVES; ++o) {
+			float b_beer = exp(-od_light * b_att);
+			float p_o = mix(vc_hg_phase(cos_theta * c_att, vs.anisotropy), vc_hg_phase(cos_theta * c_att, LV_BACK_ANISO), 0.25);
+			float p_term = (o == 0) ? (local_phase + silver_peak) : p_o;
 			ms_scatter += a_att * b_beer * p_term;
 			a_att *= 0.55;
 			b_att *= 0.48;
 			c_att *= 0.65;
 		}
-		float powder = 1.0 - exp(-od_light * 2.0 * vc.light_absorption);
-		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), vc.powder_strength);
+		float powder = 1.0 - exp(-od_light * 2.0);
+		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), LV_POWDER_STR);
 
 		vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
 		bool can_recv_shadow = vs.receive_shadow > 0.001 && bool(vc.local_light_counts.w & 2u);
 		bool has_shadow_atlas = bool(vc.local_light_counts.w & 1u);
 
-		vec3 sun_geo_shadow = vec3(1.0);
-		vec3 sec_geo_shadow = vec3(1.0);
-		if (vs.receive_shadow > 0.001 && (primary_dl_idx >= 0 || secondary_dl_idx >= 0)) {
-			if (primary_dl_idx >= 0) {
-				vec3 s_vis = vec3(1.0);
-#ifdef ENABLE_RT_SHADOWS
-				if (directional_lights.data[primary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
-					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[primary_dl_idx].shadow_opacity, directional_lights.data[primary_dl_idx].rt_shadow_index);
-					vec3 rt_vis = vc_trace_rt_shadow(pos, sun_dir, 1e6, rt_allow_colored, rt_max_bounces);
-					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
-				} else
-#endif
-				if (directional_lights.data[primary_dl_idx].shadow_opacity > 0.001) {
-					s_vis = vec3(vc_sample_directional_shadow(view_pos, primary_dl_idx));
-				}
-				sun_geo_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
-			}
-			if (secondary_dl_idx >= 0) {
-				vec3 s_vis = vec3(1.0);
-#ifdef ENABLE_RT_SHADOWS
-				if (directional_lights.data[secondary_dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
-					float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[secondary_dl_idx].shadow_opacity, directional_lights.data[secondary_dl_idx].rt_shadow_index);
-					vec3 rt_vis = vc_trace_rt_shadow(pos, sec_dir, 1e6, rt_allow_colored, rt_max_bounces);
-					s_vis = mix(vec3(1.0 - dl_op), vec3(1.0), rt_vis);
-				} else
-#endif
-				if (directional_lights.data[secondary_dl_idx].shadow_opacity > 0.001) {
-					s_vis = vec3(vc_sample_directional_shadow(view_pos, secondary_dl_idx));
-				}
-				sec_geo_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
-			}
-		}
-
+		vec3 sun_geo_shadow = vc_eval_dir_geo_shadow(pos, view_pos, sun_dir, primary_dl_idx, vs.receive_shadow);
 		vec3 direct_lit = sun_col * sun_geo_shadow * (ms_scatter * powder_mix * 2.4);
 
 		if (has_sec_light) {
-			float sec_od = vc_sample_cloud_volumes_density_only(pos + sec_dir * light_ds_base) * light_ds_base * 2.5;
-			float sec_trans = exp(-sec_od * vc.light_absorption) * 0.65 + exp(-sec_od * vc.light_absorption * 0.35) * 0.35;
+			vec3 sec_geo_shadow = vc_eval_dir_geo_shadow(pos, view_pos, sec_dir, secondary_dl_idx, vs.receive_shadow);
+			float sec_od = vc_sample_cloud_volumes_density_only(pos + sec_dir * light_ds_base) * light_ds_base * 2.875;
+			float sec_trans = exp(-sec_od) * 0.65 + exp(-sec_od * 0.35) * 0.35;
 			direct_lit += sec_col * sec_geo_shadow * (sec_trans * sec_phase * 2.0);
 		}
 
@@ -579,12 +567,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 				float att = vc_omni_attenuation(d, inv_r, omni_lights.data[lidx].attenuation);
 				if (att > 1e-4) {
 					vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
-					float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
-					float p_od = mid_d * d * vc.light_absorption * 0.55;
-					float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
-					float p_cos = dot(rd, to_l_world / d);
-					float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
-
+					vec3 l_dir_w = to_l_world / d;
 					vec3 l_shadow = vec3(1.0);
 					if (can_recv_shadow) {
 						float l_op = vc_get_dir_shadow_opacity(omni_lights.data[lidx].shadow_opacity, omni_lights.data[lidx].rt_shadow_index);
@@ -592,31 +575,17 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
 							if (omni_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
-								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, l_dir_w, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
 							} else
 #endif
 							if (has_shadow_atlas && omni_lights.data[lidx].shadow_opacity > 0.001) {
-								vec4 uv_rect = omni_lights.data[lidx].atlas_rect;
-								vec2 flip_offset = omni_lights.data[lidx].direction.xy;
-								vec3 local_vert = (omni_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0)).xyz;
-								float shadow_len = length(local_vert);
-								vec3 shadow_sample = local_vert / max(shadow_len, 1e-6);
-								if (shadow_sample.z >= 0.0) {
-									uv_rect.xy += flip_offset;
-								}
-								shadow_sample.z = 1.0 + abs(shadow_sample.z);
-								vec3 spos = vec3(shadow_sample.xy / shadow_sample.z, shadow_len - omni_lights.data[lidx].shadow_bias);
-								spos.z = 1.0 - spos.z * inv_r;
-								spos.xy = uv_rect.xy + (spos.xy * 0.5 + 0.5) * uv_rect.zw;
-								float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
-								float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_r, 1e-5) * 10.0);
-								s_vis = vec3(mix(1.0 - omni_lights.data[lidx].shadow_opacity, 1.0, s));
+								s_vis = vec3(vc_sample_dual_paraboloid_shadow(view_pos, omni_lights.data[lidx].shadow_matrix, omni_lights.data[lidx].atlas_rect, omni_lights.data[lidx].direction.xy, true, omni_lights.data[lidx].shadow_bias, inv_r, omni_lights.data[lidx].shadow_opacity));
 							}
 							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 						}
 					}
-					direct_lit += max(omni_lights.data[lidx].color, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+					direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d, att, omni_lights.data[lidx].color, vs.anisotropy, l_shadow);
 				}
 			}
 		}
@@ -630,19 +599,13 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			float inv_r = spot_lights.data[lidx].inv_radius;
 			if (d * inv_r < 1.0 && d > 1e-4) {
 				float att = vc_omni_attenuation(d, inv_r, spot_lights.data[lidx].attenuation);
-				vec3 spot_dir = spot_lights.data[lidx].direction;
 				float cone_angle = spot_lights.data[lidx].cone_angle;
-				float scos = max(dot(-light_rel / d, spot_dir), cone_angle);
+				float scos = max(dot(-light_rel / d, spot_lights.data[lidx].direction), cone_angle);
 				float spot_rim = max(0.0001, (1.0 - scos) / max(1.0 - cone_angle, 1e-5));
 				att *= 1.0 - pow(spot_rim, spot_lights.data[lidx].cone_attenuation);
 				if (att > 1e-4) {
 					vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
-					float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
-					float p_od = mid_d * d * vc.light_absorption * 0.55;
-					float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
-					float p_cos = dot(rd, to_l_world / d);
-					float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
-
+					vec3 l_dir_w = to_l_world / d;
 					vec3 l_shadow = vec3(1.0);
 					if (can_recv_shadow) {
 						float l_op = vc_get_dir_shadow_opacity(spot_lights.data[lidx].shadow_opacity, spot_lights.data[lidx].rt_shadow_index);
@@ -650,7 +613,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
 							if (spot_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
-								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
+								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, l_dir_w, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
 							} else
 #endif
@@ -670,12 +633,12 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 						}
 					}
-					direct_lit += max(spot_lights.data[lidx].color, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+					direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d, att, spot_lights.data[lidx].color, vs.anisotropy, l_shadow);
 				}
 			}
 		}
 
-		// Local AreaLight3D illumination (LTC polygon + area texture) + Shadow Atlas (Dual-Paraboloid) / HWRT RT shadows.
+		// Local AreaLight3D illumination (LTC polygon + area texture) + Shadow Atlas / HWRT RT shadows.
 		uint a_count = min(vc.local_light_counts.z, 8u);
 		for (uint ai = 0u; ai < a_count; ++ai) {
 			uint lidx = vc.local_area_indices[ai >> 2u][ai & 3u];
@@ -701,11 +664,11 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 					float att = vc_omni_attenuation(d, area_lights.data[lidx].inv_radius, area_lights.data[lidx].attenuation - 1.0);
 					vec3 h_w = area_width * 0.5;
 					vec3 h_h = area_height * 0.5;
-					vec3 light_points[4];
-					light_points[0] = light_center - h_w - h_h - view_pos;
-					light_points[1] = light_center + h_w - h_h - view_pos;
-					light_points[2] = light_center + h_w + h_h - view_pos;
-					light_points[3] = light_center - h_w + h_h - view_pos;
+					vec3 light_points[4] = vec3[](
+							light_center - h_w - h_h - view_pos,
+							light_center + h_w - h_h - view_pos,
+							light_center + h_w + h_h - view_pos,
+							light_center - h_w + h_h - view_pos);
 					float cutoff = smoothstep(0.0, 0.1, dot(area_dir, l_to_v));
 					float ltc_diff = 0.0;
 					vec3 tex_col = vec3(1.0);
@@ -713,12 +676,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 					att *= ltc_diff * cutoff;
 					if (att > 1e-4) {
 						vec3 to_l_world = mat3(vc.cam_transform) * light_rel;
-						float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
-						float p_od = mid_d * d_raw * vc.light_absorption * 0.55;
-						float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
-						float p_cos = dot(rd, mat3(vc.cam_transform) * light_vec);
-						float p_phase = mix(VC_INV_4PI, vc_hg_phase(p_cos, vs.anisotropy), 0.65);
-
+						vec3 l_dir_w = mat3(vc.cam_transform) * light_vec;
 						vec3 l_shadow = vec3(1.0);
 						if (can_recv_shadow) {
 							float l_op = vc_get_dir_shadow_opacity(area_lights.data[lidx].shadow_opacity, area_lights.data[lidx].rt_shadow_index);
@@ -731,36 +689,25 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 								} else
 #endif
 								if (has_shadow_atlas && area_lights.data[lidx].shadow_opacity > 0.001) {
-									vec4 uv_rect = area_lights.data[lidx].atlas_rect;
-									vec3 local_vert = (area_lights.data[lidx].shadow_matrix * vec4(view_pos, 1.0)).xyz;
-									float shadow_len = length(local_vert);
-									vec3 shadow_sample = local_vert / max(shadow_len, 1e-6);
-									shadow_sample.z = 1.0 + abs(shadow_sample.z);
-									vec3 spos = vec3(shadow_sample.xy / shadow_sample.z, shadow_len - area_lights.data[lidx].shadow_bias);
-									spos.z = 1.0 - spos.z * inv_center_range;
-									spos.xy = uv_rect.xy + (spos.xy * 0.5 + 0.5) * uv_rect.zw;
-									float sdepth = textureLod(shadow_atlas, spos.xy, 0.0).r;
-									float s = exp(min(0.0, (spos.z - sdepth)) / max(inv_center_range, 1e-5) * 10.0);
-									s_vis = vec3(mix(1.0 - area_lights.data[lidx].shadow_opacity, 1.0, s));
+									s_vis = vec3(vc_sample_dual_paraboloid_shadow(view_pos, area_lights.data[lidx].shadow_matrix, area_lights.data[lidx].atlas_rect, vec2(0.0), false, area_lights.data[lidx].shadow_bias, inv_center_range, area_lights.data[lidx].shadow_opacity));
 								}
 								l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 							}
 						}
-						direct_lit += max(area_lights.data[lidx].color * tex_col, vec3(0.0)) * l_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+						direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d_raw, att, area_lights.data[lidx].color * tex_col, vs.anisotropy, l_shadow);
 					}
 				}
 			}
 		}
 
 		float sun_shadow_luma = max(sun_geo_shadow.r, max(sun_geo_shadow.g, sun_geo_shadow.b));
-		float amb_ao = mix(1.0, exp(-od_light * 0.35), 0.6) * mix(0.75, 1.0, sun_shadow_luma);
+		float amb_ao = mix(1.0, exp(-od_light * 0.30), 0.6) * mix(0.75, 1.0, sun_shadow_luma);
 		float sigma_t = dens * local_abs;
 		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
 
 		float step_T = exp(-sigma_t * ds);
-		vec3 step_int = (scatter_col - scatter_col * step_T) / max(sigma_t, 1e-5);
 		float w = transmittance * (1.0 - step_T);
-		accum += transmittance * step_int * sigma_t;
+		accum += scatter_col * w;
 		dist_sum += t * w;
 		weight_sum += w;
 		transmittance *= step_T;
@@ -769,7 +716,6 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	if (weight_sum > 1e-4) {
 		out_vol_dist = dist_sum / weight_sum;
 	}
-	// Remap the early-out floor (0.015) cleanly to 0.0 so optically thick volumes fully occlude bright HDR specular behind them.
 	transmittance = clamp((transmittance - 0.015) / 0.985, 0.0, 1.0);
 	return vec4(accum, transmittance);
 }
@@ -787,14 +733,11 @@ void main() {
 	vec2 uv = (vec2(px) + 0.5) / vec2(vc.render_size);
 	vec2 ndc = uv * 2.0 - 1.0;
 
-	// Reconstruct world-space ray direction.
 	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
 	view_far.xyz /= view_far.w;
 	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
 
-	// Read conservative furthest linear scene distance precomputed by volumetric_cloud_prepass.
 	float scene_dist = texelFetch(depth_tex, px, 0).r;
-
 	float jitter = vc_temporal_jitter(px, vc.frame_index);
 	float cloud_dist = scene_dist;
 	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
@@ -811,7 +754,6 @@ void main() {
 	if (vc.cloud_volume_count > 0) {
 		float vol_dist = scene_dist;
 		vec4 vol_cloud = vc_march_cloud_volumes(vc.cam_pos, rd, scene_dist, jitter, vol_dist);
-		// Composite near-field CloudVolume3D in front of far-field sky clouds.
 		cloud.rgb = vol_cloud.rgb + cloud.rgb * vol_cloud.a;
 		cloud.a *= vol_cloud.a;
 		if (vol_cloud.a < 0.995) {

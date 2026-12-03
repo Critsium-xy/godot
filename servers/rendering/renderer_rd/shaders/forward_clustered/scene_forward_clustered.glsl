@@ -2837,18 +2837,9 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 dir_light_color = directional_lights.data[i].color * directional_lights.data[i].energy;
 #ifndef SHADOWS_DISABLED
 			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SHADOWS) && directional_lights.data[i].rt_shadow_index < 0x80000000u && directional_lights.data[i].shadow_opacity > 0.001) {
-#ifdef USE_MULTIVIEW
-				float rt_layer = float(directional_lights.data[i].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-				float rt_layer = float(directional_lights.data[i].rt_shadow_index);
-#endif // USE_MULTIVIEW
-				vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-				vec3 rt_effective = mix(vec3(1.0), rt_trans, directional_lights.data[i].shadow_opacity);
-				float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-				shadow *= rt_scalar;
-				if (rt_scalar > 1e-4) {
-					dir_light_color *= rt_effective / rt_scalar;
-				}
+				vec3 rt_tint;
+				shadow *= sample_rt_shadow(directional_lights.data[i].rt_shadow_index, directional_lights.data[i].shadow_opacity, screen_uv, rt_tint);
+				dir_light_color *= rt_tint;
 			}
 #endif // !SHADOWS_DISABLED
 

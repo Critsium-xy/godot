@@ -551,7 +551,7 @@ bool RenderingDevice::acceleration_structure_is_valid(RID p_acceleration_structu
 	return acceleration_structure_owner.owns(p_acceleration_structure);
 }
 
-void RenderingDevice::_compute_list_add_tlas_blas_usages(const UniformSet *p_uniform_set) {
+void RenderingDevice::_add_tlas_blas_usages(const UniformSet *p_uniform_set, bool p_raytracing) {
 	if (!p_uniform_set || p_uniform_set->acceleration_structures.is_empty()) {
 		return;
 	}
@@ -563,18 +563,22 @@ void RenderingDevice::_compute_list_add_tlas_blas_usages(const UniformSet *p_uni
 		for (RID blas_id : accel->acceleration_structure_dependencies) {
 			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(blas_id);
 			if (blas && blas->draw_tracker != nullptr) {
-				draw_graph.add_compute_list_usage(blas->draw_tracker, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+				if (p_raytracing) {
+					draw_graph.add_raytracing_list_usage(blas->draw_tracker, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+				} else {
+					draw_graph.add_compute_list_usage(blas->draw_tracker, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+				}
 			}
 		}
 	}
 }
 
-Error RenderingDevice::blas_build(RID p_blas) {
+Error RenderingDevice::_blas_build_or_update(RID p_blas, bool p_update) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
-	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Building BLAS is forbidden during creation of a draw list.");
-	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER, "Building BLAS is forbidden during creation of a compute list.");
-	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER, "Building BLAS is forbidden during creation of a raytracing list.");
+	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Building/updating BLAS is forbidden during creation of a draw list.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER, "Building/updating BLAS is forbidden during creation of a compute list.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER, "Building/updating BLAS is forbidden during creation of a raytracing list.");
 
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
@@ -582,7 +586,11 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	Error err = _acceleration_structure_scratch_buffer_create(blas);
 	ERR_FAIL_COND_V(err != OK, err);
 
-	draw_graph.add_blas_build(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	if (p_update) {
+		draw_graph.add_blas_update(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	} else {
+		draw_graph.add_blas_build(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	}
 
 	blas->invalidated = false;
 	_blas_remove_tlas_dependencies(blas, p_blas);
@@ -590,25 +598,12 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	return OK;
 }
 
+Error RenderingDevice::blas_build(RID p_blas) {
+	return _blas_build_or_update(p_blas, false);
+}
+
 Error RenderingDevice::blas_update(RID p_blas) {
-	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
-
-	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Updating BLAS is forbidden during creation of a draw list.");
-	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER, "Updating BLAS is forbidden during creation of a compute list.");
-	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER, "Updating BLAS is forbidden during creation of a raytracing list.");
-
-	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
-	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
-
-	Error err = _acceleration_structure_scratch_buffer_create(blas);
-	ERR_FAIL_COND_V(err != OK, err);
-
-	draw_graph.add_blas_update(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
-
-	blas->invalidated = false;
-	_blas_remove_tlas_dependencies(blas, p_blas);
-
-	return OK;
+	return _blas_build_or_update(p_blas, true);
 }
 
 Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances) {
@@ -680,7 +675,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	// Build instances into a CPU-side shadow buffer first then memcpy to the
 	// persistently-mapped (write-combined) GPU buffer in one shot. Scattered
 	// field writes to WC memory are orders of magnitude slower than a bulk copy.
-	LocalVector<uint8_t> shadow_buffer;
+	thread_local LocalVector<uint8_t> shadow_buffer;
 	shadow_buffer.resize(instance_size * p_instances.size());
 
 	for (uint32_t i = 0; i < p_instances.size(); i++) {
@@ -6944,18 +6939,10 @@ void RenderingDevice::raytracing_list_set_push_constant(RaytracingListID p_list,
 #endif
 }
 
-void RenderingDevice::raytracing_list_add_buffer_dependency(RaytracingListID p_list, RID p_buffer, bool p_writable) {
-	ERR_RENDER_THREAD_GUARD();
-
-	ERR_FAIL_COND(p_list != ID_TYPE_RAYTRACING_LIST);
-	ERR_FAIL_COND(!raytracing_list.active);
-
+void RenderingDevice::_list_add_buffer_dependency(RID p_buffer, bool p_writable, bool p_raytracing) {
 	Buffer *buffer = _get_buffer_from_owner(p_buffer);
 	ERR_FAIL_NULL_MSG(buffer, "Buffer argument is not a valid buffer of any type.");
 
-	// Promote the buffer to mutable so it has a draw_tracker. First-time
-	// promotion also triggers a global synchronization point so any writes
-	// that happened before the buffer was made mutable are flushed.
 	if (_buffer_make_mutable(buffer, p_buffer)) {
 		draw_graph.add_synchronization();
 	}
@@ -6964,10 +6951,32 @@ void RenderingDevice::raytracing_list_add_buffer_dependency(RaytracingListID p_l
 		RDG::ResourceUsage usage = p_writable
 				? RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE
 				: RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ;
-		draw_graph.add_raytracing_list_usage(buffer->draw_tracker, usage);
+		if (p_raytracing) {
+			draw_graph.add_raytracing_list_usage(buffer->draw_tracker, usage);
+		} else {
+			draw_graph.add_compute_list_usage(buffer->draw_tracker, usage);
+		}
 	}
 
 	_check_transfer_worker_buffer(buffer);
+}
+
+void RenderingDevice::raytracing_list_add_buffer_dependency(RaytracingListID p_list, RID p_buffer, bool p_writable) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(p_list != ID_TYPE_RAYTRACING_LIST);
+	ERR_FAIL_COND(!raytracing_list.active);
+
+	_list_add_buffer_dependency(p_buffer, p_writable, true);
+}
+
+void RenderingDevice::compute_list_add_buffer_dependency(ComputeListID p_list, RID p_buffer, bool p_writable) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+	ERR_FAIL_COND(!compute_list.active);
+
+	_list_add_buffer_dependency(p_buffer, p_writable, false);
 }
 
 void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32_t p_raygen_shader_index, RID p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) {
@@ -7039,13 +7048,16 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 
 			draw_graph.add_raytracing_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
-				LocalVector<RDG::ResourceTracker *> bl_trackers;
-				LocalVector<RDG::ResourceUsage> bl_usages;
+				thread_local LocalVector<RDG::ResourceTracker *> bl_trackers;
+				thread_local LocalVector<RDG::ResourceUsage> bl_usages;
+				bl_trackers.clear();
+				bl_usages.clear();
 				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
 				if (!bl_trackers.is_empty()) {
 					draw_graph.add_raytracing_list_usages(bl_trackers, bl_usages);
 				}
 			}
+			_add_tlas_blas_usages(uniform_set, true);
 
 			raytracing_list.state.sets[i].bound = true;
 		}
@@ -7368,14 +7380,16 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
-				LocalVector<RDG::ResourceTracker *> bl_trackers;
-				LocalVector<RDG::ResourceUsage> bl_usages;
+				thread_local LocalVector<RDG::ResourceTracker *> bl_trackers;
+				thread_local LocalVector<RDG::ResourceUsage> bl_usages;
+				bl_trackers.clear();
+				bl_usages.clear();
 				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
 				if (!bl_trackers.is_empty()) {
 					draw_graph.add_compute_list_usages(bl_trackers, bl_usages);
 				}
 			}
-			_compute_list_add_tlas_blas_usages(uniform_set);
+			_add_tlas_blas_usages(uniform_set, false);
 			compute_list.state.sets[i].bound = true;
 		}
 	}
@@ -7514,14 +7528,16 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			if (unlikely(!uniform_set->bindless_mutable_textures.is_empty())) {
-				LocalVector<RDG::ResourceTracker *> bl_trackers;
-				LocalVector<RDG::ResourceUsage> bl_usages;
+				thread_local LocalVector<RDG::ResourceTracker *> bl_trackers;
+				thread_local LocalVector<RDG::ResourceUsage> bl_usages;
+				bl_trackers.clear();
+				bl_usages.clear();
 				_uniform_set_collect_bindless_trackers(uniform_set, bl_trackers, bl_usages);
 				if (!bl_trackers.is_empty()) {
 					draw_graph.add_compute_list_usages(bl_trackers, bl_usages);
 				}
 			}
-			_compute_list_add_tlas_blas_usages(uniform_set);
+			_add_tlas_blas_usages(uniform_set, false);
 			compute_list.state.sets[i].bound = true;
 		}
 	}
@@ -8120,6 +8136,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 
 		frames[frame].textures_to_dispose_of.push_back(*texture);
 		texture_owner.free(p_id);
+		texture_free_epoch++;
 	} else if (framebuffer_owner.owns(p_id)) {
 		Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_id);
 		frames[frame].framebuffers_to_dispose_of.push_back(*framebuffer);

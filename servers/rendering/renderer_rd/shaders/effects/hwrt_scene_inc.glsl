@@ -212,7 +212,7 @@ vec3 hwrt_fetch_triangle_world_normal(HWRTInstanceData inst, uvec3 tri, mat4x3 w
 	// Covariant normal transform: n_world = transpose(mat3(world_to_object)) * obj_n = obj_n * mat3(world_to_object).
 	vec3 world_n = obj_n * mat3(world_to_object);
 	float len2 = dot(world_n, world_n);
-	if (len2 < 1e-12) {
+	if (!(len2 > 1e-12)) {
 		return -ray_dir;
 	}
 	world_n *= inversesqrt(len2);

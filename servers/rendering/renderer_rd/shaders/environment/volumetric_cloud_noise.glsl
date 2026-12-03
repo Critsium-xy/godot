@@ -130,8 +130,7 @@ void main() {
 	float w0 = worley_fbm(uvw, 4.0);
 	float w1 = worley_fbm(uvw, 8.0);
 	float w2 = worley_fbm(uvw, 16.0);
-	float curl = perlin_fbm(uvw + vec3(0.37, 0.19, 0.71), 4.0, 3);
-	imageStore(out_tex_3d, pos, vec4(w0, w1, w2, curl));
+	imageStore(out_tex_3d, pos, vec4(w0, w1, w2, 1.0));
 
 #elif defined(MODE_DOWNSAMPLE_3D)
 	ivec3 pos = ivec3(gl_GlobalInvocationID.xyz);

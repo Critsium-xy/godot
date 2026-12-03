@@ -191,6 +191,20 @@ void main() {
 		uint inst_i = idx / push.index_count;
 		uint local_pos = idx % push.index_count;
 
+		// Flip triangle winding for negatively-scaled (mirrored) instances so faces stay outward.
+		uint bi = (push.mm_offset + inst_i) * push.mm_stride;
+		vec3 r0 = vec3(mm_buf.v[bi + 0u], mm_buf.v[bi + 1u], mm_buf.v[bi + 2u]);
+		vec3 r1 = vec3(mm_buf.v[bi + 4u], mm_buf.v[bi + 5u], mm_buf.v[bi + 6u]);
+		vec3 r2 = vec3(mm_buf.v[bi + 8u], mm_buf.v[bi + 9u], mm_buf.v[bi + 10u]);
+		if (dot(cross(r0, r1), r2) < 0.0) {
+			uint corner = local_pos % 3u;
+			if (corner == 1u) {
+				local_pos += 1u;
+			} else if (corner == 2u) {
+				local_pos -= 1u;
+			}
+		}
+
 		SrcUintBuf src_i = SrcUintBuf(packUint2x32(uvec2(push.src_idx_lo, push.src_idx_hi)));
 		uint src_idx;
 		if (push.src_is_16bit != 0u) {

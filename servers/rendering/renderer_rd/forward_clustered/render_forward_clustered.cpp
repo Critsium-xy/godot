@@ -177,6 +177,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	ss_effects_data.rt_ao.warmup_frames = 0;
 	ss_effects_data.rt_ao_active = false;
 	ss_effects_data.rt_gi.history_valid = false;
+	ss_effects_data.rt_gi.denoise_history_valid = false;
 	ss_effects_data.rt_gi.warmup_frames = 0;
 	ss_effects_data.rt_gi.free_reservoirs();
 	ss_effects_data.rt_gi.free_sharc_buffers();
@@ -917,6 +918,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.cloud_trans_params[1] = 0.0f;
 	scene_state.ubo.cloud_trans_params[2] = 0.0f;
 	scene_state.ubo.cloud_trans_params[3] = 0.0f;
+	scene_state.ubo.local_vol_shadow_bounds_sphere[0] = 0.0f;
+	scene_state.ubo.local_vol_shadow_bounds_sphere[1] = 0.0f;
+	scene_state.ubo.local_vol_shadow_bounds_sphere[2] = 0.0f;
+	scene_state.ubo.local_vol_shadow_bounds_sphere[3] = 0.0f;
 
 	if (rd.is_valid()) {
 		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_data->reflection_probe.is_null()) {
@@ -941,6 +946,13 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[1] = cs.light_dir.y;
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[2] = cs.light_dir.z;
 				scene_state.ubo.cloud_vol_shadow_light_dir_max_y[3] = cs.vol_max_y;
+			}
+			if (cs.local_vol_shadow_count > 0 && cs.local_vol_shadow_ssbo.is_valid()) {
+				scene_state.ubo.cloud_trans_params[1] = float(cs.local_vol_shadow_count);
+				scene_state.ubo.local_vol_shadow_bounds_sphere[0] = cs.local_vol_shadow_bounds_center.x;
+				scene_state.ubo.local_vol_shadow_bounds_sphere[1] = cs.local_vol_shadow_bounds_center.y;
+				scene_state.ubo.local_vol_shadow_bounds_sphere[2] = cs.local_vol_shadow_bounds_center.z;
+				scene_state.ubo.local_vol_shadow_bounds_sphere[3] = cs.local_vol_shadow_bounds_radius;
 			}
 			if (p_cloud_trans_occlusion) {
 				RendererRD::VolumetricCloudsRD::TransparentOcclusionData to = RendererRD::VolumetricCloudsRD::get_singleton()->get_transparent_occlusion_data(rd);
@@ -1686,7 +1698,7 @@ void RenderForwardClustered::_debug_draw_cluster(Ref<RenderSceneBuffersRD> p_ren
 ////////////////////////////////////////////////////////////////////////////////
 // FOG SHADER
 
-void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, bool p_use_rt_shadows, bool p_rt_colored_translucent, uint32_t p_rt_max_translucent_bounces, bool p_use_pt_rt_shadows, RID p_pt_rt_tlas, RID p_pt_rt_geometry_buffer, RID p_pt_rt_material_buffer, BindlessBlock *p_pt_rt_bindless) {
+void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization, const VolumetricFogRTParams &p_rt_params) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
 	Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
@@ -1758,17 +1770,18 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.ibl_exposure_normalization = p_ibl_exposure_normalization;
 #ifdef RAYTRACING_ENABLED
 		settings.hwrt_scene = hwrt_scene;
-		settings.use_rt_shadows = p_use_rt_shadows && !p_use_pt_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
+		settings.use_rt_shadows = p_rt_params.use_rt_shadows && !p_rt_params.use_pt_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid();
 #endif
 #ifdef PATHTRACING_ENABLED
-		settings.use_pt_rt_shadows = p_use_pt_rt_shadows && p_pt_rt_tlas.is_valid();
-		settings.pt_rt_tlas = p_pt_rt_tlas;
-		settings.pt_rt_geometry_buffer = p_pt_rt_geometry_buffer;
-		settings.pt_rt_material_buffer = p_pt_rt_material_buffer;
-		settings.pt_rt_bindless = p_pt_rt_bindless;
+		settings.use_pt_rt_shadows = p_rt_params.use_pt_rt_shadows && p_rt_params.pt_rt_tlas.is_valid();
+		settings.pt_rt_tlas = p_rt_params.pt_rt_tlas;
+		settings.pt_rt_geometry_buffer = p_rt_params.pt_rt_geometry_buffer;
+		settings.pt_rt_material_buffer = p_rt_params.pt_rt_material_buffer;
+		settings.pt_rt_bindless = p_rt_params.pt_rt_bindless;
+		settings.pt_rt_bda_buffers = p_rt_params.pt_rt_bda_buffers;
 #endif
-		settings.rt_colored_translucent = p_rt_colored_translucent;
-		settings.rt_max_translucent_bounces = p_rt_max_translucent_bounces;
+		settings.rt_colored_translucent = p_rt_params.rt_colored_translucent;
+		settings.rt_max_translucent_bounces = p_rt_params.rt_max_translucent_bounces;
 
 		if (RendererRD::VolumetricCloudsRD::get_singleton() && p_render_buffers.is_valid()) {
 			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(p_render_buffers);
@@ -2022,7 +2035,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	RENDER_TIMESTAMP("Setup Shadows");
 
-	if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid()) {
+	if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
 		RID cloud_rid = is_environment(p_render_data->environment) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
 		RendererRD::VolumetricCloudsRD::get_singleton()->render_shadow_map(p_render_data, cloud_rid, time);
 	}
@@ -2443,6 +2456,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			if (rb_data->ss_effects_data.rt_gi.prev_settings_hash != gi_hash) {
 				rb_data->ss_effects_data.rt_gi.prev_settings_hash = gi_hash;
 				rb_data->ss_effects_data.rt_gi.history_valid = false;
+				rb_data->ss_effects_data.rt_gi.denoise_history_valid = false;
 				rb_data->ss_effects_data.rt_gi.sharc_dirty = true;
 				rt_gi_settings_changed = true;
 			}
@@ -2708,6 +2722,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 		if (!run_rt_gi) {
 			rb_data->ss_effects_data.rt_gi.history_valid = false;
+			rb_data->ss_effects_data.rt_gi.denoise_history_valid = false;
 		}
 
 		const bool rt_mode_changed = (rb_data->ss_effects_data.rt_shadows_active != prev_rt_shadows_active) ||
@@ -2794,7 +2809,11 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 				vfog_ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
 			}
 		}
-		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, vfog_rt_shadows, vfog_rt_colored, vfog_rt_bounces);
+		VolumetricFogRTParams vfog_rt_params;
+		vfog_rt_params.use_rt_shadows = vfog_rt_shadows;
+		vfog_rt_params.rt_colored_translucent = vfog_rt_colored;
+		vfog_rt_params.rt_max_translucent_bounces = vfog_rt_bounces;
+		_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, directional_light_count, directional_shadows, positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, vfog_rt_params);
 	}
 }
 
@@ -3300,33 +3319,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			using_voxelgi = false;
 			using_ssil = false;
 		}
-
-#ifdef STREAMLINE_ENABLED
-		// Evaluate DLSS Ray Reconstruction denoiser preference with automatic fallback to Built-in SVGF.
-		// Only activates when the viewport explicitly uses DLSS 3D scaling (including 1.0x DLAA).
-		const bool want_dlss_rr_denoiser = GLOBAL_GET_CACHED(int, "rendering/raytracing/denoiser") == 1;
-		const bool any_hwrt_active = using_rt_shadows || using_rt_reflections || using_rtao || using_rt_gi;
-		if (want_dlss_rr_denoiser && any_hwrt_active && rb_data.is_valid() && rb->get_view_count() == 1 &&
-				dlss_effect != nullptr && dlss_rr_guides_effect != nullptr && dlss_rr_guides_effect->is_initialized()) {
-			if (!dlss_effect->is_dlss_rr_supported()) {
-				WARN_PRINT_ONCE("DLSS Ray Reconstruction selected for raytracing denoiser, but Streamline/GPU reports it unavailable. Falling back to Built-in (SVGF) denoiser.");
-			} else if (scale_type == SCALE_3D_DLSS) {
-				rb_data->ensure_dlss(dlss_effect);
-				if (dlss_effect->is_context_valid(rb_data->get_dlss_context())) {
-					using_dlss_rr = true;
-					// Keep built-in SVGF active during the 4-frame DLSS warmup so early frames never flash raw 1-SPP noise.
-					dlss_rr_skip_svgf = dlss_effect->is_ready(rb_data->get_dlss_context());
-				} else {
-					WARN_PRINT_ONCE("DLSS Ray Reconstruction cannot service this viewport resolution. Falling back to Built-in (SVGF) denoiser.");
-				}
-			} else {
-				WARN_PRINT_ONCE("DLSS Ray Reconstruction requires DLSS 3D scaling mode. Falling back to Built-in (SVGF) denoiser.");
-			}
-		}
-		if (!using_dlss_rr && rb.is_valid()) {
-			RendererRD::DLSSRRGuidesEffect::free_buffers(rb);
-		}
-#endif // STREAMLINE_ENABLED
 #endif // RAYTRACING_ENABLED
 
 		if (p_render_data->scene_data->view_count > 1) {
@@ -3379,6 +3371,34 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	const bool using_rt_reflections_opaque_selective = using_rt_reflections_opaque && (!rt_refl_default_all || scene_state.has_rt_reflection_disabled_opaque);
 	const bool using_rt_reflections_transparent = using_rt_reflections && rb_data.is_valid() && render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].elements.size() > 0;
 	using_rt_reflections = using_rt_reflections_opaque || using_rt_reflections_transparent;
+
+#if defined(RAYTRACING_ENABLED) && defined(STREAMLINE_ENABLED)
+	if (!is_reflection_probe) {
+		// Evaluate DLSS Ray Reconstruction after final HWRT flags (including using_rt_reflections) are resolved.
+		const bool want_dlss_rr_denoiser = GLOBAL_GET_CACHED(int, "rendering/raytracing/denoiser") == 1;
+		const bool any_hwrt_active = using_rt_shadows || using_rt_reflections || using_rtao || using_rt_gi;
+		if (want_dlss_rr_denoiser && any_hwrt_active && rb_data.is_valid() && rb->get_view_count() == 1 &&
+				dlss_effect != nullptr && dlss_rr_guides_effect != nullptr && dlss_rr_guides_effect->is_initialized()) {
+			if (!dlss_effect->is_dlss_rr_supported()) {
+				WARN_PRINT_ONCE("DLSS Ray Reconstruction selected for raytracing denoiser, but Streamline/GPU reports it unavailable. Falling back to Built-in (SVGF) denoiser.");
+			} else if (scale_type == SCALE_3D_DLSS) {
+				rb_data->ensure_dlss(dlss_effect);
+				if (dlss_effect->is_context_valid(rb_data->get_dlss_context())) {
+					using_dlss_rr = true;
+					// Keep built-in SVGF active during the 4-frame DLSS-RR warmup so early frames never flash raw 1-SPP noise.
+					dlss_rr_skip_svgf = dlss_effect->is_ready(rb_data->get_dlss_context());
+				} else {
+					WARN_PRINT_ONCE("DLSS Ray Reconstruction cannot service this viewport resolution. Falling back to Built-in (SVGF) denoiser.");
+				}
+			} else {
+				WARN_PRINT_ONCE("DLSS Ray Reconstruction requires DLSS 3D scaling mode. Falling back to Built-in (SVGF) denoiser.");
+			}
+		}
+		if (!using_dlss_rr && rb.is_valid()) {
+			RendererRD::DLSSRRGuidesEffect::free_buffers(rb);
+		}
+	}
+#endif
 
 	// Transparent surfaces that opted in get reflections of their own, traced from a dedicated pre-pass.
 	bool using_transparent_ssr = using_ssr && rb_data.is_valid() && render_list[RENDER_LIST_TRANSPARENT_SSR].elements.size() > 0;
@@ -3903,6 +3923,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb->ensure_upscaled();
 	}
 
+	RID vc_rid = (!is_reflection_probe && is_environment(p_render_data->environment)) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
+	bool clouds_active = !is_reflection_probe && _debug_draw_can_use_effects(get_debug_draw_mode()) && volumetric_clouds.is_cloud_active(vc_rid);
+	RendererRD::VolumetricCloudsRD::RTShadowSettings vc_rt_shadows;
+#ifdef RAYTRACING_ENABLED
+	if (clouds_active && using_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid()) {
+		vc_rt_shadows.enabled = true;
+		vc_rt_shadows.hwrt_scene = hwrt_scene;
+		vc_rt_shadows.colored_translucent = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
+		vc_rt_shadows.max_translucent_bounces = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
+	}
+#endif
+	// Composite non-MSAA volumetric clouds & LocalVolume3Ds BEFORE Copy Screen Texture so refractive
+	// glass/water shaders sampling hint_screen_texture see clouds accurately.
+	if (clouds_active && !use_msaa) {
+		RENDER_TIMESTAMP("Volumetric Clouds");
+		volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time, &vc_rt_shadows);
+	} else if (!clouds_active && rb.is_valid()) {
+		volumetric_clouds.mark_inactive(rb);
+	}
+
 	if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
 		RENDER_TIMESTAMP("Copy Screen Texture");
 
@@ -3948,27 +3988,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
-	RID vc_rid = (!is_reflection_probe && p_render_data->environment.is_valid()) ? environment_get_volumetric_cloud(p_render_data->environment) : RID();
-	bool clouds_active = !is_reflection_probe && volumetric_clouds.is_cloud_active(vc_rid);
-	RendererRD::VolumetricCloudsRD::RTShadowSettings vc_rt_shadows;
-#ifdef RAYTRACING_ENABLED
-	if (clouds_active && using_rt_shadows && hwrt_scene != nullptr && hwrt_scene->is_valid()) {
-		vc_rt_shadows.enabled = true;
-		vc_rt_shadows.hwrt_scene = hwrt_scene;
-		vc_rt_shadows.colored_translucent = GLOBAL_GET_CACHED(bool, "rendering/raytracing/shadows/colored_translucent_shadows");
-		vc_rt_shadows.max_translucent_bounces = (uint32_t)CLAMP(GLOBAL_GET_CACHED(int, "rendering/raytracing/shadows/max_translucent_bounces"), 1, 32);
-	}
-#endif
-	if (clouds_active && !use_msaa) {
-		RENDER_TIMESTAMP("Volumetric Clouds");
-		volumetric_clouds.render(p_render_data, vc_rid, p_render_data->scene_data->flip_y, time, &vc_rt_shadows);
-	}
-
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
-	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr, !is_reflection_probe && !use_msaa);
+	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false, false, false, using_transparent_ssr, clouds_active && !use_msaa);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
@@ -4038,7 +4062,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (rb_data.is_valid() && (using_upscaling || using_taa)) {
 		DLSSRRGuideBuffers dlss_rr_guides;
 #if defined(STREAMLINE_ENABLED) && defined(RAYTRACING_ENABLED)
-		if (scale_type == SCALE_3D_DLSS && using_dlss_rr && dlss_rr_skip_svgf && hwrt_scene != nullptr && hwrt_scene->is_valid() &&
+		// Generate DLSS-RR guides whenever using_dlss_rr is active (including during warmup frames)
+		// so Streamline warms up DLSS-RR directly instead of starting in DLSS-SR and cold-switching.
+		if (scale_type == SCALE_3D_DLSS && using_dlss_rr && hwrt_scene != nullptr && hwrt_scene->is_valid() &&
 				dlss_rr_guides_effect != nullptr && dlss_rr_guides_effect->is_initialized() && rb_data->has_normal_roughness()) {
 			RID rt_refl_hit_dist;
 			if (rb_data->ss_effects_data.rt_reflections_active && rb->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS_HIT_DIST)) {
@@ -5473,41 +5499,56 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 	{
-		RD::Uniform u;
-		u.binding = 45;
-		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-
-		RID cloud_shadow_tex;
-		if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
-			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
-			if (cs.active) {
-				cloud_shadow_tex = cs.shadow_map;
-			}
+		RendererRD::VolumetricCloudsRD::CloudShadowParams cs;
+		const bool bind_cloud_shadows = (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION || p_render_list == RENDER_LIST_ALPHA);
+		if (bind_cloud_shadows && RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
+			cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
 		}
-		RID texture = cloud_shadow_tex.is_valid() ? cloud_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-		u.append_id(texture);
-		uniforms.push_back(u);
-	}
-	{
-		RD::Uniform u;
-		u.binding = 46;
-		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
-
-		RID cloud_vol_shadow_tex;
-		if (RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
-			RendererRD::VolumetricCloudsRD::CloudShadowParams cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
-			if (cs.vol_active) {
-				cloud_vol_shadow_tex = cs.vol_shadow_map;
-			}
+		{
+			RD::Uniform u;
+			u.binding = 45;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id((cs.active && cs.shadow_map.is_valid()) ? cs.shadow_map : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+			uniforms.push_back(u);
 		}
-		RID texture = cloud_vol_shadow_tex.is_valid() ? cloud_vol_shadow_tex : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
-		u.append_id(texture);
-		uniforms.push_back(u);
+		{
+			RD::Uniform u;
+			u.binding = 46;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id((cs.vol_active && cs.vol_shadow_map.is_valid()) ? cs.vol_shadow_map : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE));
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 49;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			RID ssbo = (cs.local_vol_shadow_count > 0 && cs.local_vol_shadow_ssbo.is_valid()) ? cs.local_vol_shadow_ssbo : scene_shader.default_vec4_xform_buffer;
+			u.append_id(ssbo);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 50;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			RID default_3d = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+			u.append_id((cs.local_vol_shadow_count > 0 && cs.local_vol_shape_tex.is_valid()) ? cs.local_vol_shape_tex : default_3d);
+			uniforms.push_back(u);
+		}
+		{
+			RD::Uniform u;
+			u.binding = 51;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			RID default_3d = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+			for (int s = 0; s < RendererRD::VolumetricCloudsRD::MAX_CUSTOM_MATERIAL_SLOTS; s++) {
+				u.append_id((cs.local_vol_shadow_count > 0 && cs.local_vol_custom_ad[s].is_valid()) ? cs.local_vol_custom_ad[s] : default_3d);
+			}
+			uniforms.push_back(u);
+		}
 	}
 	{
 		RID cloud_trans_col;
 		RID cloud_trans_dep;
-		if (p_render_list == RENDER_LIST_ALPHA && RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
+		if (p_render_list == RENDER_LIST_ALPHA && scene_state.ubo.cloud_trans_params[0] > 0.5f && RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
 			RendererRD::VolumetricCloudsRD::TransparentOcclusionData to = RendererRD::VolumetricCloudsRD::get_singleton()->get_transparent_occlusion_data(rb);
 			if (to.active) {
 				cloud_trans_col = to.color_tex;

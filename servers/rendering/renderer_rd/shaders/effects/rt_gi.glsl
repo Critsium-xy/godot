@@ -7,6 +7,7 @@
 #if defined(MODE_RESTIR_SPATIAL) || defined(MODE_TRACE) || defined(MODE_SHARC_UPDATE)
 #include "hwrt_scene_inc.glsl"
 #endif
+#include "rt_common_inc.glsl"
 
 #ifdef MODE_SHARC_RESOLVE
 
@@ -90,7 +91,6 @@ void main() {
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-#define RT_PI 3.14159265359
 
 struct GIReservoir {
 	vec4 hit_pos_dist; // xyz = hit world pos (if w >= 0) or unit sky dir (if w < 0), w = hit_dist (< 0 means sky)
@@ -302,8 +302,6 @@ void main() {
 								chosen = prev_r;
 								chosen_p = prev_p;
 							}
-						} else {
-							m_sum += prev_r.rad_m.w;
 						}
 					}
 				}
@@ -582,7 +580,6 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define SHARC_MASK (SHARC_CAPACITY - 1u)
 #define SHARC_MAX_PROBES 4u
 
-#define RT_PI 3.14159265359
 
 #define RT_GI_FLAG_HIT_SHADOWS (1u << 0)
 #define RT_GI_FLAG_USE_AMBIENT_LIGHT (1u << 1)
@@ -618,7 +615,7 @@ layout(set = 1, binding = 3) uniform sampler2D prev_gi_buffer;
 layout(set = 1, binding = 4) uniform sampler2D prev_guides_buffer;
 
 #ifdef MODE_SHARC_UPDATE
-layout(set = 1, binding = 5, std430) restrict buffer SharcKeysBuffer {
+layout(set = 1, binding = 5, std430) coherent restrict buffer SharcKeysBuffer {
 	uint keys[];
 }
 sharc_keys;
@@ -699,93 +696,9 @@ float linearize_prev_depth(float depth) {
 	return abs(v.z / v.w);
 }
 
-// Burley (2020) Practical Hash-based Owen-Scrambled 2D Sobol Sampler:
-// Optimal O(1/N) temporal equidistribution with 100% uncorrelated per-pixel scrambling (zero phase drift!).
-uint pcg_hash(uint v) {
-	uint state = v * 747796405u + 2891336453u;
-	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-	return (word >> 22u) ^ word;
-}
-
-uint sobol_dim1(uint n) {
-	uint r = 0u;
-	uint v = 0x80000000u;
-	while (n != 0u) {
-		if ((n & 1u) != 0u) {
-			r ^= v;
-		}
-		n >>= 1u;
-		v ^= v >> 1u;
-	}
-	return r;
-}
-
-uint owen_scramble_burley(uint x, uint seed) {
-	x = bitfieldReverse(x);
-	x ^= x * 0x3d20adeau;
-	x += seed;
-	x *= (seed >> 16u) | 1u;
-	x ^= x * 0x05526c56u;
-	x ^= x * 0x53a22864u;
-	return bitfieldReverse(x);
-}
-
-vec2 sample_sobol_2d(ivec2 pixel_pos, uint sample_idx, uint total_samples, uint frame) {
-	uint p_hash = pcg_hash(uint(pixel_pos.x) ^ pcg_hash(uint(pixel_pos.y) + 0x9e3779b9u));
-	uint n = (frame & 4095u) * total_samples + sample_idx;
-	uint s0 = bitfieldReverse(n);
-	uint s1 = sobol_dim1(n);
-	uint x = owen_scramble_burley(s0, pcg_hash(p_hash ^ 0x1b873593u));
-	uint y = owen_scramble_burley(s1, pcg_hash(p_hash ^ 0x85ebca6bu));
-	return vec2(float(x >> 8u), float(y >> 8u)) * (1.0 / 16777216.0);
-}
-
-vec2 map_square_to_disk_concentric(vec2 u) {
-	vec2 offset = 2.0 * u - 1.0;
-	if (offset.x == 0.0 && offset.y == 0.0) {
-		return vec2(0.0);
-	}
-	float r;
-	float theta;
-	if (abs(offset.x) > abs(offset.y)) {
-		r = offset.x;
-		theta = (RT_PI * 0.25) * (offset.y / offset.x);
-	} else {
-		r = offset.y;
-		theta = (RT_PI * 0.5) - (RT_PI * 0.25) * (offset.x / offset.y);
-	}
-	return r * vec2(cos(theta), sin(theta));
-}
-
-void build_onb(vec3 n, out vec3 tangent, out vec3 bitangent) {
-	vec3 up = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-	tangent = normalize(cross(up, n));
-	bitangent = cross(n, tangent);
-}
-
-vec3 sample_cosine_hemisphere(vec3 n, vec2 u) {
-	vec2 disk = map_square_to_disk_concentric(u) * 0.995;
-	float z = sqrt(max(1.0 - dot(disk, disk), 0.001));
-	vec3 t, b;
-	build_onb(n, t, b);
-	return normalize(t * disk.x + b * disk.y + n * z);
-}
-
-vec2 dir_to_oct_uv(vec3 n) {
-	vec3 p = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
-	vec2 uv = p.xy;
-	if (p.z < 0.0) {
-		vec2 s = vec2(uv.x >= 0.0 ? 1.0 : -1.0, uv.y >= 0.0 ? 1.0 : -1.0);
-		uv = (1.0 - abs(uv.yx)) * s;
-	}
-	uv = uv * 0.5 + 0.5;
-	float border = params.sky_params.x;
-	return uv * (1.0 - border * 2.0) + border;
-}
-
 vec3 sample_radiance_octmap(vec3 world_dir, float roughness_val) {
 	vec3 sky_dir = normalize((params.sky_inv_orientation * vec4(world_dir, 0.0)).xyz);
-	vec2 oct_uv = dir_to_oct_uv(sky_dir);
+	vec2 oct_uv = rt_dir_to_oct_uv(sky_dir, params.sky_params.x);
 	float max_lod = params.sky_params.y;
 	float lod = clamp(sqrt(clamp(roughness_val, 0.0, 1.0)) * max_lod, 0.0, max_lod);
 
@@ -915,15 +828,6 @@ void sharc_deposit(vec3 world_pos, vec3 world_normal, vec3 irradiance) {
 
 // --- Ray Query Helpers ---
 
-float compute_radial_attenuation(float dist, float inv_range, float decay) {
-	float nd = dist * inv_range;
-	nd *= nd;
-	nd *= nd;
-	nd = max(1.0 - nd, 0.0);
-	nd *= nd;
-	return nd * pow(max(dist, 0.0001), -decay);
-}
-
 float trace_hit_shadow(vec3 origin, vec3 dir, float max_t) {
 	rayQueryEXT shadow_rq;
 	rayQueryInitializeEXT(
@@ -967,13 +871,13 @@ vec3 evaluate_direct_diffuse(vec3 hit_pos, vec3 hit_normal) {
 			light_dir = to_light / dist;
 			atten = compute_radial_attenuation(dist, inv_range, l.params.x);
 			if (ltype == 2u) {
-				float cos_angle = dot(-light_dir, normalize(l.spot_dir_cos.xyz));
-				float scos = l.spot_dir_cos.w;
-				if (cos_angle <= scos) {
+				atten *= compute_spot_attenuation(light_dir, l.spot_dir_cos.xyz, l.spot_dir_cos.w, l.params.y);
+				if (atten <= 0.0) {
 					continue;
 				}
-				float spot_t = clamp((cos_angle - scos) / max(1.0 - scos, 1e-4), 0.0, 1.0);
-				atten *= pow(spot_t, 1.0 / max(l.params.y, 1e-4));
+			} else if (ltype == 3u) {
+				float front = max(dot(-light_dir, normalize(l.spot_dir_cos.xyz)), 0.0);
+				atten *= front;
 			}
 			shadow_dist = max(dist - 0.01, 0.003);
 		}
@@ -1244,7 +1148,9 @@ void main() {
 				query_screen_space_feedback(h.world_pos, h.world_normal, multi_indirect);
 			}
 			vec3 diffuse_albedo = h.albedo * (1.0 - h.metallic);
-			rad = h.emission + diffuse_albedo * (direct_diff + params.bounce_energy * multi_indirect);
+			float safe_bounce = use_sharc ? params.bounce_energy : min(params.bounce_energy, 0.95);
+			vec3 multi_albedo = use_sharc ? diffuse_albedo : min(diffuse_albedo, vec3(0.85));
+			rad = h.emission + diffuse_albedo * direct_diff + multi_albedo * (safe_bounce * multi_indirect);
 			pos_dist = vec4(h.world_pos, h.t);
 			hit_n = h.world_normal;
 		}

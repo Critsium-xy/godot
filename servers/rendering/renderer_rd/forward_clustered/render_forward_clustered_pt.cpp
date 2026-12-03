@@ -236,66 +236,34 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	_update_dirty_geometry_pipelines();
 
 	RID radiance_texture;
-	bool draw_sky = false;
-	bool draw_sky_fog_only = false;
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
 	float sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
-	float sky_brightness_multiplier = 1.0;
 	float sky_exposure_multiplier = 1.0;
 
-	Color clear_color;
-
-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
-		clear_color = Color(0, 0, 0, 1); //in overdraw mode, BG should always be black
-	} else if (is_environment(p_render_data->environment)) {
+	if (is_environment(p_render_data->environment)) {
 		RSE::EnvironmentBG bg_mode = environment_get_background(p_render_data->environment);
-		float bg_energy_multiplier = environment_get_bg_energy_multiplier(p_render_data->environment);
 		sky_exposure_multiplier = environment_get_bg_intensity(p_render_data->environment);
 		RSE::EnvironmentReflectionSource reflection_source = environment_get_reflection_source(p_render_data->environment);
 
 		if (p_render_data->camera_attributes.is_valid()) {
 			sky_exposure_multiplier *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 		}
-		bg_energy_multiplier *= sky_exposure_multiplier;
 
-		switch (bg_mode) {
-			case RSE::ENV_BG_CLEAR_COLOR:
-			case RSE::ENV_BG_COLOR: {
-				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
-
-				if (!p_render_data->transparent_bg && (rb->has_custom_data(RB_SCOPE_FOG) || environment_get_fog_enabled(p_render_data->environment))) {
-					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
-				}
-
-				clear_color = clear_color.srgb_to_linear();
-				clear_color.r *= bg_energy_multiplier;
-				clear_color.g *= bg_energy_multiplier;
-				clear_color.b *= bg_energy_multiplier;
-			} break;
-			case RSE::ENV_BG_SKY: {
-				draw_sky = !p_render_data->transparent_bg;
-			} break;
-			case RSE::ENV_BG_CANVAS: {
-				WARN_PRINT_ONCE("ENV_BG_CANVAS background mode is not yet supported in Path Tracing mode.");
-			} break;
-			case RSE::ENV_BG_KEEP: {
-			} break;
-			case RSE::ENV_BG_CAMERA_FEED: {
-			} break;
-			default: {
-			}
+		if (bg_mode == RSE::ENV_BG_CANVAS) {
+			WARN_PRINT_ONCE("ENV_BG_CANVAS background mode is not yet supported in Path Tracing mode.");
 		}
 
-		// setup sky if used for ambient, reflections, or background
-		if (draw_sky || draw_sky_fog_only || (reflection_source == RSE::ENV_REFLECTION_SOURCE_BG && bg_mode == RSE::ENV_BG_SKY) || reflection_source == RSE::ENV_REFLECTION_SOURCE_SKY || environment_get_ambient_source(p_render_data->environment) == RSE::ENV_AMBIENT_SOURCE_SKY) {
+		const bool needs_sky_radiance = (!p_render_data->transparent_bg && bg_mode == RSE::ENV_BG_SKY) ||
+				(reflection_source == RSE::ENV_REFLECTION_SOURCE_BG && bg_mode == RSE::ENV_BG_SKY) ||
+				reflection_source == RSE::ENV_REFLECTION_SOURCE_SKY ||
+				environment_get_ambient_source(p_render_data->environment) == RSE::ENV_AMBIENT_SOURCE_SKY;
+
+		// Update sky radiance octmap for PT miss/hit IBL (skip raster half/quarter-res sky pass).
+		if (needs_sky_radiance) {
 			RENDER_TIMESTAMP("Setup Sky");
 			RD::get_singleton()->draw_command_begin_label("Setup Sky");
 
-			// Setup our sky render information for this frame/viewport
 			sky.setup_sky(p_render_data, screen_size);
-
-			sky_brightness_multiplier *= bg_energy_multiplier;
 
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid()) {
@@ -304,27 +272,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 				// take effect immediately without rebaking and are never applied twice.
 				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_exposure_multiplier);
 				radiance_texture = sky.sky_get_radiance_texture_rd(sky_rid);
-			} else {
-				// do not try to draw sky if invalid
-				draw_sky = false;
-			}
-
-			if (draw_sky || draw_sky_fog_only) {
-				// update sky half/quarter res buffers (if required)
-				sky.update_res_buffers(rb, p_render_data->environment, time, sky_luminance_multiplier, sky_brightness_multiplier);
 			}
 
 			RD::get_singleton()->draw_command_end_label();
 		}
-
-		if (bg_mode != RSE::ENV_BG_CLEAR_COLOR && bg_mode != RSE::ENV_BG_COLOR) {
-			clear_color = clear_color.srgb_to_linear();
-		}
-	} else {
-		clear_color = p_default_bg_color.srgb_to_linear();
 	}
 
-	// After this point clear_color has linear encoding.
 	RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
 
@@ -378,7 +331,21 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 					vfog_ibl_exposure_normalization = current_exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
 				}
 			}
-			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, false, vfog_rt_colored, vfog_rt_bounces, vfog_pt_rt_shadows, pt_vfog_tlas, pt_vfog_geom, pt_vfog_mat, pt_vfog_bindless);
+			VolumetricFogRTParams vfog_rt_params;
+			vfog_rt_params.rt_colored_translucent = vfog_rt_colored;
+			vfog_rt_params.rt_max_translucent_bounces = vfog_rt_bounces;
+			vfog_rt_params.use_pt_rt_shadows = vfog_pt_rt_shadows;
+			vfog_rt_params.pt_rt_tlas = pt_vfog_tlas;
+			vfog_rt_params.pt_rt_geometry_buffer = pt_vfog_geom;
+			vfog_rt_params.pt_rt_material_buffer = pt_vfog_mat;
+			vfog_rt_params.pt_rt_bindless = pt_vfog_bindless;
+			LocalVector<RID> pt_vfog_bda_buffers;
+			if (vfog_pt_rt_shadows && raytracing) {
+				raytracing->collect_active_bda_buffers(pt_vfog_bda_buffers);
+				vfog_rt_params.pt_rt_bda_buffers = Span<const RID>(pt_vfog_bda_buffers.ptr(), pt_vfog_bda_buffers.size());
+			}
+			volumetric_clouds.mark_inactive(rb, true);
+			_update_volumetric_fog(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_transform.affine_inverse(), p_render_data->shadow_atlas, pt_directional_light_count, false, pt_positional_light_count, p_render_data->voxel_gi_count, *p_render_data->fog_volumes, vfog_ibl_exposure_normalization, vfog_rt_params);
 		}
 	}
 
@@ -499,39 +466,31 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
-	{
+	const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
+	if (has_alpha) {
 		RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 		RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
 		uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
-		const bool is_multiview = rb->get_view_count() > 1;
-		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
+		uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
+		// Motion vectors should not be overwritten by transparent objects.
+		transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
 
-		{
-			uint32_t transparent_color_pass_flags = (color_pass_flags | uint32_t(COLOR_PASS_FLAG_TRANSPARENT)) & ~uint32_t(COLOR_PASS_FLAG_SEPARATE_SPECULAR);
-			// Motion vectors should not be overwritten by transparent objects.
-			transparent_color_pass_flags &= ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS);
-
-			const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
-			if (use_msaa && has_alpha) {
-				// Path tracing writes 1x internal_texture while RB_TEX_COLOR lacks attachment bits
-				// under MSAA. Seed RB_TEX_COLOR_MSAA from PT's 1x color so MSAA transparents blend
-				// over the traced image and resolve back into internal_texture below.
-				const Rect2i msaa_rect(0, 0, screen_size.x, screen_size.y);
-				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-					RID color_msaa_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(1, rb->get_color_msaa(v));
-					copy_effects->copy_to_fb_rect(rb->get_internal_texture(v), color_msaa_fb, msaa_rect);
-				}
-			}
-
-			if (has_alpha) {
-				RID alpha_framebuffer = rb_data->get_color_pass_fb(transparent_color_pass_flags);
-				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
-				_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
-			}
+		if (use_msaa) {
+			// Path tracing writes 1x internal_texture while RB_TEX_COLOR lacks attachment bits
+			// under MSAA. Seed RB_TEX_COLOR_MSAA from PT's 1x color so MSAA transparents blend
+			// over the traced image and resolve back into internal_texture below.
+			const Rect2i msaa_rect(0, 0, screen_size.x, screen_size.y);
+			RID color_msaa_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(1, rb->get_color_msaa(0));
+			copy_effects->copy_to_fb_rect(rb->get_internal_texture(0), color_msaa_fb, msaa_rect);
 		}
+
+		RID alpha_framebuffer = rb_data->get_color_pass_fb(transparent_color_pass_flags);
+		RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, transparent_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization);
+		_render_list_with_draw_list(&render_list_params, alpha_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
 	}
@@ -584,7 +543,10 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 // Raytracing methods
 
 bool RenderForwardClusteredPT::_setup_rt() {
-	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE)) {
+	RD *rd = RD::get_singleton();
+	if (!rd->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) ||
+			!rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS) ||
+			!rd->has_feature(RD::SUPPORTS_BINDLESS_TEXTURES)) {
 		WARN_PRINT_ONCE("Raytracing not supported on this device.");
 		return false;
 	}
@@ -650,9 +612,6 @@ void RenderForwardClusteredPT::_render_buffers_debug_draw(const RenderDataRD *p_
 
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
-
-	Ref<RenderBufferDataForwardClustered> rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
-	ERR_FAIL_COND(rb_data.is_null());
 
 	RID render_target = rb->get_render_target();
 

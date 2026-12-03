@@ -167,6 +167,7 @@ void RTGIEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, R
 			(r_rt_buffers.allocated_full_size != p_full_size || r_rt_buffers.allocated_trace_size != p_trace_size || r_rt_buffers.allocated_views != view_count)) {
 		p_render_buffers->clear_context(RB_SCOPE_RT_GI);
 		r_rt_buffers.history_valid = false;
+		r_rt_buffers.denoise_history_valid = false;
 	}
 
 	if (!p_render_buffers->has_texture(RB_SCOPE_RT_GI, RB_RT_GI)) {
@@ -214,6 +215,7 @@ void RTGIEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, R
 		r_rt_buffers.allocated_trace_size = p_trace_size;
 		r_rt_buffers.allocated_views = view_count;
 		r_rt_buffers.history_valid = false;
+		r_rt_buffers.denoise_history_valid = false;
 	}
 
 	const uint32_t needed_pixels = uint32_t(p_trace_size.width) * uint32_t(p_trace_size.height);
@@ -232,6 +234,7 @@ void RTGIEffect::_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, R
 		r_rt_buffers.reservoir_pixel_capacity = needed_pixels;
 		r_rt_buffers.reservoir_views = view_count;
 		r_rt_buffers.history_valid = false;
+		r_rt_buffers.denoise_history_valid = false;
 	}
 }
 
@@ -438,7 +441,7 @@ void RTGIEffect::render(
 			} else if (use_sharc) {
 				flags |= (1u << 5);
 			}
-			if (r_rt_buffers.history_valid) {
+			if (r_rt_buffers.history_valid && r_rt_buffers.denoise_history_valid) {
 				flags |= (1u << 6);
 			}
 			ubo.flags = flags;
@@ -605,7 +608,7 @@ void RTGIEffect::render(
 				tubo.trace_size[1] = trace_size.y;
 				tubo.full_size[0] = full_size.x;
 				tubo.full_size[1] = full_size.y;
-				tubo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
+				tubo.history_valid = (r_rt_buffers.history_valid && r_rt_buffers.denoise_history_valid) ? 1u : 0u;
 				tubo.max_history_weight = 24.0f;
 				tubo.half_res = p_settings.half_resolution ? 1u : 0u;
 
@@ -639,26 +642,34 @@ void RTGIEffect::render(
 			RID filtered_irrad = tmp_irrad_a;
 			RID filtered_sh = tmp_sh_a;
 			if (denoise_iters > 0) {
+				AtrousUBO aubo = {};
+				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
+				aubo.trace_size[0] = trace_size.x;
+				aubo.trace_size[1] = trace_size.y;
+				aubo.full_size[0] = full_size.x;
+				aubo.full_size[1] = full_size.y;
+				aubo.half_res = p_settings.half_resolution ? 1u : 0u;
+				rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+
+				struct AtrousPassPC {
+					int32_t step_size;
+					float phi_color;
+					uint32_t pass_flags;
+					uint32_t pad0;
+				};
+
 				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
 				for (uint32_t pass = 0; pass < denoise_iters; pass++) {
 					RID src_i = (pass % 2 == 0) ? tmp_irrad_a : tmp_irrad_b;
 					RID dst_i = (pass % 2 == 0) ? tmp_irrad_b : tmp_irrad_a;
 					RID src_s = (pass % 2 == 0) ? tmp_sh_a : tmp_sh_b;
 					RID dst_s = (pass % 2 == 0) ? tmp_sh_b : tmp_sh_a;
-					const int32_t step = 1 << (denoise_iters - 1u - pass);
-					const float phi_color = Math::lerp(7.5f, 3.5f, float(pass) / float(MAX(1u, denoise_iters - 1u)));
-
-					AtrousUBO aubo = {};
-					MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
-					aubo.trace_size[0] = trace_size.x;
-					aubo.trace_size[1] = trace_size.y;
-					aubo.full_size[0] = full_size.x;
-					aubo.full_size[1] = full_size.y;
-					aubo.step_size = step;
-					aubo.phi_color = phi_color;
-					aubo.half_res = p_settings.half_resolution ? 1u : 0u;
-
-					rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+					AtrousPassPC pc = {
+						1 << (denoise_iters - 1u - pass),
+						Math::lerp(7.5f, 3.5f, float(pass) / float(MAX(1u, denoise_iters - 1u))),
+						0u,
+						0u,
+					};
 
 					RD::Uniform u_in_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_i }));
 					RD::Uniform u_in_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, src_s }));
@@ -673,6 +684,7 @@ void RTGIEffect::render(
 					RD::ComputeListID cl = rd->compute_list_begin();
 					rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
 					rd->compute_list_bind_uniform_set(cl, uset, 0);
+					rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 					rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 					rd->compute_list_end();
 
@@ -692,7 +704,7 @@ void RTGIEffect::render(
 				subo.trace_size[1] = trace_size.y;
 				subo.full_size[0] = full_size.x;
 				subo.full_size[1] = full_size.y;
-				subo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
+				subo.history_valid = (r_rt_buffers.history_valid && r_rt_buffers.denoise_history_valid) ? 1u : 0u;
 				subo.half_res = p_settings.half_resolution ? 1u : 0u;
 				subo.blend_factor = 0.14f;
 
@@ -789,4 +801,5 @@ void RTGIEffect::render(
 	r_rt_buffers.history_index = 1u - r_rt_buffers.history_index;
 	r_rt_buffers.frame_index++;
 	r_rt_buffers.history_valid = true;
+	r_rt_buffers.denoise_history_valid = !p_settings.skip_denoise;
 }

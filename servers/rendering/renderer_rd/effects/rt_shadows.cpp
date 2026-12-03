@@ -354,6 +354,19 @@ void RTShadowsEffect::render(
 				// 2b. Variance-guided plane-distance Edge-Stopping À-Trous filter (3 coarse-to-fine passes: step 4, 2, 1)
 				// Running coarse-to-fine lets the final step-1 pass clean up any sparse-tap grid from step 4.
 				// Pass 0: tmp -> final, Pass 1: final -> tmp, Pass 2: tmp -> final
+				AtrousUBO aubo = {};
+				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
+				aubo.screen_size[0] = screen_size.x;
+				aubo.screen_size[1] = screen_size.y;
+				rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+
+				struct AtrousPassPC {
+					int32_t step_size;
+					float phi_color;
+					uint32_t pass_flags;
+					uint32_t pad0;
+				};
+
 				RID atrous_shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
 				const int32_t steps[3] = { 4, 2, 1 };
 				const float phis[3] = { 4.0f, 3.0f, 2.0f };
@@ -361,14 +374,7 @@ void RTShadowsEffect::render(
 				for (int p = 0; p < 3; p++) {
 					RID src_tex = (p % 2 == 0) ? tmp_slice : final_slice;
 					RID dst_tex = (p % 2 == 0) ? final_slice : tmp_slice;
-
-					AtrousUBO aubo = {};
-					MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
-					aubo.screen_size[0] = screen_size.x;
-					aubo.screen_size[1] = screen_size.y;
-					aubo.step_size = steps[p];
-					aubo.phi_color = phis[p];
-					rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+					AtrousPassPC pc = { steps[p], phis[p], 0u, 0u };
 
 					RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_tex }));
 					RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, depth_tex }));
@@ -380,6 +386,7 @@ void RTShadowsEffect::render(
 					RD::ComputeListID cl = rd->compute_list_begin();
 					rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
 					rd->compute_list_bind_uniform_set(cl, uset, 0);
+					rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 					rd->compute_list_dispatch_threads(cl, screen_size.x, screen_size.y, 1);
 					rd->compute_list_end();
 				}

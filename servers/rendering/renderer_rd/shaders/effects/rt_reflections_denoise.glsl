@@ -382,9 +382,17 @@ layout(set = 0, binding = 4, std140) uniform AtrousParams {
 	int step_size;
 	float phi_color;
 	float max_roughness;
-	uint flags; // bit 0: is_final_pass, bit 1: half_res
+	uint flags; // bit 1: half_res
 }
 params;
+
+layout(push_constant, std430) uniform AtrousPassPC {
+	int step_size;
+	float phi_color;
+	uint pass_flags; // bit 0: is_final_pass
+	uint pad0;
+}
+pass_pc;
 
 ivec2 to_full_pixel(ivec2 p) {
 	ivec2 fp = bool(params.flags & 2u) ? (p * 2) : p;
@@ -403,7 +411,7 @@ void main() {
 		return;
 	}
 
-	bool is_final = bool(params.flags & 1u);
+	bool is_final = bool(pass_pc.pass_flags & 1u);
 	ivec2 full_pixel = to_full_pixel(pixel_pos);
 	float center_depth = texelFetch(depth_buffer, full_pixel, 0).x;
 	if (center_depth <= 0.0) {
@@ -465,7 +473,7 @@ void main() {
 	// Scale color stopping and normal tightness with roughness so normal-mapped rough/glossy walls denoise cleanly.
 	float rough_phi_scale = mix(0.6, 1.5, smoothstep(0.04, 0.5, center_rough));
 	float normal_pow = mix(48.0, 8.0, smoothstep(0.04, 0.5, center_rough));
-	float phi_c = params.phi_color * rough_phi_scale * sqrt(max(filtered_var, 0.0)) + 0.02;
+	float phi_c = pass_pc.phi_color * rough_phi_scale * sqrt(max(filtered_var, 0.0)) + 0.02;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
 
@@ -478,7 +486,7 @@ void main() {
 			if (dx == 0 && dy == 0) {
 				continue;
 			}
-			ivec2 p = pixel_pos + ivec2(dx, dy) * params.step_size;
+			ivec2 p = pixel_pos + ivec2(dx, dy) * pass_pc.step_size;
 			if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.trace_size))) {
 				continue;
 			}

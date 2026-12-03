@@ -41,10 +41,70 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
 
 VolumetricCloudsRD *VolumetricCloudsRD::singleton = nullptr;
+
+void VolumetricCloudsRD::_free_rd(RID &r_rid) {
+	if (r_rid.is_valid()) {
+		RD *rd = RD::get_singleton();
+		if (rd) {
+			rd->free_rid(r_rid);
+		}
+		r_rid = RID();
+	}
+}
+
+// --- Reusable triple-buffered tiled octahedral cache ---
+
+void VolumetricCloudsRD::TiledOctmapCache::ensure(int p_size) {
+	if (size == p_size && tex[0].is_valid()) {
+		return;
+	}
+	free_textures();
+
+	size = p_size;
+	write_slot = 0;
+	from_slot = 1;
+	to_slot = 2;
+	tile_idx = 0;
+	blend = 1.0f;
+	needs_full_init = true;
+
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.width = p_size;
+	tf.height = p_size;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+
+	RD *rd = RD::get_singleton();
+	for (int i = 0; i < 3; i++) {
+		tex[i] = rd->texture_create(tf, RD::TextureView());
+	}
+}
+
+void VolumetricCloudsRD::TiledOctmapCache::free_textures() {
+	for (int i = 0; i < 3; i++) {
+		_free_rd(tex[i]);
+	}
+	size = 0;
+	write_slot = 0;
+	from_slot = 1;
+	to_slot = 2;
+	tile_idx = 0;
+	blend = 1.0f;
+	needs_full_init = true;
+}
+
+void VolumetricCloudsRD::TiledOctmapCache::rotate_slots() {
+	int prev_write = write_slot;
+	write_slot = from_slot;
+	from_slot = to_slot;
+	to_slot = prev_write;
+}
 
 // --- Per-viewport buffer management ---
 
@@ -52,24 +112,9 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_volumetric_buffers(const
 	if (render_size == p_size && raw_color.is_valid() && low_depth.is_valid()) {
 		return;
 	}
-	RD *rd = RD::get_singleton();
-	auto free_tex = [&](RID &r) {
-		if (r.is_valid()) {
-			rd->free_rid(r);
-			r = RID();
-		}
-	};
-	free_tex(low_depth);
-	free_tex(raw_color);
-	free_tex(raw_depth);
-	for (int i = 0; i < 2; i++) {
-		free_tex(history_color[i]);
-		free_tex(history_depth[i]);
-	}
+	free_volumetric_buffers();
 
 	render_size = p_size;
-	history_valid = false;
-	history_index = 0;
 
 	RD::TextureFormat tf_low_depth;
 	tf_low_depth.format = RD::DATA_FORMAT_R32_SFLOAT;
@@ -78,20 +123,13 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_volumetric_buffers(const
 	tf_low_depth.height = p_size.y;
 	tf_low_depth.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 
-	RD::TextureFormat tf_col;
+	RD::TextureFormat tf_col = tf_low_depth;
 	tf_col.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	tf_col.texture_type = RD::TEXTURE_TYPE_2D;
-	tf_col.width = p_size.x;
-	tf_col.height = p_size.y;
-	tf_col.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 
-	RD::TextureFormat tf_depth;
+	RD::TextureFormat tf_depth = tf_low_depth;
 	tf_depth.format = RD::DATA_FORMAT_R32G32_SFLOAT;
-	tf_depth.texture_type = RD::TEXTURE_TYPE_2D;
-	tf_depth.width = p_size.x;
-	tf_depth.height = p_size.y;
-	tf_depth.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 
+	RD *rd = RD::get_singleton();
 	low_depth = rd->texture_create(tf_low_depth, RD::TextureView());
 	raw_color = rd->texture_create(tf_col, RD::TextureView());
 	raw_depth = rd->texture_create(tf_depth, RD::TextureView());
@@ -101,47 +139,31 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_volumetric_buffers(const
 	}
 }
 
-void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_sky_baked_buffers(int p_size) {
-	if (sky_baked_size == p_size && sky_baked_tex[0].is_valid()) {
-		return;
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_volumetric_buffers() {
+	_free_rd(low_depth);
+	_free_rd(raw_color);
+	_free_rd(raw_depth);
+	for (int i = 0; i < 2; i++) {
+		_free_rd(history_color[i]);
+		_free_rd(history_depth[i]);
 	}
-	RD *rd = RD::get_singleton();
-	for (int i = 0; i < 3; i++) {
-		if (sky_baked_tex[i].is_valid()) {
-			rd->free_rid(sky_baked_tex[i]);
-			sky_baked_tex[i] = RID();
-		}
-	}
+	render_size = Size2i();
+	history_index = 0;
+	history_valid = false;
+	last_checkerboard = false;
+}
 
-	sky_baked_size = p_size;
-	sky_baked_write_slot = 0;
-	sky_baked_from_slot = 1;
-	sky_baked_to_slot = 2;
-	sky_baked_tile_idx = 0;
-	sky_baked_needs_full_init = true;
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_sky_baked_buffers() {
+	sky_baked.free_textures();
 	sky_baked_fast_preview = false;
-
-	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	tf.texture_type = RD::TEXTURE_TYPE_2D;
-	tf.width = p_size;
-	tf.height = p_size;
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-
-	for (int i = 0; i < 3; i++) {
-		sky_baked_tex[i] = rd->texture_create(tf, RD::TextureView());
-	}
+	sky_baked_refine_fast = false;
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 	if (shadow_map_size == p_size && shadow_map.is_valid()) {
 		return;
 	}
-	RD *rd = RD::get_singleton();
-	if (shadow_map.is_valid()) {
-		rd->free_rid(shadow_map);
-		shadow_map = RID();
-	}
+	free_shadow_map();
 
 	shadow_map_size = p_size;
 	RD::TextureFormat tf;
@@ -150,18 +172,23 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 	tf.width = p_size;
 	tf.height = p_size;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-	shadow_map = rd->texture_create(tf, RD::TextureView());
+	shadow_map = RD::get_singleton()->texture_create(tf, RD::TextureView());
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_shadow_map() {
+	_free_rd(shadow_map);
+	shadow_map_size = 0;
+	shadow_params.active = false;
+	shadow_params.shadow_map = RID();
+	shadow_params.inv_size = 0.0f;
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_vol_shadow_map(int p_size, int p_slices) {
 	if (vol_shadow_size == p_size && vol_shadow_slices == p_slices && vol_shadow_map.is_valid()) {
 		return;
 	}
-	RD *rd = RD::get_singleton();
-	if (vol_shadow_map.is_valid()) {
-		rd->free_rid(vol_shadow_map);
-		vol_shadow_map = RID();
-	}
+	free_vol_shadow_map();
+
 	vol_shadow_size = p_size;
 	vol_shadow_slices = p_slices;
 	RD::TextureFormat tf;
@@ -171,42 +198,24 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_vol_shadow_map(int p_siz
 	tf.height = p_size;
 	tf.depth = p_slices;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-	vol_shadow_map = rd->texture_create(tf, RD::TextureView());
+	vol_shadow_map = RD::get_singleton()->texture_create(tf, RD::TextureView());
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_vol_shadow_map() {
+	_free_rd(vol_shadow_map);
+	vol_shadow_size = 0;
+	vol_shadow_slices = 0;
+	shadow_params.vol_active = false;
+	shadow_params.vol_shadow_map = RID();
+	shadow_params.vol_inv_size = 0.0f;
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::free_buffers() {
-	RD *rd = RD::get_singleton();
-	if (!rd) {
-		return;
-	}
-	auto free_tex = [&](RID &r) {
-		if (r.is_valid()) {
-			rd->free_rid(r);
-			r = RID();
-		}
-	};
-	free_tex(low_depth);
-	free_tex(raw_color);
-	free_tex(raw_depth);
-	for (int i = 0; i < 2; i++) {
-		free_tex(history_color[i]);
-		free_tex(history_depth[i]);
-	}
-	for (int i = 0; i < 3; i++) {
-		free_tex(sky_baked_tex[i]);
-	}
-	free_tex(shadow_map);
-	free_tex(vol_shadow_map);
-	render_size = Size2i();
-	sky_baked_size = 0;
-	shadow_map_size = 0;
-	vol_shadow_size = 0;
-	vol_shadow_slices = 0;
+	free_volumetric_buffers();
+	free_sky_baked_buffers();
+	free_shadow_map();
+	free_vol_shadow_map();
 	shadow_params = CloudShadowParams();
-	history_valid = false;
-	last_checkerboard = false;
-	sky_baked_needs_full_init = true;
-	sky_baked_fast_preview = false;
 }
 
 // --- VolumetricCloudsRD lifecycle ---
@@ -231,11 +240,12 @@ void VolumetricCloudsRD::init() {
 	ERR_FAIL_NULL(rd);
 
 	{
-		Vector<String> noise_modes;
-		noise_modes.push_back("\n#define MODE_SHAPE_3D\n");
-		noise_modes.push_back("\n#define MODE_DETAIL_3D\n");
-		noise_modes.push_back("\n#define MODE_WEATHER_2D\n");
-		noise_modes.push_back("\n#define MODE_DOWNSAMPLE_3D\n");
+		Vector<String> noise_modes = {
+			"\n#define MODE_SHAPE_3D\n",
+			"\n#define MODE_DETAIL_3D\n",
+			"\n#define MODE_WEATHER_2D\n",
+			"\n#define MODE_DOWNSAMPLE_3D\n",
+		};
 		noise_shader.initialize(noise_modes);
 		noise_shader_version = noise_shader.version_create();
 		for (int i = 0; i < 4; i++) {
@@ -244,8 +254,7 @@ void VolumetricCloudsRD::init() {
 	}
 
 	{
-		Vector<String> modes;
-		modes.push_back("");
+		Vector<String> modes = { "" };
 
 		prepass_shader.initialize(modes);
 		prepass_shader_version = prepass_shader.version_create();
@@ -289,9 +298,7 @@ void VolumetricCloudsRD::init() {
 	}
 
 	{
-		Vector<String> shadow_modes;
-		shadow_modes.push_back("\n#define MODE_SKY_2D\n");
-		shadow_modes.push_back("\n#define MODE_VOLUME_3D\n");
+		Vector<String> shadow_modes = { "\n#define MODE_SKY_2D\n", "\n#define MODE_VOLUME_3D\n" };
 		shadow_shader.initialize(shadow_modes);
 		shadow_shader_version = shadow_shader.version_create();
 		for (int i = 0; i < 2; i++) {
@@ -300,9 +307,7 @@ void VolumetricCloudsRD::init() {
 	}
 
 	{
-		Vector<String> comp_modes;
-		comp_modes.push_back("\n#define MODE_SKY_BAKED\n");
-		comp_modes.push_back("\n#define MODE_VOLUMETRIC\n");
+		Vector<String> comp_modes = { "\n#define MODE_SKY_BAKED\n", "\n#define MODE_VOLUMETRIC\n" };
 		composite_shader.initialize(comp_modes);
 		composite_shader_version = composite_shader.version_create();
 		for (int i = 0; i < 2; i++) {
@@ -311,7 +316,8 @@ void VolumetricCloudsRD::init() {
 	}
 
 	ubo = rd->uniform_buffer_create(sizeof(VolumetricCloudUBO));
-	volume_ssbo = rd->storage_buffer_create(sizeof(CloudVolumeGPU) * MAX_CLOUD_VOLUMES);
+	volume_ssbo = rd->storage_buffer_create(sizeof(LocalVolumeGPU) * MAX_LOCAL_VOLUMES);
+	shadow_volume_ssbo = rd->storage_buffer_create(sizeof(LocalVolumeGPU) * MAX_LOCAL_VOLUMES);
 
 	RD::SamplerState ss_rep;
 	ss_rep.mag_filter = RD::SAMPLER_FILTER_LINEAR;
@@ -344,90 +350,57 @@ void VolumetricCloudsRD::cleanup() {
 		return;
 	}
 
-	RD *rd = RD::get_singleton();
-	if (rd) {
-		auto free_if = [&](RID &r) {
-			if (r.is_valid()) {
-				rd->free_rid(r);
-				r = RID();
-			}
-		};
-		for (int i = 0; i < 4; i++) {
-			free_if(noise_pipelines[i]);
-		}
-		free_if(prepass_pipeline);
-		free_if(sky_baked_pipeline);
-		for (int i = 0; i < 2; i++) {
-			free_if(raymarch_pipelines[i]);
-		}
-		free_if(temporal_pipeline);
-		free_if(denoise_pipeline);
-		for (int i = 0; i < 2; i++) {
-			free_if(shadow_pipelines[i]);
-		}
-		free_if(sky_octmap_pipeline);
-		for (int i = 0; i < 2; i++) {
-			free_if(composite_pipelines[i]);
-		}
-		free_if(ubo);
-		free_if(volume_ssbo);
-		free_if(linear_repeat_sampler);
-		free_if(linear_clamp_sampler);
-		free_if(linear_clamp_mip_sampler);
-		for (int i = 0; i < SHAPE_3D_MIP_LEVELS; i++) {
-			free_if(default_shape_3d_mips[i]);
-		}
-		free_if(default_shape_3d);
-		free_if(default_detail_3d);
-		free_if(default_weather_2d);
-		for (int i = 0; i < 3; i++) {
-			free_if(refl_cloud_octmap[i]);
-		}
-		LocalVector<RID> vol_rids = volume_owner.get_owned_list();
-		for (const RID &r : vol_rids) {
-			CloudVolumeData *vd = volume_owner.get_or_null(r);
-			if (vd) {
-				_free_volume_baked_textures(vd);
-			}
-		}
+	for (int i = 0; i < 4; i++) {
+		_free_rd(noise_pipelines[i]);
+	}
+	_free_rd(prepass_pipeline);
+	_free_rd(sky_baked_pipeline);
+	for (int i = 0; i < 2; i++) {
+		_free_rd(raymarch_pipelines[i]);
+		_free_rd(shadow_pipelines[i]);
+		_free_rd(composite_pipelines[i]);
+	}
+	_free_rd(temporal_pipeline);
+	_free_rd(denoise_pipeline);
+	_free_rd(sky_octmap_pipeline);
+	_free_rd(ubo);
+	_free_rd(volume_ssbo);
+	_free_rd(shadow_volume_ssbo);
+	_free_rd(linear_repeat_sampler);
+	_free_rd(linear_clamp_sampler);
+	_free_rd(linear_clamp_mip_sampler);
+	for (int i = 0; i < SHAPE_3D_MIP_LEVELS; i++) {
+		_free_rd(default_shape_3d_mips[i]);
+	}
+	_free_rd(default_shape_3d);
+	_free_rd(default_detail_3d);
+	_free_rd(default_weather_2d);
+
+	for (KeyValue<RID, ReflectionCacheEntry> &E : refl_caches) {
+		E.value.octmap.free_textures();
+	}
+	refl_caches.clear();
+
+	LocalVector<RID> vol_rids = volume_owner.get_owned_list();
+	for (const RID &r : vol_rids) {
+		_free_volume_baked_textures(volume_owner.get_or_null(r));
 	}
 
-	if (noise_shader_version.is_valid()) {
-		noise_shader.version_free(noise_shader_version);
-		noise_shader_version = RID();
-	}
-	if (prepass_shader_version.is_valid()) {
-		prepass_shader.version_free(prepass_shader_version);
-		prepass_shader_version = RID();
-	}
-	if (sky_baked_shader_version.is_valid()) {
-		sky_baked_shader.version_free(sky_baked_shader_version);
-		sky_baked_shader_version = RID();
-	}
-	if (raymarch_shader_version.is_valid()) {
-		raymarch_shader.version_free(raymarch_shader_version);
-		raymarch_shader_version = RID();
-	}
-	if (temporal_shader_version.is_valid()) {
-		temporal_shader.version_free(temporal_shader_version);
-		temporal_shader_version = RID();
-	}
-	if (denoise_shader_version.is_valid()) {
-		denoise_shader.version_free(denoise_shader_version);
-		denoise_shader_version = RID();
-	}
-	if (composite_shader_version.is_valid()) {
-		composite_shader.version_free(composite_shader_version);
-		composite_shader_version = RID();
-	}
-	if (shadow_shader_version.is_valid()) {
-		shadow_shader.version_free(shadow_shader_version);
-		shadow_shader_version = RID();
-	}
-	if (sky_octmap_shader_version.is_valid()) {
-		sky_octmap_shader.version_free(sky_octmap_shader_version);
-		sky_octmap_shader_version = RID();
-	}
+	auto free_shader = [](auto &p_sh, RID &r_ver) {
+		if (r_ver.is_valid()) {
+			p_sh.version_free(r_ver);
+			r_ver = RID();
+		}
+	};
+	free_shader(noise_shader, noise_shader_version);
+	free_shader(prepass_shader, prepass_shader_version);
+	free_shader(sky_baked_shader, sky_baked_shader_version);
+	free_shader(raymarch_shader, raymarch_shader_version);
+	free_shader(temporal_shader, temporal_shader_version);
+	free_shader(denoise_shader, denoise_shader_version);
+	free_shader(composite_shader, composite_shader_version);
+	free_shader(shadow_shader, shadow_shader_version);
+	free_shader(sky_octmap_shader, sky_octmap_shader_version);
 
 	noises_generated = false;
 	initialized = false;
@@ -539,28 +512,6 @@ void VolumetricCloudsRD::_ensure_default_noises() {
 	noises_generated = true;
 }
 
-void VolumetricCloudsRD::_ensure_refl_octmap() {
-	if (refl_cloud_octmap[0].is_valid()) {
-		return;
-	}
-	RD *rd = RD::get_singleton();
-	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	tf.texture_type = RD::TEXTURE_TYPE_2D;
-	tf.width = REFL_OCTMAP_SIZE;
-	tf.height = REFL_OCTMAP_SIZE;
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-	for (int i = 0; i < 3; i++) {
-		refl_cloud_octmap[i] = rd->texture_create(tf, RD::TextureView());
-	}
-	refl_write_slot = 0;
-	refl_from_slot = 1;
-	refl_to_slot = 2;
-	refl_needs_full_init = true;
-	refl_tile_idx = 0;
-	refl_blend = 1.0f;
-}
-
 RID VolumetricCloudsRD::allocate_rid() {
 	return cloud_owner.allocate_rid();
 }
@@ -572,114 +523,20 @@ void VolumetricCloudsRD::initialize_rid(RID p_rid) {
 void VolumetricCloudsRD::free_rid(RID p_rid) {
 	if (cloud_owner.owns(p_rid)) {
 		cloud_owner.free(p_rid);
+		for (KeyValue<RID, ReflectionCacheEntry> &E : refl_caches) {
+			if (E.value.last_cloud_rid == p_rid) {
+				E.value.last_cloud_rid = RID();
+				E.value.last_cloud_version = 0;
+				E.value.octmap.free_textures();
+			}
+		}
 	}
 }
 
-void VolumetricCloudsRD::set_parameters(RID p_rid, const Dictionary &p_params) {
+void VolumetricCloudsRD::set_parameters(RID p_rid, const RenderingServerTypes::VolumetricCloudParams &p_params) {
 	CloudData *cd = cloud_owner.get_or_null(p_rid);
 	ERR_FAIL_NULL(cd);
-
-	auto rf = [&](const char *k, float &v) {
-		if (p_params.has(k)) {
-			v = float(p_params[k]);
-		}
-	};
-	auto ri = [&](const char *k, int &v) {
-		if (p_params.has(k)) {
-			v = int(p_params[k]);
-		}
-	};
-	auto rb = [&](const char *k, bool &v) {
-		if (p_params.has(k)) {
-			v = bool(p_params[k]);
-		}
-	};
-	auto rc = [&](const char *k, Color &v) {
-		if (p_params.has(k)) {
-			v = Color(p_params[k]);
-		}
-	};
-	auto rv2 = [&](const char *k, Vector2 &v) {
-		if (p_params.has(k)) {
-			v = Vector2(p_params[k]);
-		}
-	};
-	auto rrid = [&](const char *k, RID &v) {
-		if (p_params.has(k)) {
-			v = p_params[k];
-		}
-	};
-
-	rb("enabled", cd->enabled);
-	ri("render_mode", cd->render_mode);
-	rf("coverage", cd->coverage);
-	rf("density", cd->density);
-	rf("sharpness", cd->sharpness);
-	rf("cloud_floor", cd->cloud_floor);
-	rf("cloud_ceiling", cd->cloud_ceiling);
-	rf("cloud_scale", cd->cloud_scale);
-	rf("weather_noise_scale", cd->weather_noise_scale);
-	rf("shape_noise_scale", cd->shape_noise_scale);
-	rf("detail_noise_scale", cd->detail_noise_scale);
-	rf("vertical_noise_detail", cd->vertical_noise_detail);
-
-	rf("detail_erosion", cd->detail_erosion);
-	rf("detail_inversion_height", cd->detail_inversion_height);
-	rf("coverage_density_influence", cd->coverage_density_influence);
-	rf("curl_strength", cd->curl_strength);
-	rf("cloud_type_influence", cd->cloud_type_influence);
-	rf("cloud_type_scale", cd->cloud_type_scale);
-	rf("cloud_type_bias", cd->cloud_type_bias);
-	rf("cloud_type_contrast", cd->cloud_type_contrast);
-
-	rb("weather_map_as_mask", cd->weather_map_as_mask);
-	rf("weather_map_world_size", cd->weather_map_world_size);
-
-	rf("light_absorption", cd->light_absorption);
-	rf("powder_strength", cd->powder_strength);
-	rf("anisotropy", cd->anisotropy);
-	rf("back_anisotropy", cd->back_anisotropy);
-	ri("multi_scatter_octaves", cd->multi_scatter_octaves);
-	rf("ambient_occlusion_strength", cd->ambient_occlusion_strength);
-	rf("silver_lining_intensity", cd->silver_lining_intensity);
-	rc("ambient_color", cd->ambient_color);
-	rf("ambient_sky_affect", cd->ambient_sky_affect);
-	rf("aerial_perspective_distance", cd->aerial_perspective_distance);
-	rb("sky_ibl_enabled", cd->sky_ibl_enabled);
-	rf("sky_reflection_affect", cd->sky_reflection_affect);
-	rf("sky_ambient_affect", cd->sky_ambient_affect);
-
-	rv2("wind_direction", cd->wind_direction);
-	rf("wind_speed", cd->wind_speed);
-	rf("detail_wind_speed", cd->detail_wind_speed);
-
-	rb("cast_shadows", cd->cast_shadows);
-	ri("shadow_map_size", cd->shadow_map_size);
-	rf("shadow_coverage_radius", cd->shadow_coverage_radius);
-	rf("shadow_strength", cd->shadow_strength);
-	rb("shadow_pcf_filter", cd->shadow_pcf_filter);
-	rb("god_rays_enabled", cd->god_rays_enabled);
-	rf("god_rays_intensity", cd->god_rays_intensity);
-	rf("god_rays_density", cd->god_rays_density);
-	rf("god_rays_max_distance", cd->god_rays_max_distance);
-	rf("god_rays_threshold", cd->god_rays_threshold);
-	rf("god_rays_shadow_darkening", cd->god_rays_shadow_darkening);
-
-	ri("resolution_scale", cd->resolution_scale);
-	rb("checkerboard_rendering", cd->checkerboard_rendering);
-	ri("max_steps", cd->max_steps);
-	ri("light_steps", cd->light_steps);
-	rf("temporal_blend", cd->temporal_blend);
-	rf("spatial_denoise_strength", cd->spatial_denoise_strength);
-	ri("sky_baked_resolution", cd->sky_baked_resolution);
-	ri("sky_baked_update_frames", cd->sky_baked_update_frames);
-
-	rrid("weather_map", cd->weather_map);
-	rrid("height_profile_1", cd->height_profile_1);
-	rrid("height_profile_2", cd->height_profile_2);
-	rrid("shape_noise", cd->shape_noise);
-	rrid("detail_noise", cd->detail_noise);
-
+	static_cast<RenderingServerTypes::VolumetricCloudParams &>(*cd) = p_params;
 	cd->version++;
 }
 
@@ -688,24 +545,15 @@ RID VolumetricCloudsRD::allocate_volume_rid() {
 }
 
 void VolumetricCloudsRD::initialize_volume_rid(RID p_rid) {
-	volume_owner.initialize_rid(p_rid, CloudVolumeData());
+	volume_owner.initialize_rid(p_rid, LocalVolumeData());
 }
 
-void VolumetricCloudsRD::_free_volume_baked_textures(CloudVolumeData *p_vd) {
+void VolumetricCloudsRD::_free_volume_baked_textures(LocalVolumeData *p_vd) {
 	if (!p_vd) {
 		return;
 	}
-	RD *rd = RD::get_singleton();
-	if (rd) {
-		if (p_vd->baked_albedo_density_3d.is_valid()) {
-			rd->free_rid(p_vd->baked_albedo_density_3d);
-		}
-		if (p_vd->baked_emission_3d.is_valid()) {
-			rd->free_rid(p_vd->baked_emission_3d);
-		}
-	}
-	p_vd->baked_albedo_density_3d = RID();
-	p_vd->baked_emission_3d = RID();
+	_free_rd(p_vd->baked_albedo_density_3d);
+	_free_rd(p_vd->baked_emission_3d);
 	p_vd->baked_res = 0;
 	p_vd->baked_material = RID();
 	p_vd->baked_version = 0;
@@ -714,89 +562,41 @@ void VolumetricCloudsRD::_free_volume_baked_textures(CloudVolumeData *p_vd) {
 
 void VolumetricCloudsRD::free_volume_rid(RID p_rid) {
 	if (volume_owner.owns(p_rid)) {
-		CloudVolumeData *vd = volume_owner.get_or_null(p_rid);
-		_free_volume_baked_textures(vd);
+		_free_volume_baked_textures(volume_owner.get_or_null(p_rid));
 		volume_owner.free(p_rid);
 	}
 }
 
 void VolumetricCloudsRD::set_volume_transform(RID p_rid, const Transform3D &p_transform) {
-	CloudVolumeData *vd = volume_owner.get_or_null(p_rid);
-	if (!vd) {
-		return;
+	LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
+	if (vd) {
+		vd->transform = p_transform;
 	}
-	vd->transform = p_transform;
 }
 
 void VolumetricCloudsRD::set_volume_visible(RID p_rid, bool p_visible) {
-	CloudVolumeData *vd = volume_owner.get_or_null(p_rid);
-	if (!vd) {
-		return;
+	LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
+	if (vd) {
+		vd->visible = p_visible;
 	}
-	vd->visible = p_visible;
 }
 
-void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const Dictionary &p_params) {
-	CloudVolumeData *vd = volume_owner.get_or_null(p_rid);
+void VolumetricCloudsRD::set_volume_scenario(RID p_rid, RID p_scenario) {
+	LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
+	if (vd) {
+		vd->scenario = p_scenario;
+	}
+}
+
+void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const RenderingServerTypes::LocalVolumeParams &p_params) {
+	LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
 	if (!vd) {
 		return;
 	}
-	auto rf = [&](const char *k, float &v) {
-		if (p_params.has(k)) {
-			v = float(p_params[k]);
-		}
-	};
-	auto ri = [&](const char *k, int &v) {
-		if (p_params.has(k)) {
-			v = int(p_params[k]);
-		}
-	};
-	auto rb = [&](const char *k, bool &v) {
-		if (p_params.has(k)) {
-			v = bool(p_params[k]);
-		}
-	};
-
-	ri("shape", vd->shape);
-	ri("blend_mode", vd->blend_mode);
-	if (p_params.has("size")) {
-		vd->size = Vector3(p_params["size"]);
-	}
-	rf("edge_fade", vd->edge_fade);
-	rf("density", vd->density);
-	rf("coverage", vd->coverage);
-	rf("noise_scale", vd->noise_scale);
-	rf("detail_erosion", vd->detail_erosion);
-	if (p_params.has("albedo_color")) {
-		vd->albedo_color = Color(p_params["albedo_color"]);
-	}
-	rf("absorption", vd->absorption);
-	rf("anisotropy", vd->anisotropy);
-	if (p_params.has("emission_color")) {
-		vd->emission_color = Color(p_params["emission_color"]);
-	}
-	rf("emission_energy", vd->emission_energy);
-	rf("emission_threshold", vd->emission_threshold);
-	if (p_params.has("wind_direction")) {
-		vd->wind_direction = Vector2(p_params["wind_direction"]);
-	}
-	rf("wind_speed", vd->wind_speed);
-	rb("cast_shadow", vd->cast_shadow);
-	rb("receive_shadow", vd->receive_shadow);
-	rf("shadow_strength", vd->shadow_strength);
-	rf("shadow_softness", vd->shadow_softness);
-	if (p_params.has("material")) {
-		RID new_mat = p_params["material"];
-		if (new_mat != vd->material) {
-			vd->material = new_mat;
-			if (!vd->material.is_valid()) {
-				_free_volume_baked_textures(vd);
-			}
-		}
-	}
-	ri("bake_resolution", vd->bake_resolution);
-	if (p_params.has("scenario")) {
-		vd->scenario = p_params["scenario"];
+	RID old_mat = vd->material;
+	static_cast<RenderingServerTypes::LocalVolumeParams &>(*vd) = p_params;
+	if (old_mat != vd->material && !vd->material.is_valid()) {
+		_free_volume_baked_textures(vd);
 	}
 }
 
@@ -808,13 +608,13 @@ bool VolumetricCloudsRD::is_sky_cloud_active(RID p_cloud_rid) const {
 	return cd != nullptr && cd->enabled && cd->density > 0.0001f && cd->coverage > 0.0001f;
 }
 
-bool VolumetricCloudsRD::has_visible_cloud_volumes() const {
+bool VolumetricCloudsRD::has_visible_local_volumes() const {
 	if (!initialized || volume_owner.get_rid_count() == 0) {
 		return false;
 	}
 	LocalVector<RID> rids = volume_owner.get_owned_list();
 	for (const RID &r : rids) {
-		const CloudVolumeData *vd = volume_owner.get_or_null(r);
+		const LocalVolumeData *vd = volume_owner.get_or_null(r);
 		if (!vd || !vd->visible) {
 			continue;
 		}
@@ -832,14 +632,7 @@ bool VolumetricCloudsRD::is_cloud_active(RID p_cloud_rid) const {
 	if (!initialized) {
 		return false;
 	}
-	if (has_visible_cloud_volumes()) {
-		return true;
-	}
-	if (!p_cloud_rid.is_valid()) {
-		return false;
-	}
-	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
-	return cd != nullptr && cd->enabled && cd->density > 0.0001f && cd->coverage > 0.0001f;
+	return has_visible_local_volumes() || is_sky_cloud_active(p_cloud_rid);
 }
 
 bool VolumetricCloudsRD::is_sky_ibl_active(RID p_cloud_rid) const {
@@ -859,7 +652,94 @@ float VolumetricCloudsRD::get_sky_ambient_affect(RID p_cloud_rid) const {
 	return (cd && cd->sky_ibl_enabled) ? CLAMP(cd->sky_ambient_affect, 0.0f, 1.0f) : 0.0f;
 }
 
-int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance, RID *r_custom_ad, RID *r_custom_em) {
+void VolumetricCloudsRD::mark_inactive(const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_clear_shadows) const {
+	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		return;
+	}
+	Ref<VolumetricCloudBuffers> cb = p_render_buffers->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	if (cb.is_null()) {
+		return;
+	}
+	cb->history_valid = false;
+	if (p_clear_shadows) {
+		cb->shadow_params.active = false;
+		cb->shadow_params.inv_size = 0.0f;
+		cb->shadow_params.vol_active = false;
+		cb->shadow_params.vol_inv_size = 0.0f;
+		cb->shadow_params.clear_local_vol_shadows();
+	}
+}
+
+int VolumetricCloudsRD::select_directional_lights(const RenderDataRD *p_render_data, DirectionalLightPick r_out[2], bool p_skip_sky_only, bool p_skip_light_only, bool p_apply_exposure) {
+	r_out[0] = DirectionalLightPick();
+	r_out[1] = DirectionalLightPick();
+	r_out[1].dir = Vector3(0.0f, -1.0f, 0.0f);
+
+	LightStorage *light_storage = LightStorage::get_singleton();
+	if (!light_storage || !p_render_data || !p_render_data->lights) {
+		return 0;
+	}
+
+	const bool physical_units = RendererSceneRenderRD::get_singleton() && RendererSceneRenderRD::get_singleton()->is_using_physical_light_units();
+	float exposure_norm = 1.0f;
+	if (p_apply_exposure && p_render_data->camera_attributes.is_valid() && RSG::camera_attributes) {
+		exposure_norm = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+	}
+
+	int count = 0;
+	const PagedArray<RID> &lights = *p_render_data->lights;
+	for (uint32_t i = 0; i < lights.size(); i++) {
+		if (!light_storage->owns_light_instance(lights[i])) {
+			continue;
+		}
+		RID base = light_storage->light_instance_get_base_light(lights[i]);
+		if (!base.is_valid() || light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
+			continue;
+		}
+		if (light_storage->light_is_negative(base)) {
+			continue;
+		}
+		RSE::LightDirectionalSkyMode sky_mode = light_storage->light_directional_get_sky_mode(base);
+		if (p_skip_sky_only && sky_mode == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+			continue;
+		}
+		if (p_skip_light_only && sky_mode == RSE::LIGHT_DIRECTIONAL_SKY_MODE_LIGHT_ONLY) {
+			continue;
+		}
+
+		float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+		if (physical_units) {
+			e *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
+		}
+		e *= exposure_norm;
+		if (e <= 0.0001f) {
+			continue;
+		}
+
+		Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
+		Vector3 d = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
+		Color c = light_storage->light_get_color(base).srgb_to_linear();
+		float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
+		float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
+		float sc = e * up * lum;
+
+		DirectionalLightPick cand = { d, c, e, sc };
+		if (count == 0) {
+			r_out[0] = cand;
+			count = 1;
+		} else if (cand.score > r_out[0].score) {
+			r_out[1] = r_out[0];
+			r_out[0] = cand;
+			count = 2;
+		} else if (count == 1 || cand.score > r_out[1].score) {
+			r_out[1] = cand;
+			count = 2;
+		}
+	}
+	return count;
+}
+
+int VolumetricCloudsRD::_gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance, RID *r_custom_ad, RID *r_custom_em) {
 	r_has_shadow_volumes = false;
 	if (r_out_aabbs) {
 		r_out_aabbs->clear();
@@ -877,7 +757,8 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 			r_custom_em[s] = default_3d_black;
 		}
 	}
-	if (!initialized || volume_owner.get_rid_count() == 0 || !volume_ssbo.is_valid()) {
+	RID target_ssbo = p_for_shadow ? shadow_volume_ssbo : volume_ssbo;
+	if (!initialized || volume_owner.get_rid_count() == 0 || !target_ssbo.is_valid()) {
 		return 0;
 	}
 
@@ -894,8 +775,7 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 	}
 
 	LocalVector<RID> rids = volume_owner.get_owned_list();
-
-	CloudVolumeGPU gpu_vols[MAX_CLOUD_VOLUMES];
+	LocalVolumeGPU gpu_vols[MAX_LOCAL_VOLUMES];
 	int count = 0;
 	int add_count = 0;
 	int custom_slot_count = 0;
@@ -903,10 +783,10 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 	Fog *fog_singleton = Fog::get_singleton();
 
 	for (const RID &r : rids) {
-		if (count >= MAX_CLOUD_VOLUMES) {
+		if (count >= MAX_LOCAL_VOLUMES) {
 			break;
 		}
-		CloudVolumeData *vd = volume_owner.get_or_null(r);
+		LocalVolumeData *vd = volume_owner.get_or_null(r);
 		if (!vd || !vd->visible) {
 			continue;
 		}
@@ -923,11 +803,10 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 			continue;
 		}
 
-		Vector3 half_size = Vector3(MAX(vd->size.x, 0.1f), MAX(vd->size.y, 0.1f), MAX(vd->size.z, 0.1f)) * 0.5f;
+		Vector3 half_size = Vector3(MAX(vd->size.x, 0.01f), MAX(vd->size.y, 0.01f), MAX(vd->size.z, 0.01f)) * 0.5f;
 		AABB world_aabb;
 		if ((!p_for_shadow && frustum_planes.size() == 6) || use_shadow_dist_cull || (r_out_aabbs != nullptr && vd->blend_mode == 0)) {
-			AABB local_aabb(-half_size, half_size * 2.0f);
-			world_aabb = vd->transform.xform(local_aabb);
+			world_aabb = vd->transform.xform(AABB(-half_size, half_size * 2.0f));
 		}
 		if (use_shadow_dist_cull && !world_aabb.intersects(shadow_dist_aabb)) {
 			continue;
@@ -945,7 +824,7 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 			}
 		}
 
-		// Optional local object-space 3D baking for custom FogMaterial / shader_type fog.
+		// Optional local object-space 3D baking for custom FogMaterial / ShaderMaterial (shader_type fog).
 		int mat_slot = -1;
 		if (vd->material.is_valid() && fog_singleton && custom_slot_count < MAX_CUSTOM_MATERIAL_SLOTS) {
 			uint64_t mat_ver = 0;
@@ -971,17 +850,21 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 						(vd->baked_size != vd->size) ||
 						(vd->baked_shape != vd->shape) ||
 						(mat_uses_time && vd->baked_time != p_time);
+				bool bake_ok = (vd->baked_material == vd->material && vd->baked_albedo_density_3d.is_valid() && vd->baked_emission_3d.is_valid());
 				if (needs_bake) {
-					if (fog_singleton->bake_fog_material_to_local_3d(vd->material, vd->transform, vd->size, vd->shape, vd->baked_albedo_density_3d, vd->baked_emission_3d, res, p_time)) {
+					bake_ok = fog_singleton->bake_fog_material_to_local_3d(vd->material, vd->transform, vd->size, vd->shape, vd->baked_albedo_density_3d, vd->baked_emission_3d, res, p_time);
+					if (bake_ok) {
 						vd->baked_material = vd->material;
 						vd->baked_version = mat_ver;
 						vd->baked_transform = vd->transform;
 						vd->baked_size = vd->size;
 						vd->baked_shape = vd->shape;
 						vd->baked_time = p_time;
+					} else {
+						_free_volume_baked_textures(vd);
 					}
 				}
-				if (vd->baked_albedo_density_3d.is_valid() && vd->baked_emission_3d.is_valid()) {
+				if (bake_ok && vd->baked_albedo_density_3d.is_valid() && vd->baked_emission_3d.is_valid()) {
 					mat_slot = custom_slot_count++;
 					if (r_custom_ad) {
 						r_custom_ad[mat_slot] = vd->baked_albedo_density_3d;
@@ -990,11 +873,14 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 						r_custom_em[mat_slot] = vd->baked_emission_3d;
 					}
 				}
+			} else if (vd->baked_albedo_density_3d.is_valid() || vd->baked_emission_3d.is_valid()) {
+				// Material replaced with a non-fog material: free stale baked 3D textures.
+				_free_volume_baked_textures(vd);
 			}
 		}
 
 		Transform3D inv_xform = vd->transform.affine_inverse();
-		CloudVolumeGPU &gv = gpu_vols[count];
+		LocalVolumeGPU &gv = gpu_vols[count];
 		gv.inv_xform_row0[0] = inv_xform.basis.rows[0][0];
 		gv.inv_xform_row0[1] = inv_xform.basis.rows[0][1];
 		gv.inv_xform_row0[2] = inv_xform.basis.rows[0][2];
@@ -1031,16 +917,19 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		gv.wind_detail_shadow[1] = wdir.y * vd->wind_speed * t_sec;
 		gv.wind_detail_shadow[2] = CLAMP(vd->detail_erosion, 0.0f, 1.0f);
 		gv.wind_detail_shadow[3] = vd->cast_shadow ? CLAMP(vd->shadow_strength, 0.0f, 1.0f) : 0.0f;
+
 		gv.shadow_optical[0] = CLAMP(vd->shadow_softness, 0.0f, 1.0f);
 		gv.shadow_optical[1] = CLAMP(vd->absorption, 0.05f, 10.0f);
 		gv.shadow_optical[2] = CLAMP(vd->anisotropy, -0.8f, 0.95f);
 		gv.shadow_optical[3] = CLAMP(vd->emission_threshold, 0.0f, 0.95f);
+
 		Color em_lin = vd->emission_color.srgb_to_linear();
 		float em_e = MAX(vd->emission_energy, 0.0f);
 		gv.emission_rgb_energy[0] = em_lin.r * em_e;
 		gv.emission_rgb_energy[1] = em_lin.g * em_e;
 		gv.emission_rgb_energy[2] = em_lin.b * em_e;
 		gv.emission_rgb_energy[3] = em_e;
+
 		gv.custom_params[0] = float(mat_slot);
 		gv.custom_params[1] = vd->receive_shadow ? 1.0f : 0.0f;
 		gv.custom_params[2] = 0.0f;
@@ -1063,8 +952,79 @@ int VolumetricCloudsRD::_gather_cloud_volumes(const RenderDataRD *p_render_data,
 		return 0;
 	}
 
-	RD::get_singleton()->buffer_update(volume_ssbo, 0, sizeof(CloudVolumeGPU) * count, gpu_vols);
+	RD::get_singleton()->buffer_update(target_ssbo, 0, sizeof(LocalVolumeGPU) * count, gpu_vols);
 	return count;
+}
+
+void VolumetricCloudsRD::_gather_local_lights(const RenderDataRD *p_render_data, const LocalVector<AABB> &p_vol_aabbs, const Vector3 &p_cam_pos, VolumetricCloudUBO &r_u) const {
+	LightStorage *light_storage = LightStorage::get_singleton();
+	uint32_t local_omni_count = 0;
+	uint32_t local_spot_count = 0;
+	uint32_t local_area_count = 0;
+
+	if (light_storage != nullptr && p_vol_aabbs.size() > 0) {
+		auto overlaps_volumes = [&](const Vector3 &p_pos, float p_radius) -> bool {
+			Vector3 rvec(p_radius, p_radius, p_radius);
+			AABB laabb(p_pos - rvec, rvec * 2.0f);
+			for (uint32_t vi = 0; vi < p_vol_aabbs.size(); vi++) {
+				if (p_vol_aabbs[vi].intersects(laabb)) {
+					return true;
+				}
+			}
+			return false;
+		};
+
+		auto gather_list = [&](uint32_t p_total, auto p_get_rid, bool p_add_area_ext, uint32_t *r_indices, uint32_t &r_count, uint32_t p_max) {
+			float scores[16] = {};
+			for (uint32_t idx = 0; idx < p_total; idx++) {
+				RID li = p_get_rid(idx);
+				if (!li.is_valid() || !light_storage->owns_light_instance(li)) {
+					continue;
+				}
+				RID base = light_storage->light_instance_get_base_light(li);
+				if (!base.is_valid() || light_storage->light_is_negative(base)) {
+					continue;
+				}
+				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+				float radius = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+				if (p_add_area_ext) {
+					radius += light_storage->light_area_get_size(base).length() * 0.5f;
+				}
+				if (e <= 0.001f || radius <= 0.05f) {
+					continue;
+				}
+				Vector3 pos = light_storage->light_instance_get_base_transform(li).origin;
+				if (!overlaps_volumes(pos, radius)) {
+					continue;
+				}
+				float sc_val = (e * radius) / MAX(pos.distance_to(p_cam_pos), 1.0f);
+				if (r_count < p_max) {
+					r_indices[r_count] = idx;
+					scores[r_count] = sc_val;
+					r_count++;
+				} else {
+					uint32_t worst = 0;
+					for (uint32_t k = 1; k < p_max; k++) {
+						if (scores[k] < scores[worst]) {
+							worst = k;
+						}
+					}
+					if (sc_val > scores[worst]) {
+						r_indices[worst] = idx;
+						scores[worst] = sc_val;
+					}
+				}
+			}
+		};
+
+		gather_list(light_storage->get_omni_light_count(), [&](uint32_t i) { return light_storage->get_omni_light_instance_rid(i); }, false, r_u.local_omni_indices, local_omni_count, 16);
+		gather_list(light_storage->get_spot_light_count(), [&](uint32_t i) { return light_storage->get_spot_light_instance_rid(i); }, false, r_u.local_spot_indices, local_spot_count, 8);
+		gather_list(light_storage->get_area_light_count(), [&](uint32_t i) { return light_storage->get_area_light_instance_rid(i); }, true, r_u.local_area_indices, local_area_count, 8);
+	}
+
+	r_u.local_light_counts[0] = (light_storage && light_storage->get_omni_light_buffer().is_valid()) ? local_omni_count : 0;
+	r_u.local_light_counts[1] = (light_storage && light_storage->get_spot_light_buffer().is_valid()) ? local_spot_count : 0;
+	r_u.local_light_counts[2] = (light_storage && light_storage->get_area_light_buffer().is_valid()) ? local_area_count : 0;
 }
 
 void VolumetricCloudsRD::_store_matrix(const Projection &p_mat, float *r_out) {
@@ -1088,12 +1048,29 @@ VolumetricCloudsRD::CloudShadowParams VolumetricCloudsRD::get_shadow_params(cons
 	if (cb.is_null()) {
 		return CloudShadowParams();
 	}
-	bool sky_ok = cb->shadow_params.active && cb->shadow_params.shadow_map.is_valid();
-	bool vol_ok = cb->shadow_params.vol_active && cb->shadow_params.vol_shadow_map.is_valid();
-	if (!sky_ok && !vol_ok) {
+	CloudShadowParams out = cb->shadow_params;
+	if (out.local_vol_shadow_count > 0) {
+		RD *rd = RD::get_singleton();
+		bool local_valid = rd != nullptr && out.local_vol_shadow_ssbo.is_valid() && (!out.local_vol_shape_tex.is_valid() || rd->texture_is_valid(out.local_vol_shape_tex));
+		if (local_valid) {
+			for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
+				if (out.local_vol_custom_ad[s].is_valid() && !rd->texture_is_valid(out.local_vol_custom_ad[s])) {
+					local_valid = false;
+					break;
+				}
+			}
+		}
+		if (!local_valid) {
+			out.clear_local_vol_shadows();
+		}
+	}
+	bool sky_ok = out.active && out.shadow_map.is_valid();
+	bool vol_ok = out.vol_active && out.vol_shadow_map.is_valid();
+	bool local_vol_ok = out.local_vol_shadow_count > 0 && out.local_vol_shadow_ssbo.is_valid();
+	if (!sky_ok && !vol_ok && !local_vol_ok) {
 		return CloudShadowParams();
 	}
-	return cb->shadow_params;
+	return out;
 }
 
 VolumetricCloudsRD::TransparentOcclusionData VolumetricCloudsRD::get_transparent_occlusion_data(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
@@ -1211,6 +1188,7 @@ void VolumetricCloudsRD::_fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const C
 	r_u.silver_lining_intensity = CLAMP(p_cd->silver_lining_intensity, 0.0f, 2.0f);
 	r_u.has_height_profile_1 = p_tex.has_hp1 ? 1.0f : 0.0f;
 	r_u.has_height_profile_2 = p_tex.has_hp2 ? 1.0f : 0.0f;
+	r_u.exposure_scale = 1.0f;
 }
 
 void VolumetricCloudsRD::_dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height) {
@@ -1236,7 +1214,7 @@ void VolumetricCloudsRD::_dispatch_sky_baked(RID p_target_tex, const CloudData *
 }
 
 void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time) {
-	if (!p_render_data || p_render_data->render_buffers.is_null()) {
+	if (!initialized || !p_render_data || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
 		return;
 	}
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
@@ -1246,7 +1224,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	}
 
 	const CloudData *cd = p_cloud_rid.is_valid() ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
-	if (!cd && has_visible_cloud_volumes()) {
+	if (!cd && has_visible_local_volumes()) {
 		cd = &_get_standalone_cloud_data();
 	}
 	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
@@ -1254,65 +1232,58 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 	LocalVector<AABB> vol_aabbs;
 	RID shadow_custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
 	float vol_shadow_max_dist = MAX(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/shadow_max_distance"), 50.0f);
-	int shadow_vol_count = (cd != nullptr) ? _gather_cloud_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs, vol_shadow_max_dist, shadow_custom_ad, nullptr) : 0;
+	int shadow_vol_count = (cd != nullptr) ? _gather_local_volumes(p_render_data, p_time, true, has_shadow_volumes, &vol_aabbs, vol_shadow_max_dist, shadow_custom_ad, nullptr) : 0;
 	bool need_sky_shadows = has_sky_cloud && cd != nullptr && cd->cast_shadows && cd->shadow_strength > 0.001f;
 	bool need_god_rays = has_sky_cloud && cd != nullptr && cd->god_rays_enabled && (cd->god_rays_intensity > 0.001f || cd->god_rays_shadow_darkening > 0.001f) && cd->god_rays_density > 0.001f;
 	bool need_vol_shadows = cd != nullptr && has_shadow_volumes && shadow_vol_count > 0 && vol_aabbs.size() > 0;
-	if (!cd || (!need_sky_shadows && !need_god_rays && !need_vol_shadows) || p_render_data->reflection_probe.is_valid()) {
+	if (!cd || (!need_sky_shadows && !need_god_rays && !need_vol_shadows)) {
 		if (cb.is_valid()) {
-			cb->shadow_params.active = false;
-			cb->shadow_params.inv_size = 0.0f;
-			cb->shadow_params.vol_active = false;
-			cb->shadow_params.vol_inv_size = 0.0f;
+			cb->free_shadow_map();
+			cb->free_vol_shadow_map();
+			cb->shadow_params.clear_local_vol_shadows();
 		}
 		return;
 	}
 
 	_ensure_default_noises();
-
 	if (cb.is_null()) {
 		cb.instantiate();
 		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
 	}
 
-	// Resolve primary active directional light (Sun or Moon above horizon).
-	Vector3 sun_dir = Vector3(0.0f, 0.707f, 0.707f);
-	float best_score = -1.0f;
-	LightStorage *light_storage = LightStorage::get_singleton();
-	if (light_storage && p_render_data->lights) {
-		const PagedArray<RID> &lights = *p_render_data->lights;
-		for (uint32_t i = 0; i < lights.size(); i++) {
-			if (!light_storage->owns_light_instance(lights[i])) {
-				continue;
-			}
-			RID base = light_storage->light_instance_get_base_light(lights[i]);
-			if (!base.is_valid() || light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
-				continue;
-			}
-			Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
-			Vector3 d = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
-			Color c = light_storage->light_get_color(base).srgb_to_linear();
-			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
-			float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
-			float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
-			float score = e * up * lum;
-			if (score > best_score) {
-				best_score = score;
-				sun_dir = d;
-			}
-		}
+	ResolvedCloudTextures tex = _resolve_cloud_textures(cd);
+	if (!tex.default_white_rd.is_valid()) {
+		cb->shadow_params.clear_local_vol_shadows();
+		return;
 	}
 
-	if (sun_dir.y <= 0.01f) {
+	// Publish shadow-casting LocalVolume3D data for analytical local-light shadows (works even with no DirectionalLight3D / sun below horizon).
+	if (need_vol_shadows && shadow_volume_ssbo.is_valid()) {
+		AABB merged_bounds = vol_aabbs[0];
+		for (uint32_t i = 1; i < vol_aabbs.size(); i++) {
+			merged_bounds.merge_with(vol_aabbs[i]);
+		}
+		cb->shadow_params.local_vol_shadow_count = shadow_vol_count;
+		cb->shadow_params.local_vol_shadow_ssbo = shadow_volume_ssbo;
+		cb->shadow_params.local_vol_shape_tex = tex.shape_rd;
+		for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
+			cb->shadow_params.local_vol_custom_ad[s] = shadow_custom_ad[s];
+		}
+		cb->shadow_params.local_vol_shadow_bounds_center = merged_bounds.get_center();
+		cb->shadow_params.local_vol_shadow_bounds_radius = merged_bounds.size.length() * 0.5f;
+	} else {
+		cb->shadow_params.clear_local_vol_shadows();
+	}
+
+	// Resolve primary scene-affecting directional light (skip SKY_ONLY and negative lights).
+	DirectionalLightPick dir_picks[2];
+	int dir_count = select_directional_lights(p_render_data, dir_picks, true, false, false);
+	Vector3 sun_dir = (dir_count > 0) ? dir_picks[0].dir : Vector3(0.0f, 0.707f, 0.707f);
+	if (dir_count == 0 || sun_dir.y <= 0.01f) {
 		cb->shadow_params.active = false;
 		cb->shadow_params.inv_size = 0.0f;
 		cb->shadow_params.vol_active = false;
 		cb->shadow_params.vol_inv_size = 0.0f;
-		return;
-	}
-
-	ResolvedCloudTextures tex = _resolve_cloud_textures(cd);
-	if (!tex.default_white_rd.is_valid()) {
 		return;
 	}
 
@@ -1364,13 +1335,12 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
 		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, tex.weather_rd }));
 		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, tex.shape_rd }));
-		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_repeat_sampler, tex.detail_rd }));
-		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, tex.hp1_rd }));
-		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, tex.hp2_rd }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, tex.hp1_rd }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, tex.hp2_rd }));
 
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[0]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6), 0);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
 		rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
 		rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
 		rd->compute_list_end();
@@ -1384,12 +1354,10 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
 		cb->shadow_params.pcf_filter = cd->shadow_pcf_filter;
 	} else {
-		cb->shadow_params.active = false;
-		cb->shadow_params.inv_size = 0.0f;
+		cb->free_shadow_map();
 	}
 
-	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for LocalVolume3D nodes (configured via Project Settings).
-	// Auto-tightly-fitted oblique bounds prevent upward shadow projection, banding, and AABB cutoffs.
+	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for LocalVolume3D nodes.
 	if (need_vol_shadows) {
 		int vol_map_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_map_size"), 64, 512);
 		int vol_map_slices = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_slices"), 4, 32);
@@ -1403,7 +1371,6 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		}
 		vol_max_y = MAX(vol_max_y, vol_min_y + 1.0f);
 
-		// Project all 8 corners of every shadow-casting CloudVolume3D AABB onto y = vol_min_y along (sun_dir.x, dy, sun_dir.z).
 		float min_rx = 1e20f, max_rx = -1e20f;
 		float min_rz = 1e20f, max_rz = -1e20f;
 		for (uint32_t i = 0; i < vol_aabbs.size(); i++) {
@@ -1448,7 +1415,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->vol_shadow_map);
 		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_repeat_sampler, tex.shape_rd }));
-		RD::Uniform u3(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, volume_ssbo);
+		RD::Uniform u3(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, shadow_volume_ssbo);
 		Vector<RID> shadow_ad_ids;
 		for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
 			shadow_ad_ids.push_back(linear_clamp_sampler);
@@ -1471,39 +1438,51 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.vol_min_y = vol_min_y;
 		cb->shadow_params.vol_max_y = vol_max_y;
 	} else {
-		cb->shadow_params.vol_active = false;
-		cb->shadow_params.vol_inv_size = 0.0f;
+		cb->free_vol_shadow_map();
+	}
+}
+
+void VolumetricCloudsRD::free_reflection_cache(RID p_sky_rid) {
+	ReflectionCacheEntry *entry = refl_caches.getptr(p_sky_rid);
+	if (entry) {
+		entry->octmap.free_textures();
+		refl_caches.erase(p_sky_rid);
 	}
 }
 
 bool VolumetricCloudsRD::update_reflection_cache(
+		RID p_sky_rid,
 		RID p_cloud_rid,
+		const RenderDataRD *p_render_data,
 		const Vector3 &p_cam_pos,
-		double p_time,
-		const Vector3 &p_primary_dir,
-		const Color &p_primary_color,
-		float p_primary_energy,
-		const Vector3 &p_secondary_dir,
-		const Color &p_secondary_color,
-		float p_secondary_energy) {
-	if (!is_sky_cloud_active(p_cloud_rid)) {
-		bool was_active = refl_last_cloud_rid.is_valid();
-		refl_last_cloud_rid = RID();
-		refl_last_cloud_version = 0;
-		refl_dirty_counter = 0;
-		return was_active;
+		double p_time) {
+	if (!p_sky_rid.is_valid()) {
+		return false;
 	}
-	const CloudData *cd = cloud_owner.get_or_null(p_cloud_rid);
+	const CloudData *cd = is_sky_cloud_active(p_cloud_rid) ? cloud_owner.get_or_null(p_cloud_rid) : nullptr;
 	if (!cd || !cd->sky_ibl_enabled || (cd->sky_reflection_affect <= 0.0005f && cd->sky_ambient_affect <= 0.0005f)) {
-		bool was_active = refl_last_cloud_rid.is_valid();
-		refl_last_cloud_rid = RID();
-		refl_last_cloud_version = 0;
-		refl_dirty_counter = 0;
-		return was_active;
+		ReflectionCacheEntry *existing = refl_caches.getptr(p_sky_rid);
+		if (existing) {
+			existing->octmap.free_textures();
+			refl_caches.erase(p_sky_rid);
+			return true;
+		}
+		return false;
 	}
 
 	_ensure_default_noises();
-	_ensure_refl_octmap();
+	ReflectionCacheEntry &rc = refl_caches[p_sky_rid];
+	rc.octmap.ensure(REFL_OCTMAP_SIZE);
+
+	// Select un-exposure-normalized sky-visible directional lights (exposure_scale is applied once in composite_to_sky_octmap).
+	DirectionalLightPick picks[2];
+	int dir_count = select_directional_lights(p_render_data, picks, false, true, false);
+	Vector3 p_dir = (dir_count > 0) ? picks[0].dir : Vector3(0.0f, 0.707f, 0.707f);
+	Color p_col = (dir_count > 0) ? picks[0].color : Color(0.0f, 0.0f, 0.0f);
+	float p_energy = (dir_count > 0) ? picks[0].energy : 0.0f;
+	Vector3 s_dir = (dir_count > 1) ? picks[1].dir : Vector3(0.0f, -1.0f, 0.0f);
+	Color s_col = (dir_count > 1) ? picks[1].color : Color(0.0f, 0.0f, 0.0f);
+	float s_energy = (dir_count > 1) ? picks[1].energy : 0.0f;
 
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
 	ERR_FAIL_NULL_V(tex_storage, false);
@@ -1515,61 +1494,56 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	bool use_transmittance_lut = atmos != nullptr && atmos->is_active() && atmos->get_transmittance_lut_rd().is_valid();
 	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : tex.default_white_rd;
 
-	bool light_changed = (1.0f - refl_last_sun_dir.dot(p_primary_dir)) > 1e-4f ||
-			Math::abs(refl_last_primary_energy - p_primary_energy) > 1e-3f ||
-			!refl_last_primary_color.is_equal_approx(p_primary_color) ||
-			(1.0f - refl_last_secondary_dir.dot(p_secondary_dir)) > 1e-4f ||
-			Math::abs(refl_last_secondary_energy - p_secondary_energy) > 1e-3f ||
-			!refl_last_secondary_color.is_equal_approx(p_secondary_color);
-	bool params_or_sun_changed = (refl_last_cloud_rid != p_cloud_rid || refl_last_cloud_version != cd->version || light_changed);
-	if (params_or_sun_changed) {
-		refl_needs_full_init = true;
-		refl_last_cloud_rid = p_cloud_rid;
-		refl_last_cloud_version = cd->version;
-		refl_last_sun_dir = p_primary_dir;
-		refl_last_primary_color = p_primary_color;
-		refl_last_primary_energy = p_primary_energy;
-		refl_last_secondary_dir = p_secondary_dir;
-		refl_last_secondary_color = p_secondary_color;
-		refl_last_secondary_energy = p_secondary_energy;
-		refl_tile_idx = 0;
-		refl_dirty_counter = 0;
+	bool light_changed = (1.0f - rc.last_sun_dir.dot(p_dir)) > 1e-4f ||
+			Math::abs(rc.last_primary_energy - p_energy) > 1e-3f ||
+			!rc.last_primary_color.is_equal_approx(p_col) ||
+			(1.0f - rc.last_secondary_dir.dot(s_dir)) > 1e-4f ||
+			Math::abs(rc.last_secondary_energy - s_energy) > 1e-3f ||
+			!rc.last_secondary_color.is_equal_approx(s_col);
+	if (rc.last_cloud_rid != p_cloud_rid || rc.last_cloud_version != cd->version || light_changed) {
+		rc.octmap.needs_full_init = true;
+		rc.last_cloud_rid = p_cloud_rid;
+		rc.last_cloud_version = cd->version;
+		rc.last_sun_dir = p_dir;
+		rc.last_primary_color = p_col;
+		rc.last_primary_energy = p_energy;
+		rc.last_secondary_dir = s_dir;
+		rc.last_secondary_color = s_col;
+		rc.last_secondary_energy = s_energy;
+		rc.octmap.tile_idx = 0;
+		rc.dirty_counter = 0;
 	}
 
 	bool cloud_moving = cd->wind_speed > 0.01f;
-	bool cam_moving = (p_cam_pos - refl_last_cam_pos).length_squared() > 0.25f;
-	refl_last_cam_pos = p_cam_pos;
-	if (!refl_needs_full_init && !cloud_moving && !cam_moving && refl_tile_idx == 0) {
-		if (refl_blend < 1.0f) {
-			// Smoothly finish cross-fading onto the newest completed snapshot once motion stops.
-			refl_blend = MIN(refl_blend + 0.5f, 1.0f);
+	bool cam_moving = (p_cam_pos - rc.last_cam_pos).length_squared() > 0.25f;
+	rc.last_cam_pos = p_cam_pos;
+	if (!rc.octmap.needs_full_init && !cloud_moving && !cam_moving && rc.octmap.tile_idx == 0) {
+		if (rc.octmap.blend < 1.0f) {
+			rc.octmap.blend = MIN(rc.octmap.blend + 0.5f, 1.0f);
 			return true;
 		}
 		return false;
 	}
 
-	if (refl_needs_full_init || refl_tile_idx == 0) {
-		// Lock camera position and time for the entire 4-tile cycle so all 4 tiles are 100% coherent (zero tearing).
-		refl_cycle_cam_pos = p_cam_pos;
-		refl_cycle_time = p_time;
+	if (rc.octmap.needs_full_init || rc.octmap.tile_idx == 0) {
+		rc.cycle_cam_pos = p_cam_pos;
+		rc.cycle_time = p_time;
 	}
 
 	VolumetricCloudUBO u = {};
-	_fill_cloud_common_ubo(u, cd, tex, refl_cycle_time);
-	u.cam_pos[0] = refl_cycle_cam_pos.x;
-	u.cam_pos[1] = refl_cycle_cam_pos.y;
-	u.cam_pos[2] = refl_cycle_cam_pos.z;
+	_fill_cloud_common_ubo(u, cd, tex, rc.cycle_time);
+	u.cam_pos[0] = rc.cycle_cam_pos.x;
+	u.cam_pos[1] = rc.cycle_cam_pos.y;
+	u.cam_pos[2] = rc.cycle_cam_pos.z;
 
-	u.sun_direction[0] = p_primary_dir.x;
-	u.sun_direction[1] = p_primary_dir.y;
-	u.sun_direction[2] = p_primary_dir.z;
-	u.sun_energy = p_primary_energy;
-	u.sun_color[0] = p_primary_color.r;
-	u.sun_color[1] = p_primary_color.g;
-	u.sun_color[2] = p_primary_color.b;
+	u.sun_direction[0] = p_dir.x;
+	u.sun_direction[1] = p_dir.y;
+	u.sun_direction[2] = p_dir.z;
+	u.sun_energy = p_energy;
+	u.sun_color[0] = p_col.r;
+	u.sun_color[1] = p_col.g;
+	u.sun_color[2] = p_col.b;
 
-	// Disable high-frequency 3D detail erosion & curl in the 192x192 reflection cache to suppress
-	// temporal shimmering and skip 3D detail fetches; compensate coverage/density/sharpness to match main view.
 	const float detail_comp = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
 	u.coverage = CLAMP(cd->coverage - detail_comp * 0.16f, 0.0f, 1.0f);
 	u.density = MAX(cd->density * (1.0f - detail_comp * 0.15f), 0.0f);
@@ -1577,77 +1551,69 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.curl_strength = 0.0f;
 	u.sharpness *= 0.35f;
 
-	// Lightweight 24-step march on 192x192 (2x2 = 4 tiles of 96x96 -> ~0.04 ms/frame!).
 	u.max_steps = 24;
 	u.light_steps = 4;
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 
-	u.secondary_light_dir[0] = p_secondary_dir.x;
-	u.secondary_light_dir[1] = p_secondary_dir.y;
-	u.secondary_light_dir[2] = p_secondary_dir.z;
-	u.secondary_light_energy = p_secondary_energy;
-	u.secondary_light_color[0] = p_secondary_color.r;
-	u.secondary_light_color[1] = p_secondary_color.g;
-	u.secondary_light_color[2] = p_secondary_color.b;
+	u.secondary_light_dir[0] = s_dir.x;
+	u.secondary_light_dir[1] = s_dir.y;
+	u.secondary_light_dir[2] = s_dir.z;
+	u.secondary_light_energy = s_energy;
+	u.secondary_light_color[0] = s_col.r;
+	u.secondary_light_color[1] = s_col.g;
+	u.secondary_light_color[2] = s_col.b;
 
 	u.atmos_earth_radius_km = (atmos != nullptr) ? atmos->get_parameters().earth_radius_km : 6371.0f;
 	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
 	u.transmittance_lut_active = use_transmittance_lut ? 1.0f : 0.0f;
-
 	u.sky_baked_size[0] = REFL_OCTMAP_SIZE;
 	u.sky_baked_size[1] = REFL_OCTMAP_SIZE;
 
-	constexpr int GRID_DIM = 2; // 2x2 = 4 tiles of 96x96 pixels -> full coherent hemisphere every 4 frames!
+	constexpr int GRID_DIM = 2;
 	constexpr int TOTAL_TILES = GRID_DIM * GRID_DIM;
 	constexpr int TILE_W = REFL_OCTMAP_SIZE / GRID_DIM;
 	bool should_dirty_sky = false;
-
 	RD *rd = RD::get_singleton();
 
 	rd->draw_command_begin_label("VolumetricCloud: Update Triple-Buffered Reflection Cache");
-	if (refl_needs_full_init) {
+	if (rc.octmap.needs_full_init) {
 		u.tile_offset[0] = 0;
 		u.tile_offset[1] = 0;
 		u.tile_size[0] = REFL_OCTMAP_SIZE;
 		u.tile_size[1] = REFL_OCTMAP_SIZE;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-		// Raymarch once into slot 0 and copy to slots 1 & 2 instead of raymarching 3x.
-		_dispatch_sky_baked(refl_cloud_octmap[0], cd, tex, sky_lut_rd, trans_lut_rd, REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE);
-		rd->texture_copy(refl_cloud_octmap[0], refl_cloud_octmap[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
-		rd->texture_copy(refl_cloud_octmap[0], refl_cloud_octmap[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
-		refl_needs_full_init = false;
-		refl_tile_idx = 0;
-		refl_blend = 1.0f;
-		refl_dirty_counter = 0;
+		_dispatch_sky_baked(rc.octmap.tex[0], cd, tex, sky_lut_rd, trans_lut_rd, REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE);
+		rd->texture_copy(rc.octmap.tex[0], rc.octmap.tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
+		rd->texture_copy(rc.octmap.tex[0], rc.octmap.tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
+		rc.octmap.needs_full_init = false;
+		rc.octmap.tile_idx = 0;
+		rc.octmap.blend = 1.0f;
+		rc.dirty_counter = 0;
 		should_dirty_sky = true;
 	} else {
-		int tx = refl_tile_idx % GRID_DIM;
-		int ty = refl_tile_idx / GRID_DIM;
+		int tx = rc.octmap.tile_idx % GRID_DIM;
+		int ty = rc.octmap.tile_idx / GRID_DIM;
 		u.tile_offset[0] = tx * TILE_W;
 		u.tile_offset[1] = ty * TILE_W;
 		u.tile_size[0] = TILE_W;
 		u.tile_size[1] = TILE_W;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-		_dispatch_sky_baked(refl_cloud_octmap[refl_write_slot], cd, tex, sky_lut_rd, trans_lut_rd, TILE_W, TILE_W);
+		_dispatch_sky_baked(rc.octmap.tex[rc.octmap.write_slot], cd, tex, sky_lut_rd, trans_lut_rd, TILE_W, TILE_W);
 
-		refl_tile_idx++;
-		refl_blend = float(refl_tile_idx) / float(TOTAL_TILES);
-		if (refl_tile_idx >= TOTAL_TILES) {
-			refl_tile_idx = 0;
-			int prev_write = refl_write_slot;
-			refl_write_slot = refl_from_slot;
-			refl_from_slot = refl_to_slot;
-			refl_to_slot = prev_write;
-			refl_blend = 0.0f;
+		rc.octmap.tile_idx++;
+		rc.octmap.blend = float(rc.octmap.tile_idx) / float(TOTAL_TILES);
+		if (rc.octmap.tile_idx >= TOTAL_TILES) {
+			rc.octmap.tile_idx = 0;
+			rc.octmap.rotate_slots();
+			rc.octmap.blend = 0.0f;
 		}
 
-		// Smoothly refresh SkyRD every 2 frames while camera moves, or every 8 frames when only wind drifts.
-		refl_dirty_counter++;
+		rc.dirty_counter++;
 		uint32_t interval = cam_moving ? 2u : 8u;
-		if (refl_dirty_counter >= interval) {
-			refl_dirty_counter = 0;
+		if (rc.dirty_counter >= interval) {
+			rc.dirty_counter = 0;
 			should_dirty_sky = true;
 		}
 	}
@@ -1657,14 +1623,17 @@ bool VolumetricCloudsRD::update_reflection_cache(
 }
 
 void VolumetricCloudsRD::composite_to_sky_octmap(
+		RID p_sky_rid,
 		RID p_octmap_view,
 		const Size2i &p_octmap_size,
 		float p_border_size_y,
 		float p_exposure_scale,
+		const Basis &p_sky_orientation,
 		RID p_cloud_rid,
 		float p_cloud_affect,
 		float p_hdr_limit_ratio) {
-	if (!is_sky_ibl_active(p_cloud_rid) || p_cloud_affect <= 0.0005f || !p_octmap_view.is_valid() || !refl_cloud_octmap[0].is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
+	const ReflectionCacheEntry *rc = refl_caches.getptr(p_sky_rid);
+	if (!rc || !rc->octmap.is_valid() || !is_sky_ibl_active(p_cloud_rid) || p_cloud_affect <= 0.0005f || !p_octmap_view.is_valid() || p_octmap_size.x <= 0 || p_octmap_size.y <= 0) {
 		return;
 	}
 
@@ -1679,21 +1648,27 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 		float cloud_affect;
 		float hdr_limit_ratio;
 		float pad0;
+		float sky_orient_row0[4];
+		float sky_orient_row1[4];
+		float sky_orient_row2[4];
 	} so = {
 		{ p_octmap_size.x, p_octmap_size.y },
 		p_border_size_y,
 		p_exposure_scale,
-		CLAMP(refl_blend, 0.0f, 1.0f),
+		CLAMP(rc->octmap.blend, 0.0f, 1.0f),
 		CLAMP(p_cloud_affect, 0.0f, 1.0f),
 		MAX(p_hdr_limit_ratio, 0.0f),
-		0.0f
+		0.0f,
+		{ p_sky_orientation.rows[0][0], p_sky_orientation.rows[0][1], p_sky_orientation.rows[0][2], 0.0f },
+		{ p_sky_orientation.rows[1][0], p_sky_orientation.rows[1][1], p_sky_orientation.rows[1][2], 0.0f },
+		{ p_sky_orientation.rows[2][0], p_sky_orientation.rows[2][1], p_sky_orientation.rows[2][2], 0.0f },
 	};
 
 	rd->draw_command_begin_label("VolumetricCloud: Composite Reflection Cache to Sky Octmap");
 	RID sh = sky_octmap_shader.version_get_shader(sky_octmap_shader_version, 0);
 	RD::Uniform u0(RD::UNIFORM_TYPE_IMAGE, 0, p_octmap_view);
-	RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, refl_cloud_octmap[refl_from_slot] }));
-	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, refl_cloud_octmap[refl_to_slot] }));
+	RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, rc->octmap.tex[rc->octmap.from_slot] }));
+	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, rc->octmap.tex[rc->octmap.to_slot] }));
 
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, sky_octmap_pipeline);
@@ -1704,8 +1679,301 @@ void VolumetricCloudsRD::composite_to_sky_octmap(
 	rd->draw_command_end_label();
 }
 
+void VolumetricCloudsRD::_render_sky_baked(
+		Ref<VolumetricCloudBuffers> &p_cb,
+		const CloudData *p_cd,
+		const ResolvedCloudTextures &p_tex,
+		RID p_cloud_rid,
+		const Vector3 &p_sun_dir,
+		RID p_full_color,
+		RID p_full_depth,
+		const Size2i &p_full_size,
+		RID p_sky_lut_rd,
+		RID p_trans_lut_rd,
+		RID p_vfog_rd,
+		RID p_cloud_shadow_rd,
+		VolumetricCloudUBO &r_u) {
+	int baked_res = CLAMP(p_cd->sky_baked_resolution, 256, 2048);
+	p_cb->sky_baked.ensure(baked_res);
+
+	bool was_already_primed = !p_cb->sky_baked.needs_full_init && p_cb->last_render_mode == 0;
+	bool resource_changed = (p_cb->last_cloud_rid != p_cloud_rid);
+	bool sun_jumped = (1.0f - p_cb->last_sun_dir.dot(p_sun_dir)) > 0.005f;
+	bool params_changed = (p_cb->last_cloud_version != p_cd->version);
+	if (!was_already_primed || resource_changed || sun_jumped) {
+		p_cb->sky_baked.needs_full_init = true;
+		p_cb->sky_baked_fast_preview = false;
+		p_cb->sky_baked_refine_fast = false;
+		p_cb->last_cloud_version = p_cd->version;
+		p_cb->last_sun_dir = p_sun_dir;
+	} else if (params_changed) {
+		p_cb->sky_baked.needs_full_init = true;
+		p_cb->sky_baked_fast_preview = true;
+		p_cb->sky_baked_refine_fast = true;
+		p_cb->last_cloud_version = p_cd->version;
+		p_cb->last_sun_dir = p_sun_dir;
+	}
+
+	int update_frames = CLAMP(p_cd->sky_baked_update_frames, 1, 64);
+	// After a slider drag preview, refine with a faster 4x4 grid so sharp clouds replace preview quickly.
+	int grid_dim = p_cb->sky_baked_refine_fast ? 4 : ((update_frames >= 64) ? 8 : ((update_frames >= 16) ? 4 : 1));
+	int total_tiles = grid_dim * grid_dim;
+	int tile_w = (baked_res + grid_dim - 1) / grid_dim;
+
+	const int orig_max_steps = r_u.max_steps;
+	const int baked_hi_steps = CLAMP(p_cd->max_steps * 3, 160, 224);
+	RD *rd = RD::get_singleton();
+
+	if (p_cb->sky_baked.needs_full_init) {
+		r_u.max_steps = p_cb->sky_baked_fast_preview ? CLAMP(p_cd->max_steps, 48, 96) : baked_hi_steps;
+		r_u.tile_offset[0] = 0;
+		r_u.tile_offset[1] = 0;
+		r_u.tile_size[0] = baked_res;
+		r_u.tile_size[1] = baked_res;
+		r_u.sky_baked_size[0] = baked_res;
+		r_u.sky_baked_size[1] = baked_res;
+		r_u.sky_baked_blend = 1.0f;
+		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+
+		_dispatch_sky_baked(p_cb->sky_baked.tex[0], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, baked_res, baked_res);
+		rd->texture_copy(p_cb->sky_baked.tex[0], p_cb->sky_baked.tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
+		rd->texture_copy(p_cb->sky_baked.tex[0], p_cb->sky_baked.tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
+		p_cb->sky_baked.needs_full_init = false;
+		p_cb->sky_baked_fast_preview = false;
+		p_cb->sky_baked.tile_idx = 0;
+	} else {
+		r_u.max_steps = baked_hi_steps;
+		int tx = p_cb->sky_baked.tile_idx % grid_dim;
+		int ty = p_cb->sky_baked.tile_idx / grid_dim;
+		r_u.tile_offset[0] = tx * tile_w;
+		r_u.tile_offset[1] = ty * tile_w;
+		r_u.tile_size[0] = MIN(tile_w, baked_res - r_u.tile_offset[0]);
+		r_u.tile_size[1] = MIN(tile_w, baked_res - r_u.tile_offset[1]);
+		r_u.sky_baked_size[0] = baked_res;
+		r_u.sky_baked_size[1] = baked_res;
+		r_u.sky_baked_blend = float(p_cb->sky_baked.tile_idx) / float(total_tiles);
+		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+
+		_dispatch_sky_baked(p_cb->sky_baked.tex[p_cb->sky_baked.write_slot], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, r_u.tile_size[0], r_u.tile_size[1]);
+
+		p_cb->sky_baked.tile_idx++;
+		if (p_cb->sky_baked.tile_idx >= total_tiles) {
+			p_cb->sky_baked.tile_idx = 0;
+			p_cb->sky_baked.rotate_slots();
+			p_cb->last_sun_dir = p_sun_dir;
+			if (p_cb->sky_baked_refine_fast) {
+				// Copy the refined hi-step slot into from_slot instead of aliasing slot indices (preserves 3-slot ring).
+				rd->texture_copy(
+						p_cb->sky_baked.tex[p_cb->sky_baked.to_slot],
+						p_cb->sky_baked.tex[p_cb->sky_baked.from_slot],
+						Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
+				p_cb->sky_baked_refine_fast = false;
+			}
+		}
+	}
+
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	RID comp_sh = composite_shader.version_get_shader(composite_shader_version, 0);
+	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_full_color);
+	RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, p_full_depth }));
+	RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_cb->sky_baked.tex[p_cb->sky_baked.from_slot] }));
+	RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_cb->sky_baked.tex[p_cb->sky_baked.to_slot] }));
+	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, p_vfog_rd }));
+	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd }));
+	RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd }));
+
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
+	rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+	rd->compute_list_dispatch(cl, (p_full_size.x + 7) / 8, (p_full_size.y + 7) / 8, 1);
+	rd->compute_list_end();
+
+	r_u.max_steps = orig_max_steps;
+}
+
+void VolumetricCloudsRD::_render_volumetric(
+		Ref<VolumetricCloudBuffers> &p_cb,
+		const CloudData *p_cd,
+		const ResolvedCloudTextures &p_tex,
+		RID p_cloud_rid,
+		bool p_has_sky_cloud,
+		int p_volume_count,
+		bool p_use_hwrt_shadows,
+		const RTShadowSettings *p_rt_shadows,
+		RID p_full_color,
+		RID p_full_depth,
+		const Size2i &p_full_size,
+		const Size2i &p_low_size,
+		RID p_sky_lut_rd,
+		RID p_trans_lut_rd,
+		RID p_vfog_rd,
+		RID p_cloud_shadow_rd,
+		const RID *p_custom_ad,
+		const RID *p_custom_em,
+		RID p_dir_shadow_rd,
+		RID p_dir_light_buf,
+		RID p_shadow_atlas_rd,
+		RID p_omni_light_buf,
+		RID p_spot_light_buf,
+		RID p_area_light_buf,
+		RID p_area_atlas_rd,
+		VolumetricCloudUBO &r_u) {
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+
+	p_cb->ensure_volumetric_buffers(p_low_size);
+	const bool use_checkerboard = p_cd->checkerboard_rendering;
+	r_u.sky_cloud_active = (p_cd->render_mode != 0 && p_has_sky_cloud) ? 1.0f : 0.0f;
+	r_u.checkerboard_mode = use_checkerboard ? (1u + (p_cb->frame_index & 1u)) : 0u;
+	r_u.history_valid = (p_cb->history_valid && p_cb->last_render_mode == p_cd->render_mode && p_cb->last_cloud_rid == p_cloud_rid && p_cb->last_checkerboard == use_checkerboard) ? 1.0f : 0.0f;
+	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+
+	// Pass 0: Conservative Furthest-Depth Prepass (full_depth -> low_depth linear scene_dist).
+	{
+		RID sh = prepass_shader.version_get_shader(prepass_shader_version, 0);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, p_full_depth }));
+		RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, p_cb->low_depth);
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, prepass_pipeline);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2), 0);
+		rd->compute_list_dispatch(cl, (p_low_size.x + 7) / 8, (p_low_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+	}
+
+	// Pass 1: Physical Beer-Lambert Raymarch (low-res, optional 2x checkerboard half-width dispatch).
+	{
+		int rm_variant = 0;
+		RID rt_scene_set;
+		RID rt_texture_set;
+#ifdef RAYTRACING_ENABLED
+		if (p_use_hwrt_shadows && p_volume_count > 0 && p_rt_shadows != nullptr && p_rt_shadows->hwrt_scene != nullptr) {
+			RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
+			if (rt_sh.is_valid()) {
+				rt_scene_set = p_rt_shadows->hwrt_scene->get_scene_uniform_set(rt_sh, 1);
+				rt_texture_set = p_rt_shadows->hwrt_scene->get_texture_uniform_set(rt_sh, 2);
+				if (rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
+					rm_variant = 1;
+				} else {
+					rt_scene_set = RID();
+					rt_texture_set = RID();
+				}
+			}
+		}
+#endif
+		RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, rm_variant);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_cb->raw_color);
+		RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, p_cb->raw_depth);
+		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_cb->low_depth }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_sky_lut_rd }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ p_cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, p_tex.weather_rd }));
+		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, p_tex.shape_rd }));
+		RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, p_tex.detail_rd }));
+		RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, p_tex.hp1_rd }));
+		RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, p_tex.hp2_rd }));
+		RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd }));
+		RD::Uniform u11(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd }));
+		RD::Uniform u12(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, volume_ssbo);
+		Vector<RID> ad_ids;
+		Vector<RID> em_ids;
+		for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
+			ad_ids.push_back(linear_clamp_sampler);
+			ad_ids.push_back(p_custom_ad[s]);
+			em_ids.push_back(linear_clamp_sampler);
+			em_ids.push_back(p_custom_em[s]);
+		}
+		RD::Uniform u13(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, ad_ids);
+		RD::Uniform u14(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids);
+		RD::Uniform u15(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, p_dir_shadow_rd }));
+		RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, p_dir_light_buf.is_valid() ? p_dir_light_buf : ubo);
+		RD::Uniform u17(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ linear_clamp_sampler, p_shadow_atlas_rd }));
+		RD::Uniform u18(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_omni_light_buf);
+		RD::Uniform u19(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_spot_light_buf);
+		RD::Uniform u20(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_area_light_buf);
+		RD::Uniform u21(RD::UNIFORM_TYPE_TEXTURE, 21, p_area_atlas_rd);
+		RD::Uniform u22(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_mip_sampler);
+
+		int dispatch_x = use_checkerboard ? (((p_low_size.x + 1) / 2 + 7) / 8) : ((p_low_size.x + 7) / 8);
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, u20, u21, u22), 0);
+		if (rm_variant == 1 && rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
+			rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
+			rd->compute_list_bind_uniform_set(cl, rt_texture_set, 2);
+		}
+		rd->compute_list_dispatch(cl, dispatch_x, (p_low_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+	}
+
+	// Pass 2: Sub-pixel Catmull-Rom Temporal Resolve + Variance Clipping (+ Checkerboard reconstruction).
+	int prev_idx = p_cb->history_index;
+	int curr_idx = 1 - prev_idx;
+	{
+		RID sh = temporal_shader.version_get_shader(temporal_shader_version, 0);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, p_cb->raw_color }));
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, p_cb->raw_depth }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_cb->history_color[prev_idx] }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_cb->history_depth[prev_idx] }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_IMAGE, 5, p_cb->history_color[curr_idx]);
+		RD::Uniform u6(RD::UNIFORM_TYPE_IMAGE, 6, p_cb->history_depth[curr_idx]);
+		RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, p_cb->low_depth }));
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, temporal_pipeline);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+		rd->compute_list_dispatch(cl, (p_low_size.x + 7) / 8, (p_low_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+	}
+
+	// Pass 3: Render-Resolution Edge-Aware Spatial Denoise (reuses raw_color; skipped when strength == 0).
+	RID final_cloud_color = p_cb->history_color[curr_idx];
+	if (r_u.spatial_denoise_strength > 0.001f) {
+		RID sh = denoise_shader.version_get_shader(denoise_shader_version, 0);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, p_cb->history_color[curr_idx] }));
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, p_cb->history_depth[curr_idx] }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_IMAGE, 3, p_cb->raw_color);
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, denoise_pipeline);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3), 0);
+		rd->compute_list_dispatch(cl, (p_low_size.x + 7) / 8, (p_low_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+		final_cloud_color = p_cb->raw_color;
+	}
+
+	// Pass 4: Depth-Aware Bilateral Upsample + Energy-Conserving Composite.
+	{
+		RID sh = composite_shader.version_get_shader(composite_shader_version, 1);
+		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_full_color);
+		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, p_full_depth }));
+		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, final_cloud_color }));
+		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_cb->history_depth[curr_idx] }));
+		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, p_vfog_rd }));
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[1]);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
+		rd->compute_list_dispatch(cl, (p_full_size.x + 7) / 8, (p_full_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+	}
+
+	p_cb->history_index = curr_idx;
+	p_cb->history_valid = true;
+	p_cb->last_checkerboard = use_checkerboard;
+}
+
 void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows) {
 	if (!is_cloud_active(p_cloud_rid) || !p_render_data || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
+		if (p_render_data && p_render_data->render_buffers.is_valid()) {
+			mark_inactive(p_render_data->render_buffers);
+		}
 		return;
 	}
 
@@ -1728,16 +1996,27 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
 	}
 
-	// Collect directional lights (up to 2: e.g. Sun + Moon) and cloud-overlapping OmniLight3Ds (up to 16).
-	struct DirLightCandidate {
-		Vector3 dir = Vector3(0.0f, 0.707f, 0.707f);
-		Color col = Color(1.0f, 0.96f, 0.90f);
-		float energy = 0.0f;
-		float score = -1.0f;
-	};
-	DirLightCandidate dir_lights[2];
-	int dir_light_count = 0;
+	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
+	bool dummy_shadow = false;
+	LocalVector<AABB> vol_aabbs;
+	RID custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
+	RID custom_em[MAX_CUSTOM_MATERIAL_SLOTS];
+	int volume_count = _gather_local_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs, 0.0f, custom_ad, custom_em);
+	if (!has_sky_cloud && volume_count == 0) {
+		cb->history_valid = false;
+		return;
+	}
 
+	// Select directional lights (with physical light units & camera exposure normalization).
+	DirectionalLightPick dir_lights[2];
+	int dir_light_count = select_directional_lights(p_render_data, dir_lights, false, false, true);
+
+	const float exposure_norm = (p_render_data->camera_attributes.is_valid() && RSG::camera_attributes)
+			? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes)
+			: 1.0f;
+	const bool physical_units = RendererSceneRenderRD::get_singleton() && RendererSceneRenderRD::get_singleton()->is_using_physical_light_units();
+
+	// Collect cloud-overlapping OmniLight3Ds (up to 16) for high-altitude sky clouds.
 	struct PointLightCandidate {
 		Vector3 pos;
 		float range = 0.0f;
@@ -1748,99 +2027,62 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	PointLightCandidate point_lights[16];
 	int point_light_count = 0;
 
-	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
-	bool dummy_shadow = false;
-	LocalVector<AABB> vol_aabbs;
-	RID custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
-	RID custom_em[MAX_CUSTOM_MATERIAL_SLOTS];
-	int volume_count = _gather_cloud_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs, 0.0f, custom_ad, custom_em);
-	if (!has_sky_cloud && volume_count == 0) {
-		cb->history_valid = false;
-		return;
-	}
-
 	Vector3 light_cam_pos = p_render_data->scene_data->cam_transform.origin;
 	LightStorage *light_storage = LightStorage::get_singleton();
-	if (light_storage && p_render_data->lights) {
+	if (has_sky_cloud && light_storage && p_render_data->lights) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
 		for (uint32_t i = 0; i < lights.size(); i++) {
 			if (!light_storage->owns_light_instance(lights[i])) {
 				continue;
 			}
 			RID base = light_storage->light_instance_get_base_light(lights[i]);
-			if (!base.is_valid()) {
+			if (!base.is_valid() || light_storage->light_get_type(base) != RSE::LIGHT_OMNI || light_storage->light_is_negative(base)) {
 				continue;
 			}
-			RSE::LightType ltype = light_storage->light_get_type(base);
-			if (ltype == RSE::LIGHT_DIRECTIONAL) {
-				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
-				Vector3 d = lx.basis.xform(Vector3(0.0f, 0.0f, 1.0f)).normalized();
-				Color c = light_storage->light_get_color(base).srgb_to_linear();
-				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
-				float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
-				float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
-				float sc_val = e * up * lum;
-
-				DirLightCandidate cand = { d, c, e, sc_val };
-				if (dir_light_count == 0) {
-					dir_lights[0] = cand;
-					dir_light_count = 1;
-				} else if (cand.score > dir_lights[0].score) {
-					dir_lights[1] = dir_lights[0];
-					dir_lights[0] = cand;
-					dir_light_count = 2;
-				} else if (dir_light_count == 1 || cand.score > dir_lights[1].score) {
-					dir_lights[1] = cand;
-					dir_light_count = 2;
-				}
-			} else if (ltype == RSE::LIGHT_OMNI && has_sky_cloud) {
-				if (light_storage->light_is_negative(base)) {
-					continue;
-				}
-				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
-				float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-				if (e <= 0.001f || range <= 0.5f) {
-					continue;
-				}
-				Transform3D lx = light_storage->light_instance_get_base_transform(lights[i]);
-				Vector3 pos = lx.origin;
-				// Keep OmniLights that overlap the high-altitude sky cloud layer (LocalVolume3Ds use LightStorage SSBO indices directly).
-				float horiz_r2 = pos.x * pos.x + pos.z * pos.z;
-				float alt_m = pos.y + horiz_r2 / (2.0f * 6371000.0f);
-				if (alt_m + range < cd->cloud_floor || alt_m - range > cd->cloud_ceiling) {
-					continue;
-				}
-				Color c = light_storage->light_get_color(base).srgb_to_linear();
-				float atten = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
-				float cam_dist = MAX(pos.distance_to(light_cam_pos), 1.0f);
-				float pl_score = (e * range) / cam_dist;
-				PointLightCandidate pl = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.0f), pl_score };
-				if (point_light_count < 16) {
-					point_lights[point_light_count++] = pl;
-				} else {
-					int worst_idx = 0;
-					for (int pi = 1; pi < 16; pi++) {
-						if (point_lights[pi].score < point_lights[worst_idx].score) {
-							worst_idx = pi;
-						}
+			float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			if (physical_units) {
+				// Convert OmniLight luminous power (lumens) to luminous intensity (candela), matching LightStorage.
+				e *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY) * (1.0f / (Math::PI * 4.0f));
+			}
+			e *= exposure_norm;
+			float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+			if (e <= 0.001f || range <= 0.5f) {
+				continue;
+			}
+			Vector3 pos = light_storage->light_instance_get_base_transform(lights[i]).origin;
+			float horiz_r2 = pos.x * pos.x + pos.z * pos.z;
+			float alt_m = pos.y + horiz_r2 / (2.0f * 6371000.0f);
+			if (alt_m + range < cd->cloud_floor || alt_m - range > cd->cloud_ceiling) {
+				continue;
+			}
+			Color c = light_storage->light_get_color(base).srgb_to_linear();
+			float atten = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
+			float pl_score = (e * range) / MAX(pos.distance_to(light_cam_pos), 1.0f);
+			PointLightCandidate pl = { pos, range, Color(c.r * e, c.g * e, c.b * e, 1.0f), MAX(atten, 0.0f), pl_score };
+			if (point_light_count < 16) {
+				point_lights[point_light_count++] = pl;
+			} else {
+				int worst_idx = 0;
+				for (int pi = 1; pi < 16; pi++) {
+					if (point_lights[pi].score < point_lights[worst_idx].score) {
+						worst_idx = pi;
 					}
-					if (pl.score > point_lights[worst_idx].score) {
-						point_lights[worst_idx] = pl;
-					}
+				}
+				if (pl.score > point_lights[worst_idx].score) {
+					point_lights[worst_idx] = pl;
 				}
 			}
 		}
 	}
 
 	Vector3 sun_dir = (dir_light_count > 0) ? dir_lights[0].dir : Vector3(0.0f, 0.707f, 0.707f);
-	Color sun_col = (dir_light_count > 0) ? dir_lights[0].col : Color(0.0f, 0.0f, 0.0f);
+	Color sun_col = (dir_light_count > 0) ? dir_lights[0].color : Color(0.0f, 0.0f, 0.0f);
 	float sun_energy = (dir_light_count > 0) ? dir_lights[0].energy : 0.0f;
 
 	Vector3 sec_dir = (dir_light_count > 1) ? dir_lights[1].dir : Vector3(0.0f, -1.0f, 0.0f);
-	Color sec_col = (dir_light_count > 1) ? dir_lights[1].col : Color(0.0f, 0.0f, 0.0f);
+	Color sec_col = (dir_light_count > 1) ? dir_lights[1].color : Color(0.0f, 0.0f, 0.0f);
 	float sec_energy = (dir_light_count > 1) ? dir_lights[1].energy : 0.0f;
 
-	// Resolve optional custom noise & height-profile textures (fallback to built-in procedural noises / analytical profiles).
 	TextureStorage *tex_storage = TextureStorage::get_singleton();
 	ERR_FAIL_NULL(tex_storage);
 	ResolvedCloudTextures tex = _resolve_cloud_textures(cd);
@@ -1864,7 +2106,6 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		}
 	}
 
-	// Resolve AtmosphereRD sky-view & transmittance LUTs (if active).
 	AtmosphereRD *atmos = AtmosphereRD::get_singleton();
 	bool use_sky_lut = atmos != nullptr && atmos->is_active() && atmos->get_sky_view_lut_rd().is_valid();
 	RID sky_lut_rd = use_sky_lut ? atmos->get_sky_view_lut_rd() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
@@ -1876,22 +2117,26 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	int scale_div = (res_scale >= 2) ? 8 : ((res_scale == 1) ? 4 : 2);
 	Size2i low_size(MAX(full_size.x / scale_div, 1), MAX(full_size.y / scale_div, 1));
 
-	// Camera & reprojection matrices (with Vulkan Y-flip & reverse-Z depth correction).
 	Projection correction;
 	correction.set_depth_correction(p_flip_y);
-
 	Projection curr_proj = correction * p_render_data->scene_data->view_projection[0];
 	Projection inv_proj = curr_proj.inverse();
 	Transform3D cam_xform = p_render_data->scene_data->cam_transform;
-
 	Projection prev_proj = correction * p_render_data->scene_data->prev_view_projection[0];
 	Projection prev_view_proj = prev_proj * Projection(p_render_data->scene_data->prev_cam_transform.affine_inverse());
 
 	VolumetricCloudUBO u = {};
 	_fill_cloud_common_ubo(u, cd, tex, p_time);
+	u.exposure_scale = exposure_norm;
+	if (exposure_norm != 1.0f) {
+		u.ambient_color[0] *= exposure_norm;
+		u.ambient_color[1] *= exposure_norm;
+		u.ambient_color[2] *= exposure_norm;
+	}
 	_store_matrix(inv_proj, u.inv_projection);
 	_store_transform(cam_xform, u.cam_transform);
 	_store_matrix(prev_view_proj, u.prev_view_proj);
+	_store_transform(cam_xform.affine_inverse(), u.inv_cam_transform);
 
 	u.cam_pos[0] = cam_xform.origin.x;
 	u.cam_pos[1] = cam_xform.origin.y;
@@ -1917,11 +2162,8 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.spatial_denoise_strength = CLAMP(cd->spatial_denoise_strength, 0.0f, 1.0f);
 
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
-	u.sky_baked_blend = 0.0f;
 	u.sky_baked_size[0] = cd->sky_baked_resolution;
 	u.sky_baked_size[1] = cd->sky_baked_resolution;
-
-	u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode) ? 1.0f : 0.0f;
 	u.z_near = p_render_data->scene_data->z_near;
 	u.z_far = p_render_data->scene_data->z_far;
 
@@ -1937,7 +2179,6 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.atmos_earth_radius_km = (atmos != nullptr) ? atmos->get_parameters().earth_radius_km : 6371.0f;
 	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
 	u.transmittance_lut_active = use_transmittance_lut ? 1.0f : 0.0f;
-	u.rt_shadow_flags = 0u;
 
 	for (int i = 0; i < point_light_count; i++) {
 		u.point_light_pos_range[i][0] = point_lights[i].pos.x;
@@ -1965,9 +2206,11 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.god_rays_density = god_rays_on ? CLAMP(cd->god_rays_density, 0.0f, 4.0f) : 0.0f;
 	u.god_rays_max_distance = MAX(cd->god_rays_max_distance, 500.0f);
 	u.god_rays_threshold = CLAMP(cd->god_rays_threshold, 0.0f, 0.85f);
+	u.god_rays_shadow_darkening = god_rays_on ? CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f) : 0.0f;
+
 	bool receive_shadows_global = GLOBAL_GET_CACHED(bool, "rendering/environment/local_volume/receive_shadows");
-	RID dir_shadow_rd = (light_storage != nullptr && light_storage->directional_shadow_get_texture().is_valid()) ? light_storage->directional_shadow_get_texture() : tex.default_white_rd;
-	RID dir_light_buf = (light_storage != nullptr) ? light_storage->get_directional_light_buffer() : RID();
+	RID dir_shadow_rd = (light_storage && light_storage->directional_shadow_get_texture().is_valid()) ? light_storage->directional_shadow_get_texture() : tex.default_white_rd;
+	RID dir_light_buf = light_storage ? light_storage->get_directional_light_buffer() : RID();
 	bool use_hwrt_shadows = false;
 #ifdef RAYTRACING_ENABLED
 	if (receive_shadows_global && rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->enabled && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && light_storage != nullptr && dir_light_buf.is_valid()) {
@@ -1975,82 +2218,14 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	}
 #endif
 	bool has_raster_dir_shadows = receive_shadows_global && light_storage != nullptr && p_render_data->directional_light_count > 0 && light_storage->directional_shadow_get_texture().is_valid() && dir_light_buf.is_valid();
-	u.god_rays_shadow_darkening = god_rays_on ? CLAMP(cd->god_rays_shadow_darkening, 0.0f, 1.0f) : 0.0f;
 	u.cloud_volume_count = volume_count;
 	u.sky_cloud_active = has_sky_cloud ? 1.0f : 0.0f;
 	u.directional_light_count = (has_raster_dir_shadows || use_hwrt_shadows) ? MIN(p_render_data->directional_light_count, light_storage->get_max_directional_lights()) : 0;
 	if (use_hwrt_shadows) {
 		u.rt_shadow_flags = (p_rt_shadows->colored_translucent ? 1u : 0u) | (CLAMP(p_rt_shadows->max_translucent_bounces, 1u, 32u) << 8u);
 	}
-	_store_transform(cam_xform.affine_inverse(), u.inv_cam_transform);
 
-	// Select top Omni (<=16), Spot (<=8), and Area (<=8) LightStorage SSBO indices overlapping visible LocalVolume3Ds.
-	uint32_t local_omni_count = 0;
-	uint32_t local_spot_count = 0;
-	uint32_t local_area_count = 0;
-	if (light_storage != nullptr && vol_aabbs.size() > 0) {
-		auto overlaps_volumes = [&](const Vector3 &p_pos, float p_radius) -> bool {
-			Vector3 rvec(p_radius, p_radius, p_radius);
-			AABB laabb(p_pos - rvec, rvec * 2.0f);
-			for (uint32_t vi = 0; vi < vol_aabbs.size(); vi++) {
-				if (vol_aabbs[vi].intersects(laabb)) {
-					return true;
-				}
-			}
-			return false;
-		};
-
-		auto insert_top_k = [&](uint32_t p_idx, float p_score, uint32_t *r_indices, float *r_scores, uint32_t &r_count, uint32_t p_max) {
-			if (r_count < p_max) {
-				r_indices[r_count] = p_idx;
-				r_scores[r_count] = p_score;
-				r_count++;
-				return;
-			}
-			uint32_t worst = 0;
-			for (uint32_t k = 1; k < p_max; k++) {
-				if (r_scores[k] < r_scores[worst]) {
-					worst = k;
-				}
-			}
-			if (p_score > r_scores[worst]) {
-				r_indices[worst] = p_idx;
-				r_scores[worst] = p_score;
-			}
-		};
-
-		auto gather_local_lights = [&](uint32_t p_total, auto p_get_rid, bool p_add_area_ext, uint32_t *r_indices, uint32_t &r_count, uint32_t p_max) {
-			float scores[16] = {};
-			for (uint32_t idx = 0; idx < p_total; idx++) {
-				RID li = p_get_rid(idx);
-				if (!li.is_valid() || !light_storage->owns_light_instance(li)) {
-					continue;
-				}
-				RID base = light_storage->light_instance_get_base_light(li);
-				if (!base.is_valid() || light_storage->light_is_negative(base)) {
-					continue;
-				}
-				float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
-				float radius = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-				if (p_add_area_ext) {
-					radius += light_storage->light_area_get_size(base).length() * 0.5f;
-				}
-				if (e <= 0.001f || radius <= 0.05f) {
-					continue;
-				}
-				Vector3 pos = light_storage->light_instance_get_base_transform(li).origin;
-				if (!overlaps_volumes(pos, radius)) {
-					continue;
-				}
-				float sc_val = (e * radius) / MAX(pos.distance_to(light_cam_pos), 1.0f);
-				insert_top_k(idx, sc_val, r_indices, scores, r_count, p_max);
-			}
-		};
-
-		gather_local_lights(light_storage->get_omni_light_count(), [&](uint32_t i) { return light_storage->get_omni_light_instance_rid(i); }, false, u.local_omni_indices, local_omni_count, 16);
-		gather_local_lights(light_storage->get_spot_light_count(), [&](uint32_t i) { return light_storage->get_spot_light_instance_rid(i); }, false, u.local_spot_indices, local_spot_count, 8);
-		gather_local_lights(light_storage->get_area_light_count(), [&](uint32_t i) { return light_storage->get_area_light_instance_rid(i); }, true, u.local_area_indices, local_area_count, 8);
-	}
+	_gather_local_lights(p_render_data, vol_aabbs, light_cam_pos, u);
 
 	RID shadow_atlas_rd = tex.default_white_rd;
 	bool has_shadow_atlas = false;
@@ -2061,272 +2236,33 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 			has_shadow_atlas = true;
 		}
 	}
-	RID omni_light_buf = (light_storage != nullptr && light_storage->get_omni_light_buffer().is_valid()) ? light_storage->get_omni_light_buffer() : volume_ssbo;
-	RID spot_light_buf = (light_storage != nullptr && light_storage->get_spot_light_buffer().is_valid()) ? light_storage->get_spot_light_buffer() : volume_ssbo;
-	RID area_light_buf = (light_storage != nullptr && light_storage->get_area_light_buffer().is_valid()) ? light_storage->get_area_light_buffer() : volume_ssbo;
-	RID area_atlas_rd = (tex_storage != nullptr && tex_storage->area_light_atlas_get_texture().is_valid()) ? tex_storage->area_light_atlas_get_texture() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-
-	u.local_light_counts[0] = (light_storage != nullptr && light_storage->get_omni_light_buffer().is_valid()) ? local_omni_count : 0;
-	u.local_light_counts[1] = (light_storage != nullptr && light_storage->get_spot_light_buffer().is_valid()) ? local_spot_count : 0;
-	u.local_light_counts[2] = (light_storage != nullptr && light_storage->get_area_light_buffer().is_valid()) ? local_area_count : 0;
 	u.local_light_counts[3] = (has_shadow_atlas ? 1u : 0u) | (receive_shadows_global ? 2u : 0u);
 
+	RID omni_light_buf = (light_storage && light_storage->get_omni_light_buffer().is_valid()) ? light_storage->get_omni_light_buffer() : volume_ssbo;
+	RID spot_light_buf = (light_storage && light_storage->get_spot_light_buffer().is_valid()) ? light_storage->get_spot_light_buffer() : volume_ssbo;
+	RID area_light_buf = (light_storage && light_storage->get_area_light_buffer().is_valid()) ? light_storage->get_area_light_buffer() : volume_ssbo;
+	RID area_atlas_rd = (tex_storage && tex_storage->area_light_atlas_get_texture().is_valid()) ? tex_storage->area_light_atlas_get_texture() : tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+
 	RD *rd = RD::get_singleton();
-	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID full_color = rb->get_internal_texture(0);
 	RID full_depth = rb->get_depth_texture(0);
 
+	const bool run_sky_baked = (cd->render_mode == 0 && has_sky_cloud);
+	const bool run_volumetric = ((cd->render_mode != 0 && has_sky_cloud) || volume_count > 0);
+
 	rd->draw_command_begin_label("VolumetricClouds");
 
-	if (cd->render_mode == 0 && has_sky_cloud) {
-		// === RENDER_MODE_SKY_BAKED (Ultra-low-cost tiled octahedral mode) ===
-		int baked_res = CLAMP(cd->sky_baked_resolution, 256, 2048);
-		cb->ensure_sky_baked_buffers(baked_res);
-
-		// Distinguish full startup/snap refreshes from interactive Inspector slider drags & smooth day/night rotation:
-		// - Startup, mode switch, cloud swap, or large sun jump (> ~5.7 deg): immediate full-quality prime (zero rings on frame 0).
-		// - Inspector slider drag (cd->version changed while already primed): fast 1x-step preview (3x lighter) refined by 192-step tiles.
-		// - Smooth sun rotation (<= ~5.7 deg per cycle): handled seamlessly by incremental tiles with zero frame hitches.
-		bool was_already_primed = !cb->sky_baked_needs_full_init && cb->last_render_mode == 0;
-		bool resource_changed = (cb->last_cloud_rid != p_cloud_rid);
-		bool sun_jumped = (1.0f - cb->last_sun_dir.dot(sun_dir)) > 0.005f;
-		bool params_changed = (cb->last_cloud_version != cd->version);
-		if (!was_already_primed || resource_changed || sun_jumped) {
-			cb->sky_baked_needs_full_init = true;
-			cb->sky_baked_fast_preview = false;
-			cb->last_cloud_rid = p_cloud_rid;
-			cb->last_cloud_version = cd->version;
-			cb->last_sun_dir = sun_dir;
-		} else if (params_changed) {
-			cb->sky_baked_needs_full_init = true;
-			cb->sky_baked_fast_preview = true;
-			cb->last_cloud_version = cd->version;
-			cb->last_sun_dir = sun_dir;
-		}
-
-		int update_frames = CLAMP(cd->sky_baked_update_frames, 1, 64);
-		int grid_dim = (update_frames >= 64) ? 8 : ((update_frames >= 16) ? 4 : 1);
-		int total_tiles = grid_dim * grid_dim;
-		int tile_w = (baked_res + grid_dim - 1) / grid_dim;
-
-		// Sky-Baked has no TAA but amortizes work across tiles (1/64 per frame), so use 3x finer steps
-		// (160..224) to eliminate concentric slicing rings at negligible per-frame cost (~0.15 ms).
-		const int orig_max_steps = u.max_steps;
-		const int baked_hi_steps = CLAMP(cd->max_steps * 3, 160, 224);
-
-		if (cb->sky_baked_needs_full_init) {
-			// Full single-frame prime into both blend slots so clouds appear instantaneously.
-			u.max_steps = cb->sky_baked_fast_preview ? CLAMP(cd->max_steps, 48, 96) : baked_hi_steps;
-			u.tile_offset[0] = 0;
-			u.tile_offset[1] = 0;
-			u.tile_size[0] = baked_res;
-			u.tile_size[1] = baked_res;
-			u.sky_baked_size[0] = baked_res;
-			u.sky_baked_size[1] = baked_res;
-			u.sky_baked_blend = 1.0f;
-			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
-
-			// Raymarch once into slot 0 and copy to slots 1 & 2 instead of raymarching 3x.
-			_dispatch_sky_baked(cb->sky_baked_tex[0], cd, tex, sky_lut_rd, trans_lut_rd, baked_res, baked_res);
-			rd->texture_copy(cb->sky_baked_tex[0], cb->sky_baked_tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
-			rd->texture_copy(cb->sky_baked_tex[0], cb->sky_baked_tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
-			cb->sky_baked_needs_full_init = false;
-			cb->sky_baked_fast_preview = false;
-			cb->sky_baked_tile_idx = 0;
-		} else {
-			// Incremental 1-tile-per-frame update (~0.15 ms).
-			u.max_steps = baked_hi_steps;
-			int tx = cb->sky_baked_tile_idx % grid_dim;
-			int ty = cb->sky_baked_tile_idx / grid_dim;
-			u.tile_offset[0] = tx * tile_w;
-			u.tile_offset[1] = ty * tile_w;
-			u.tile_size[0] = MIN(tile_w, baked_res - u.tile_offset[0]);
-			u.tile_size[1] = MIN(tile_w, baked_res - u.tile_offset[1]);
-			u.sky_baked_size[0] = baked_res;
-			u.sky_baked_size[1] = baked_res;
-			u.sky_baked_blend = float(cb->sky_baked_tile_idx) / float(total_tiles);
-			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
-
-			_dispatch_sky_baked(cb->sky_baked_tex[cb->sky_baked_write_slot], cd, tex, sky_lut_rd, trans_lut_rd, u.tile_size[0], u.tile_size[1]);
-
-			cb->sky_baked_tile_idx++;
-			if (cb->sky_baked_tile_idx >= total_tiles) {
-				cb->sky_baked_tile_idx = 0;
-				int prev_write = cb->sky_baked_write_slot;
-				cb->sky_baked_write_slot = cb->sky_baked_from_slot;
-				cb->sky_baked_from_slot = cb->sky_baked_to_slot;
-				cb->sky_baked_to_slot = prev_write;
-				cb->last_sun_dir = sun_dir;
-			}
-		}
-
-		// Composite Sky-Baked clouds onto sky pixels.
-		RID comp_sh = composite_shader.version_get_shader(composite_shader_version, 0);
-		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, full_color);
-		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
-		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_from_slot] }));
-		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->sky_baked_tex[cb->sky_baked_to_slot] }));
-		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, vfog_rd }));
-		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, cloud_shadow_rd }));
-		RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
-
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
-		rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
-		rd->compute_list_end();
-
-		u.max_steps = orig_max_steps;
+	if (run_sky_baked) {
+		_render_sky_baked(cb, cd, tex, p_cloud_rid, sun_dir, full_color, full_depth, full_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, u);
+	} else if (cb->sky_baked.is_valid()) {
+		cb->free_sky_baked_buffers();
 	}
 
-	if ((cd->render_mode != 0 && has_sky_cloud) || volume_count > 0) {
-		// === RENDER_MODE_VOLUMETRIC & Ground CloudVolume3D (Real-time 3D + Sub-Pixel Temporal Denoiser) ===
-		cb->ensure_volumetric_buffers(low_size);
-		const bool use_checkerboard = cd->checkerboard_rendering;
-		u.sky_cloud_active = (cd->render_mode != 0 && has_sky_cloud) ? 1.0f : 0.0f;
-		u.checkerboard_mode = use_checkerboard ? (1u + (cb->frame_index & 1u)) : 0u;
-		u.history_valid = (cb->history_valid && cb->last_render_mode == cd->render_mode && cb->last_cloud_rid == p_cloud_rid && cb->last_checkerboard == use_checkerboard) ? 1.0f : 0.0f;
-		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
-
-		// Pass 0: Conservative Furthest-Depth Prepass (full_depth -> low_depth linear scene_dist).
-		{
-			RID sh = prepass_shader.version_get_shader(prepass_shader_version, 0);
-			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, full_depth }));
-			RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, cb->low_depth);
-
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, prepass_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2), 0);
-			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
-			rd->compute_list_end();
-		}
-
-		// Pass 1: Physical Beer-Lambert Raymarch (low-res, optional 2x checkerboard half-width dispatch).
-		{
-			int rm_variant = 0;
-			RID rt_scene_set;
-			RID rt_texture_set;
-#ifdef RAYTRACING_ENABLED
-			if (use_hwrt_shadows && volume_count > 0) {
-				RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
-				if (rt_sh.is_valid()) {
-					rt_scene_set = p_rt_shadows->hwrt_scene->get_scene_uniform_set(rt_sh, 1);
-					rt_texture_set = p_rt_shadows->hwrt_scene->get_texture_uniform_set(rt_sh, 2);
-					if (rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
-						rm_variant = 1;
-					} else {
-						rt_scene_set = RID();
-						rt_texture_set = RID();
-					}
-				}
-			}
-#endif
-			RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, rm_variant);
-			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->raw_color);
-			RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, cb->raw_depth);
-			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->low_depth }));
-			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, sky_lut_rd }));
-			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, tex.weather_rd }));
-			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, tex.shape_rd }));
-			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, tex.detail_rd }));
-			RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, tex.hp1_rd }));
-			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, tex.hp2_rd }));
-			RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, trans_lut_rd }));
-			RD::Uniform u11(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ linear_clamp_sampler, cloud_shadow_rd }));
-			RD::Uniform u12(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, volume_ssbo);
-			Vector<RID> ad_ids;
-			Vector<RID> em_ids;
-			for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
-				ad_ids.push_back(linear_clamp_sampler);
-				ad_ids.push_back(custom_ad[s]);
-				em_ids.push_back(linear_clamp_sampler);
-				em_ids.push_back(custom_em[s]);
-			}
-			RD::Uniform u13(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, ad_ids);
-			RD::Uniform u14(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids);
-			RD::Uniform u15(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, dir_shadow_rd }));
-			RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, dir_light_buf.is_valid() ? dir_light_buf : ubo);
-			RD::Uniform u17(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ linear_clamp_sampler, shadow_atlas_rd }));
-			RD::Uniform u18(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, omni_light_buf);
-			RD::Uniform u19(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, spot_light_buf);
-			RD::Uniform u20(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, area_light_buf);
-			RD::Uniform u21(RD::UNIFORM_TYPE_TEXTURE, 21, area_atlas_rd);
-			RD::Uniform u22(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_mip_sampler);
-
-			int dispatch_x = use_checkerboard ? (((low_size.x + 1) / 2 + 7) / 8) : ((low_size.x + 7) / 8);
-
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, u20, u21, u22), 0);
-			if (rm_variant == 1 && rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
-				rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
-				rd->compute_list_bind_uniform_set(cl, rt_texture_set, 2);
-			}
-			rd->compute_list_dispatch(cl, dispatch_x, (low_size.y + 7) / 8, 1);
-			rd->compute_list_end();
-		}
-
-		// Pass 2: Sub-pixel Catmull-Rom Temporal Resolve + Variance Clipping (+ Checkerboard reconstruction).
-		int prev_idx = cb->history_index;
-		int curr_idx = 1 - prev_idx;
-		{
-			RID sh = temporal_shader.version_get_shader(temporal_shader_version, 0);
-			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, cb->raw_color }));
-			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, cb->raw_depth }));
-			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, cb->history_color[prev_idx] }));
-			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->history_depth[prev_idx] }));
-			RD::Uniform u5(RD::UNIFORM_TYPE_IMAGE, 5, cb->history_color[curr_idx]);
-			RD::Uniform u6(RD::UNIFORM_TYPE_IMAGE, 6, cb->history_depth[curr_idx]);
-			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, cb->low_depth }));
-
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, temporal_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
-			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
-			rd->compute_list_end();
-		}
-
-		// Pass 3: Render-Resolution Edge-Aware Spatial Denoise (reuses raw_color; skipped when strength == 0).
-		RID final_cloud_color = cb->history_color[curr_idx];
-		if (u.spatial_denoise_strength > 0.001f) {
-			RID sh = denoise_shader.version_get_shader(denoise_shader_version, 0);
-			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, cb->history_color[curr_idx] }));
-			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, cb->history_depth[curr_idx] }));
-			RD::Uniform u3(RD::UNIFORM_TYPE_IMAGE, 3, cb->raw_color);
-
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, denoise_pipeline);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3), 0);
-			rd->compute_list_dispatch(cl, (low_size.x + 7) / 8, (low_size.y + 7) / 8, 1);
-			rd->compute_list_end();
-			final_cloud_color = cb->raw_color;
-		}
-
-		// Pass 4: Depth-Aware Bilateral Upsample + Energy-Conserving Composite.
-		{
-			RID sh = composite_shader.version_get_shader(composite_shader_version, 1);
-			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, full_color);
-			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp_sampler, full_depth }));
-			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, final_cloud_color }));
-			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, cb->history_depth[curr_idx] }));
-			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, vfog_rd }));
-
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[1]);
-			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
-			rd->compute_list_dispatch(cl, (full_size.x + 7) / 8, (full_size.y + 7) / 8, 1);
-			rd->compute_list_end();
-		}
-
-		cb->history_index = curr_idx;
-		cb->history_valid = true;
-		cb->last_checkerboard = use_checkerboard;
+	if (run_volumetric) {
+		_render_volumetric(cb, cd, tex, p_cloud_rid, has_sky_cloud, volume_count, use_hwrt_shadows, p_rt_shadows, full_color, full_depth, full_size, low_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, custom_ad, custom_em, dir_shadow_rd, dir_light_buf, shadow_atlas_rd, omni_light_buf, spot_light_buf, area_light_buf, area_atlas_rd, u);
+	} else if (cb->raw_color.is_valid() || cb->history_valid) {
+		// Free unused volumetric buffers and clear stale history_valid so transparents never sample frozen clouds.
+		cb->free_volumetric_buffers();
 	}
 
 	rd->draw_command_end_label();

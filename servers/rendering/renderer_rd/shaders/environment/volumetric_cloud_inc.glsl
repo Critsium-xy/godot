@@ -78,7 +78,7 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float silver_lining_intensity;
 	float has_height_profile_1;
 	float has_height_profile_2;
-	float _pad_hp;
+	float exposure_scale;
 
 	vec3 secondary_light_dir;
 	float secondary_light_energy;
@@ -183,6 +183,16 @@ float vc_remap(float v, float lo1, float hi1, float lo2, float hi2) {
 	return lo2 + (v - lo1) * (hi2 - lo2) / max(hi1 - lo1, 1e-6);
 }
 
+float vc_vol_procedural_base_density(vec3 world_pos, float shape_w, CloudVolumeGPU v, sampler3D shape_tex) {
+	float cov = v.density_cov_fade_blend.y;
+	float n_scale = max(v.albedo_scale.w, 0.05);
+	vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
+	vec4 shape_s = textureLod(shape_tex, wpos / (24.0 * n_scale), 0.0);
+	float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
+	float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0) * shape_w;
+	return clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+}
+
 // Matches Godot Forward+ / VolumetricFog get_omni_attenuation exactly.
 float vc_omni_attenuation(float dist, float inv_range, float decay) {
 	float nd = dist * inv_range;
@@ -221,7 +231,7 @@ vec3 vc_sample_sky_lut(sampler2D sky_lut, vec3 dir) {
 	vec2 uv;
 	uv.x = phi / (2.0 * VC_PI) + 0.5;
 	uv.y = sqrt(abs(theta) / (VC_PI * 0.5)) * sign(theta) * 0.5 + 0.5;
-	return textureLod(sky_lut, uv, 0.0).rgb;
+	return textureLod(sky_lut, uv, 0.0).rgb * vc.exposure_scale;
 }
 
 // Physical Hillaire 2020 transmittance LUT lookup at cloud altitude for automatic sunrise/sunset color shift.
@@ -244,10 +254,12 @@ vec3 vc_sample_transmittance(sampler2D trans_lut, float altitude_m, float mu) {
 }
 
 // Ray-sphere intersection for planetary cloud shell centered at (0, -earth_radius_m, 0).
+// Factored c = (|oc| - r) * (|oc| + r) avoids float32 catastrophic cancellation near cloud shell tangent planes.
 vec2 vc_ray_sphere_shell(vec3 ro, vec3 rd, float radius) {
 	vec3 oc = ro - vec3(0.0, -vc.earth_radius_m, 0.0);
 	float b = dot(oc, rd);
-	float c = dot(oc, oc) - radius * radius;
+	float r0 = length(oc);
+	float c = (r0 - radius) * (r0 + radius);
 	float disc = b * b - c;
 	if (disc < 0.0) {
 		return vec2(-1.0);

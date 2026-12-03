@@ -5,6 +5,7 @@
 #VERSION_DEFINES
 
 #include "hwrt_scene_inc.glsl"
+#include "rt_common_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -15,9 +16,6 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #define RT_SHADOW_FLAG_COLORED_TRANSLUCENT (1u << 0)
 #define RT_SHADOW_FLAG_ORTHOGONAL (1u << 1)
-
-#define M_PI 3.14159265359
-#define M_TAU 6.28318530718
 
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1) uniform sampler2D normal_roughness_buffer;
@@ -46,13 +44,6 @@ vec3 reconstruct_view_pos(vec2 uv, float depth) {
 	return view_h.xyz / view_h.w;
 }
 
-// Blue-noise-like Interleaved Gradient Noise (spatial) + 32-bit integer fixed-point Martin Roberts R2 (temporal)
-// + Shirley-Chiu concentric disk mapping. Keeps 3x3/5x5 spatial neighborhoods uniformly stratified (preventing
-// low-frequency penumbra boiling and temporal clamp resets) while eliminating periodic 256-frame wrap pops.
-float ign(vec2 p) {
-	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
 vec2 sample_unit_square_r2(ivec2 pixel_pos, uint sample_idx, uint total_samples, uint frame) {
 	uint n = frame * total_samples + sample_idx + 1u;
 	vec2 p = vec2(pixel_pos);
@@ -65,31 +56,8 @@ vec2 sample_unit_square_r2(ivec2 pixel_pos, uint sample_idx, uint total_samples,
 	return fract(spatial + temporal);
 }
 
-vec2 map_square_to_disk_concentric(vec2 u) {
-	vec2 offset = 2.0 * u - 1.0;
-	if (offset.x == 0.0 && offset.y == 0.0) {
-		return vec2(0.0);
-	}
-	float r;
-	float theta;
-	if (abs(offset.x) > abs(offset.y)) {
-		r = offset.x;
-		theta = (M_PI * 0.25) * (offset.y / offset.x);
-	} else {
-		r = offset.y;
-		theta = (M_PI * 0.5) - (M_PI * 0.25) * (offset.x / offset.y);
-	}
-	return r * vec2(cos(theta), sin(theta));
-}
-
 vec2 sample_disk_r2(ivec2 pixel_pos, uint sample_idx, uint total_samples, uint frame) {
 	return map_square_to_disk_concentric(sample_unit_square_r2(pixel_pos, sample_idx, total_samples, frame));
-}
-
-void build_onb(vec3 n, out vec3 tangent, out vec3 bitangent) {
-	vec3 up = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-	tangent = normalize(cross(up, n));
-	bitangent = cross(n, tangent);
 }
 
 vec3 trace_shadow_ray(vec3 origin, vec3 dir, float t_min, float t_max, uint cull_mask, bool allow_colored) {
@@ -97,7 +65,8 @@ vec3 trace_shadow_ray(vec3 origin, vec3 dir, float t_min, float t_max, uint cull
 	uint translucent_hits = 0u;
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, cull_mask, origin, t_min, dir, t_max);
+	// TerminateOnFirstHitEXT lets HW stop immediately on any committed opaque blocker (translucent hits stay uncommitted).
+	rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsTerminateOnFirstHitEXT, cull_mask, origin, t_min, dir, t_max);
 
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {

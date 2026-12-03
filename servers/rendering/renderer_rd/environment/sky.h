@@ -226,6 +226,7 @@ public:
 		void clear_reflection_data();
 		void update_reflection_data(int p_size, int p_mipmaps, bool p_use_array, RID p_base_oct, int p_base_layer, bool p_low_quality, int p_roughness_layers, RD::DataFormat p_texture_format, float p_border_size);
 		void ensure_diffuse_downsample(RD::DataFormat p_texture_format);
+		void free_diffuse_downsample();
 		void create_diffuse_ambient_layer(bool p_use_arrays, uint32_t p_sky_ggx_samples_quality);
 		void create_reflection_fast_filter(bool p_use_arrays);
 		void create_reflection_importance_sample(bool p_use_arrays, int p_base_layer, uint32_t p_sky_ggx_samples_quality);

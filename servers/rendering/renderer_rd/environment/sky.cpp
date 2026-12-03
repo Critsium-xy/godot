@@ -420,6 +420,14 @@ void SkyRD::ReflectionData::ensure_diffuse_downsample(RD::DataFormat p_texture_f
 	}
 }
 
+void SkyRD::ReflectionData::free_diffuse_downsample() {
+	if (downsampled_diffuse_octmap.is_valid()) {
+		RD::get_singleton()->free_rid(downsampled_diffuse_octmap);
+		downsampled_diffuse_octmap = RID();
+	}
+	downsampled_diffuse_layer.mipmaps.clear();
+}
+
 void SkyRD::ReflectionData::create_diffuse_ambient_layer(bool p_use_arrays, uint32_t p_sky_ggx_samples_quality) {
 	RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton();
 	ERR_FAIL_NULL_MSG(copy_effects, "Effects haven't been initialized");
@@ -1196,9 +1204,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	}
 
 	bool sun_scatter_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment) && RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment) > 0.001;
-	bool has_active_clouds = VolumetricCloudsRD::get_singleton() && VolumetricCloudsRD::get_singleton()->is_sky_ibl_active(RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment));
 	sky_scene_state.ubo.directional_light_count = 0;
-	if (shader_data->uses_light || sun_scatter_enabled || has_active_clouds) {
+	if (shader_data->uses_light || sun_scatter_enabled) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
 		// Run through the list of lights in the scene and pick out the Directional Lights.
 		// This can't be done in RenderSceneRenderRD::_setup lights because that needs to be called
@@ -1304,66 +1311,17 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		}
 	}
 
-	// Amortized 192x192 triple-buffered cloud reflection cache update (~0.04 ms/frame) for IBL / SSR / RT reflections / RTGI.
-	if (sky && p_render_data->reflection_probe.is_null() && VolumetricCloudsRD::get_singleton()) {
+	// Amortized 192x192 per-sky triple-buffered cloud reflection cache update (~0.04 ms/frame) for IBL / SSR / RT reflections / RTGI.
+	const bool octmap_has_storage = !RendererRD::CopyEffects::get_singleton()->get_raster_effects().has_flag(RendererRD::CopyEffects::RASTER_EFFECT_OCTMAP);
+	if (sky && octmap_has_storage && texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && p_render_data->reflection_probe.is_null() && VolumetricCloudsRD::get_singleton()) {
+		RID sky_rid = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_render_data->environment);
 		RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_render_data->environment);
-		Vector3 p_dir = Vector3(0.0f, 0.707f, 0.707f);
-		Color p_col = Color(0.0f, 0.0f, 0.0f);
-		float p_energy = 0.0f;
-		float p_score = -1.0f;
-
-		Vector3 s_dir = Vector3(0.0f, -1.0f, 0.0f);
-		Color s_col = Color(0.0f, 0.0f, 0.0f);
-		float s_energy = 0.0f;
-		float s_score = -1.0f;
-
-		int active_dir_count = 0;
-		for (uint32_t i = 0; i < sky_scene_state.last_frame_directional_light_count; i++) {
-			const SkyDirectionalLightData &dl = sky_scene_state.last_frame_directional_lights[i];
-			if (!dl.enabled || dl.energy <= 0.0f) {
-				continue;
-			}
-			Vector3 d = Vector3(dl.direction[0], dl.direction[1], dl.direction[2]).normalized();
-			Color c = Color(dl.color[0], dl.color[1], dl.color[2]);
-			float e = dl.energy;
-			float up = CLAMP((d.y + 0.08f) / 0.20f, 0.0f, 1.0f);
-			float lum = MAX(c.r * 0.299f + c.g * 0.587f + c.b * 0.114f, 0.05f);
-			float sc = e * up * lum;
-			if (active_dir_count == 0) {
-				p_dir = d;
-				p_col = c;
-				p_energy = e;
-				p_score = sc;
-				active_dir_count = 1;
-			} else if (sc > p_score) {
-				s_dir = p_dir;
-				s_col = p_col;
-				s_energy = p_energy;
-				s_score = p_score;
-				p_dir = d;
-				p_col = c;
-				p_energy = e;
-				p_score = sc;
-				active_dir_count = 2;
-			} else if (active_dir_count == 1 || sc > s_score) {
-				s_dir = d;
-				s_col = c;
-				s_energy = e;
-				s_score = sc;
-				active_dir_count = 2;
-			}
-		}
-
 		if (VolumetricCloudsRD::get_singleton()->update_reflection_cache(
+					sky_rid,
 					cloud_rid,
+					p_render_data,
 					p_render_data->scene_data->cam_transform.origin,
-					p_render_data->scene_data->time,
-					p_dir,
-					p_col,
-					p_energy,
-					s_dir,
-					s_col,
-					s_energy)) {
+					p_render_data->scene_data->time)) {
 			sky->reflection.dirty = true;
 		}
 	}
@@ -1541,12 +1499,14 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		bool separate_diffuse = false;
 		if (octmap_has_storage && texture_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && VolumetricCloudsRD::get_singleton()) {
 			VolumetricCloudsRD *vc = VolumetricCloudsRD::get_singleton();
+			RID sky_rid = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_env);
 			RID cloud_rid = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_cloud(p_env);
 			if (vc->is_sky_cloud_active(cloud_rid) && sky->reflection.layers.size() > 0 && sky->reflection.layers[0].mipmaps.size() > 0) {
 				const float sky_refl_affect = vc->get_sky_reflection_affect(cloud_rid);
 				const float sky_amb_affect = vc->get_sky_ambient_affect(cloud_rid);
 				const float exposure_scale = p_luminance_multiplier * p_brightness_multiplier;
 				const float border_size_y = 1.0f - sky->uv_border_size * 2.0f;
+				const Basis sky_orientation = RendererSceneRenderRD::get_singleton()->environment_get_sky_orientation(p_env);
 
 				if (max_processing_layer > 1 && (sky_refl_affect > 0.0005f || sky_amb_affect > 0.0005f)) {
 					sky->reflection.ensure_diffuse_downsample(texture_format);
@@ -1558,10 +1518,12 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 								sky->uv_border_size);
 						if (sky_amb_affect > 0.0005f) {
 							vc->composite_to_sky_octmap(
+									sky_rid,
 									sky->reflection.downsampled_diffuse_layer.mipmaps[0].view,
 									sky->reflection.downsampled_diffuse_layer.mipmaps[0].size,
 									border_size_y,
 									exposure_scale,
+									sky_orientation,
 									cloud_rid,
 									sky_amb_affect,
 									1.35f);
@@ -1572,10 +1534,12 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 				if (sky_refl_affect > 0.0005f) {
 					vc->composite_to_sky_octmap(
+							sky_rid,
 							sky->reflection.layers[0].mipmaps[0].view,
 							sky->reflection.layers[0].mipmaps[0].size,
 							border_size_y,
 							exposure_scale,
+							sky_orientation,
 							cloud_rid,
 							sky_refl_affect,
 							0.0f);
@@ -1583,6 +1547,9 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 			}
 		}
 
+		if (!separate_diffuse) {
+			sky->reflection.free_diffuse_downsample();
+		}
 		sky->has_separate_diffuse_layer = separate_diffuse;
 
 		if (sky_mode == RSE::SKY_MODE_REALTIME) {
@@ -1917,6 +1884,9 @@ void SkyRD::free_sky(RID p_sky) {
 	Sky *sky = get_sky(p_sky);
 	ERR_FAIL_NULL(sky);
 
+	if (VolumetricCloudsRD::get_singleton()) {
+		VolumetricCloudsRD::get_singleton()->free_reflection_cache(p_sky);
+	}
 	sky->free();
 	sky_owner.free(p_sky);
 }

@@ -1237,14 +1237,15 @@ public:
 
 	PASS0R(RID, volumetric_cloud_allocate)
 	PASS1(volumetric_cloud_initialize, RID)
-	PASS2(volumetric_cloud_set_parameters, RID, const Dictionary &)
+	PASS2(volumetric_cloud_set_parameters, RID, const RenderingServerTypes::VolumetricCloudParams &)
 	PASS2(environment_set_volumetric_cloud, RID, RID)
 
-	PASS0R(RID, cloud_volume_allocate)
-	PASS1(cloud_volume_initialize, RID)
-	PASS2(cloud_volume_set_transform, RID, const Transform3D &)
-	PASS2(cloud_volume_set_visible, RID, bool)
-	PASS2(cloud_volume_set_parameters, RID, const Dictionary &)
+	PASS0R(RID, local_volume_allocate)
+	PASS1(local_volume_initialize, RID)
+	PASS2(local_volume_set_transform, RID, const Transform3D &)
+	PASS2(local_volume_set_visible, RID, bool)
+	PASS2(local_volume_set_scenario, RID, RID)
+	PASS2(local_volume_set_parameters, RID, const RenderingServerTypes::LocalVolumeParams &)
 
 	// Compositor effect
 

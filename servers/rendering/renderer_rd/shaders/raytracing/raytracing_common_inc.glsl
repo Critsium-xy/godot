@@ -277,6 +277,57 @@ bool area_light_intersect(vec3 ray_origin, vec3 ray_dir, float t_max, RTLightDat
 	return true;
 }
 
+// ============================================================================
+// DLSS-RR G-buffer helpers (Karis EnvBRDF approximation)
+// ============================================================================
+
+vec3 DLSSRR_envBRDFApprox(vec3 specularColor, float roughness, float NdotV) {
+	const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+	const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+	vec4 r = roughness * c0 + c1;
+	float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+	vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+	return specularColor * AB.x + AB.y;
+}
+
+vec3 DLSSRR_computeDiffuseAlbedo(vec3 baseColor, float metalness) {
+	return baseColor * (1.0 - metalness);
+}
+
+vec3 DLSSRR_computeSpecularAlbedo(vec3 baseColor, float metalness, float dielectricF0, float roughness, float NdotV) {
+	vec3 F0 = mix(vec3(dielectricF0), baseColor, metalness);
+	return DLSSRR_envBRDFApprox(F0, roughness, NdotV);
+}
+
+vec3 DLSSRR_encodeDiffuseAlbedo(vec3 diffuseAlbedo) {
+	return clamp(diffuseAlbedo, vec3(0.04), vec3(1.0));
+}
+
+#if defined(RT_STAGE_MISS) || defined(RT_STAGE_CLOSEST_HIT)
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 0, binding = 7) uniform texture2DArray radiance_octmap;
+layout(set = 0, binding = 8) uniform sampler radiance_sampler;
+
+vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
+	float layer;
+	float blend = modf(clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD, layer);
+	vec3 a = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer), 0.0).rgb;
+	if (blend <= 0.001 || layer >= MAX_ROUGHNESS_LOD) {
+		return a;
+	}
+	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, min(layer + 1.0, MAX_ROUGHNESS_LOD)), 0.0).rgb;
+	return mix(a, b, blend);
+}
+#else
+layout(set = 0, binding = 7) uniform texture2D radiance_octmap;
+layout(set = 0, binding = 8) uniform sampler radiance_sampler;
+
+vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
+	return textureLod(sampler2D(radiance_octmap, radiance_sampler), p_oct_uv, clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD).rgb;
+}
+#endif
+#endif
+
 #endif // !RT_STAGE_ANY_HIT
 
 // Shared hitAttributeEXT layout for all hit-group stages.

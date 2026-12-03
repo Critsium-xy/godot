@@ -92,34 +92,65 @@ RID RendererSceneRenderRD::atmosphere_get_transmittance_lut_texture() const {
 }
 
 RID RendererSceneRenderRD::volumetric_cloud_allocate() {
+	if (!is_volumetric_supported()) {
+		return RID();
+	}
 	return volumetric_clouds.allocate_rid();
 }
 
 void RendererSceneRenderRD::volumetric_cloud_initialize(RID p_rid) {
+	if (!p_rid.is_valid()) {
+		return;
+	}
 	volumetric_clouds.initialize_rid(p_rid);
 }
 
-void RendererSceneRenderRD::volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) {
+void RendererSceneRenderRD::volumetric_cloud_set_parameters(RID p_cloud, const RenderingServerTypes::VolumetricCloudParams &p_params) {
+	if (!p_cloud.is_valid()) {
+		return;
+	}
 	volumetric_clouds.set_parameters(p_cloud, p_params);
 }
 
-RID RendererSceneRenderRD::cloud_volume_allocate() {
+RID RendererSceneRenderRD::local_volume_allocate() {
+	if (!is_volumetric_supported()) {
+		return RID();
+	}
 	return volumetric_clouds.allocate_volume_rid();
 }
 
-void RendererSceneRenderRD::cloud_volume_initialize(RID p_rid) {
+void RendererSceneRenderRD::local_volume_initialize(RID p_rid) {
+	if (!p_rid.is_valid()) {
+		return;
+	}
 	volumetric_clouds.initialize_volume_rid(p_rid);
 }
 
-void RendererSceneRenderRD::cloud_volume_set_transform(RID p_volume, const Transform3D &p_transform) {
+void RendererSceneRenderRD::local_volume_set_transform(RID p_volume, const Transform3D &p_transform) {
+	if (!p_volume.is_valid()) {
+		return;
+	}
 	volumetric_clouds.set_volume_transform(p_volume, p_transform);
 }
 
-void RendererSceneRenderRD::cloud_volume_set_visible(RID p_volume, bool p_visible) {
+void RendererSceneRenderRD::local_volume_set_visible(RID p_volume, bool p_visible) {
+	if (!p_volume.is_valid()) {
+		return;
+	}
 	volumetric_clouds.set_volume_visible(p_volume, p_visible);
 }
 
-void RendererSceneRenderRD::cloud_volume_set_parameters(RID p_volume, const Dictionary &p_params) {
+void RendererSceneRenderRD::local_volume_set_scenario(RID p_volume, RID p_scenario) {
+	if (!p_volume.is_valid()) {
+		return;
+	}
+	volumetric_clouds.set_volume_scenario(p_volume, p_scenario);
+}
+
+void RendererSceneRenderRD::local_volume_set_parameters(RID p_volume, const RenderingServerTypes::LocalVolumeParams &p_params) {
+	if (!p_volume.is_valid()) {
+		return;
+	}
 	volumetric_clouds.set_volume_parameters(p_volume, p_params);
 }
 

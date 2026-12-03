@@ -193,43 +193,10 @@ void main() {
 // clang-format off
 #include "raytracing_inc.glsl"
 #include "../scene_data_inc.glsl"
-#include "brdf_inc.glsl"
 #include "raytracing_common_inc.glsl"
 // clang-format on
 
 layout(location = 0) rayPayloadInEXT PathPayload payload;
-
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-
-layout(set = 0, binding = 7) uniform texture2DArray radiance_octmap;
-layout(set = 0, binding = 8) uniform sampler radiance_sampler;
-
-// Array-backed octahedral radiance: roughness selects the prefiltered array
-// layer (with a blend between adjacent layers). Ray/hit stages have no
-// screen-space derivatives, so the intra-layer mip is fixed at 0.0; roughness is
-// represented entirely by the layer selection.
-vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
-	float layer;
-	float blend = modf(clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD, layer);
-	vec3 a = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer), 0.0).rgb;
-	if (blend <= 0.001 || layer >= MAX_ROUGHNESS_LOD) {
-		return a;
-	}
-	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, min(layer + 1.0, MAX_ROUGHNESS_LOD)), 0.0).rgb;
-	return mix(a, b, blend);
-}
-
-#else
-
-layout(set = 0, binding = 7) uniform texture2D radiance_octmap;
-layout(set = 0, binding = 8) uniform sampler radiance_sampler;
-
-// Single-texture octahedral radiance: roughness maps to the mip LOD.
-vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
-	return textureLod(sampler2D(radiance_octmap, radiance_sampler), p_oct_uv, clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD).rgb;
-}
-
-#endif // USE_RADIANCE_OCTMAP_ARRAY
 
 void main() {
 	PathState ps = path_unpack(payload);
@@ -448,6 +415,9 @@ void main() {
 
 layout(set = 0, binding = 1) uniform accelerationStructureEXT tlas;
 layout(location = 0) rayPayloadInEXT PathPayload payload;
+#ifndef USE_RAY_QUERY_SHADOWS
+layout(location = 1) rayPayloadEXT PathPayload shadow_payload;
+#endif
 
 layout(set = 1, binding = 0) uniform texture2D bindless_textures[];
 
@@ -474,38 +444,6 @@ layout(set = 0, binding = 32, std430) readonly buffer MotionTransforms {
 	InstanceMotionData motion_transforms[];
 };
 // clang-format on
-
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-
-layout(set = 0, binding = 7) uniform texture2DArray radiance_octmap;
-layout(set = 0, binding = 8) uniform sampler radiance_sampler;
-
-// Array-backed octahedral radiance: roughness selects the prefiltered array
-// layer (with a blend between adjacent layers). Ray/hit stages have no
-// screen-space derivatives, so the intra-layer mip is fixed at 0.0; roughness is
-// represented entirely by the layer selection.
-vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
-	float layer;
-	float blend = modf(clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD, layer);
-	vec3 a = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, layer), 0.0).rgb;
-	if (blend <= 0.001 || layer >= MAX_ROUGHNESS_LOD) {
-		return a;
-	}
-	vec3 b = textureLod(sampler2DArray(radiance_octmap, radiance_sampler), vec3(p_oct_uv, min(layer + 1.0, MAX_ROUGHNESS_LOD)), 0.0).rgb;
-	return mix(a, b, blend);
-}
-
-#else
-
-layout(set = 0, binding = 7) uniform texture2D radiance_octmap;
-layout(set = 0, binding = 8) uniform sampler radiance_sampler;
-
-// Single-texture octahedral radiance: roughness maps to the mip LOD.
-vec3 radiance_octmap_sample(vec2 p_oct_uv, float p_roughness) {
-	return textureLod(sampler2D(radiance_octmap, radiance_sampler), p_oct_uv, clamp(p_roughness, 0.0, 1.0) * MAX_ROUGHNESS_LOD).rgb;
-}
-
-#endif // USE_RADIANCE_OCTMAP_ARRAY
 
 // clang-format off
 #include "raytracing_material_eval_inc.glsl"
@@ -542,10 +480,10 @@ void main() {
 	// Build MaterialResult from fragment outputs (clamp PBR parameters to valid ranges).
 	MaterialResult m;
 	m.albedo = max(albedo, vec3(0.0));
-	m.alpha = saturate(alpha);
-	m.roughness = saturate(roughness);
-	m.metalness = saturate(metallic);
-	m.specular = saturate(specular);
+	m.alpha = clamp(alpha, 0.0, 1.0);
+	m.roughness = clamp(roughness, 0.0, 1.0);
+	m.metalness = clamp(metallic, 0.0, 1.0);
+	m.specular = clamp(specular, 0.0, 1.0);
 	m.emissive = max(emission, vec3(0.0)) * scene_data_block.data.emissive_exposure_normalization;
 	vec3 world_normal = normalize(mat3(inv_view_matrix) * normal); // view space -> world space
 	m.normal = world_normal;
@@ -607,26 +545,26 @@ void main() {
 	}
 
 	vec3 orm = vec3(1.0, 1.0, 1.0);
-	float roughness = saturate(mat.roughness);
-	float metalness = saturate(mat.metallic);
+	float roughness = clamp(mat.roughness, 0.0, 1.0);
+	float metalness = clamp(mat.metallic, 0.0, 1.0);
 	if ((mat.flags & (1u << 4)) != 0u) {
 		// ORMMaterial3D: R=AO, G=Roughness, B=Metallic.
 		orm = sample_material_texture(mat.orm_texture_idx, uv, mat.flags).rgb;
-		roughness = saturate(orm.g * mat.roughness);
-		metalness = saturate(orm.b * mat.metallic);
+		roughness = clamp(orm.g * mat.roughness, 0.0, 1.0);
+		metalness = clamp(orm.b * mat.metallic, 0.0, 1.0);
 	} else {
 		if ((mat.flags & (1u << 5)) != 0u) {
 			vec4 r_sample = sample_material_texture(mat.orm_texture_idx, uv, mat.flags);
 			uint r_ch = (mat.flags >> 8u) & 7u;
 			float r_tex = (r_ch == 0u) ? r_sample.r : ((r_ch == 1u) ? r_sample.g : ((r_ch == 2u) ? r_sample.b : ((r_ch == 3u) ? r_sample.a : dot(r_sample.rgb, vec3(0.3333333)))));
-			roughness = saturate(r_tex * mat.roughness);
+			roughness = clamp(r_tex * mat.roughness, 0.0, 1.0);
 			orm.g = r_tex;
 		}
 		if ((mat.flags & (1u << 6)) != 0u) {
 			vec4 m_sample = sample_material_texture(mat.metallic_texture_idx, uv, mat.flags);
 			uint m_ch = (mat.flags >> 11u) & 7u;
 			float m_tex = (m_ch == 0u) ? m_sample.r : ((m_ch == 1u) ? m_sample.g : ((m_ch == 2u) ? m_sample.b : ((m_ch == 3u) ? m_sample.a : dot(m_sample.rgb, vec3(0.3333333)))));
-			metalness = saturate(m_tex * mat.metallic);
+			metalness = clamp(m_tex * mat.metallic, 0.0, 1.0);
 			orm.b = m_tex;
 		}
 	}

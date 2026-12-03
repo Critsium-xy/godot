@@ -149,15 +149,10 @@ static_assert(sizeof(RT_LightData) == 112, "RT_LightData must be 112 bytes for s
 
 enum {
 	RT_LIGHTS_MAX = 64,
-	RT_LIGHTS_FRUSTUM_BUDGET = 48,
-	RT_LIGHTS_INDIRECT_BUDGET = RT_LIGHTS_MAX - RT_LIGHTS_FRUSTUM_BUDGET,
 };
 
 enum {
 	RT_OFFSET_NONE = 0xFFFFFFFFu,
-	RT_CACHE_CHUNK_SIZE = 256,
-	RT_CACHE_CHUNK_SHIFT = 8,
-	RT_CACHE_CHUNK_MASK = 255,
 };
 
 // Material flags for RT (matches GLSL mat_flags bit layout).
@@ -234,24 +229,15 @@ struct RTDeformedGeometrySource {
 
 struct RTMaterialData {
 	alignas(16) RT_MaterialData data = {};
-	uint32_t global_buffer_index = UINT32_MAX;
 	uint32_t rt_sbt_offset = 0;
 	bool is_custom_shader = false;
 	RID uniform_buffer; // Buffer pointer for mats > 512 bytes.
 	uint32_t uniform_pool_slot = UINT32_MAX; // Index into the material UBO pool, or UINT32_MAX (unused)
-	RID albedo_texture_rd;
-	RID normal_texture_rd;
-	RID orm_texture_rd;
-	RID emission_texture_rd;
 };
 
 struct RTCacheEntry {
 	RTSurfaceData *ptr = nullptr;
-	uint32_t last_used_frame = 0;
 	uint32_t cached_counter = 0;
-	uint32_t cached_rid_version = 0;
-	uint8_t failed_attempts = 0;
-	uint64_t size_bytes = 0;
 };
 
 /// BLAS cache entry for a surface driven by a per-frame-deformed vertex buffer.
@@ -316,9 +302,7 @@ struct RTMergedMMEntry {
 
 struct RTMaterialCacheEntry {
 	RTMaterialData *ptr = nullptr;
-	uint32_t last_used_frame = 0;
 	uint16_t cached_counter = 0;
-	uint32_t cached_rid_version = 0;
 };
 
 /// Per-viewport raytracing state.
@@ -348,6 +332,8 @@ struct RTViewportState {
 	RID light_buffer;
 	RID params_buffer;
 	RID scene_uniform_set;
+	RID cached_scene_uniform_shader;
+	LocalVector<RID> cached_scene_uniform_rids;
 
 	uint32_t frame_counter = 0;
 };
@@ -362,9 +348,43 @@ class RenderRaytracing {
 
 	RID bindless_uniform_set;
 
-	// Caching (chunked sparse caches indexed by RID low bits / 256).
-	Vector<RTCacheEntry *> surface_chunks;
-	Vector<RTMaterialCacheEntry *> material_chunks;
+	// Surface and material caches (pruned periodically against MeshStorage/MaterialStorage).
+	struct SurfaceCacheKey {
+		RID mesh;
+		uint32_t surface_index = 0;
+		bool operator==(const SurfaceCacheKey &p_other) const {
+			return mesh == p_other.mesh && surface_index == p_other.surface_index;
+		}
+	};
+	struct SurfaceCacheKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const SurfaceCacheKey &p_key) {
+			uint64_t h = p_key.mesh.get_id() ^ (uint64_t(p_key.surface_index) * 0x9E3779B97F4A7C15ULL);
+			return uint32_t(h ^ (h >> 32));
+		}
+	};
+	struct MaterialCacheKey {
+		RID material;
+		bool is_procedural = false;
+		bool operator==(const MaterialCacheKey &p_other) const {
+			return material == p_other.material && is_procedural == p_other.is_procedural;
+		}
+	};
+	struct MaterialCacheKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const MaterialCacheKey &p_key) {
+			uint64_t h = p_key.material.get_id() ^ (p_key.is_procedural ? 0x517CC1B727220A95ULL : 0ULL);
+			return uint32_t(h ^ (h >> 32));
+		}
+	};
+	HashMap<SurfaceCacheKey, RTCacheEntry, SurfaceCacheKeyHasher> surface_cache;
+	HashMap<MaterialCacheKey, RTMaterialCacheEntry, MaterialCacheKeyHasher> material_cache;
+	uint64_t cached_texture_replace_epoch = 0;
+	uint32_t last_cache_prune_frame = 0;
+
+	void _free_material_cache_entry(RTMaterialCacheEntry &p_entry);
+	void _free_deformed_entry(RTDeformedCacheEntry *p_entry);
+	void _free_merged_mm_entry(RTMergedMMEntry *p_entry);
+	void _clear_material_cache();
+	void _prune_stale_caches(uint32_t p_current_frame);
 
 	// Merged MultiMesh BLAS cache and compute shader.
 	struct MergeShader {
@@ -404,12 +424,6 @@ class RenderRaytracing {
 	RTDeformedCacheEntry *_access_deformed_slot(RID &r_handle);
 	RTMergedMMEntry *_access_merged_mm_slot(RID &r_handle);
 
-	LocalVector<uint32_t> material_free_slots;
-	uint32_t next_material_slot = 0;
-	uint64_t vram_used = 0;
-	uint32_t cache_hits = 0;
-	uint32_t cache_misses = 0;
-
 	// Per-frame scratch arrays.
 	LocalVector<RT_GeometryData> geometry_data;
 	LocalVector<RT_MaterialData> material_data;
@@ -441,20 +455,12 @@ class RenderRaytracing {
 	void mat_ubo_pool_update(uint32_t p_slot, const void *p_data, uint32_t p_size);
 	uint64_t mat_ubo_pool_get_address(uint32_t p_slot) const;
 
-	// Cache helpers.
-	static uint32_t get_rid_index(RID p_rid);
-	static uint32_t get_rid_version(RID p_rid);
-	RTCacheEntry *get_surface_cache_entry(uint32_t p_index);
-	RTMaterialCacheEntry *get_material_cache_entry(uint32_t p_index);
-	uint32_t allocate_material_slot();
-
 	// Internal methods.
 	RTSurfaceData *process_surface(
 			const void *p_surf,
 			void *p_mesh_surface,
 			uint32_t p_surface_invalidation_counter,
-			const Transform3D &p_transform,
-			LocalVector<RID> &r_dirty_blas_list);
+			bool *r_did_build_blas = nullptr);
 	RTSurfaceData *process_deformed_surface(
 			const void *p_surf,
 			void *p_mesh_surface,
@@ -470,7 +476,7 @@ class RenderRaytracing {
 			uint32_t p_cache_key,
 			RTSurfaceData *r_surf_data,
 			LocalVector<RID> &r_dirty_blas_list);
-	RTMaterialData *process_material(RID p_material_rid, uint16_t p_material_invalidation_counter);
+	RTMaterialData *process_material(RID p_material_rid, uint16_t p_material_invalidation_counter, bool p_is_procedural = false);
 	bool _build_merged_mm_blas(
 			RID p_mm_rid,
 			RID p_mm_gpu_buffer,
@@ -516,11 +522,11 @@ public:
 	RID dlss_rr_get_specular_hit_dist(RenderSceneBuffersRD *p_render_buffers) const;
 
 	void register_raytracing_buffer_dependencies(RD::RaytracingListID p_list);
+	void collect_active_bda_buffers(LocalVector<RID> &r_buffers);
 
 	SceneShaderRaytracing *get_shader() const { return shader; }
 
 	RID get_bindless_uniform_set() const { return bindless_uniform_set; }
-	RID get_mat_ubo_pool_buffer() const { return mat_ubo_pool_buffer; }
 
 	~RenderRaytracing();
 };

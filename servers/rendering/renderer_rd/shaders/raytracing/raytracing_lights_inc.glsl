@@ -43,29 +43,21 @@ LightSample lights_prepare_sample(vec3 hit_pos, RTLightData light) {
 	float inv_dist = inversesqrt(dist_sq + 1e-10);
 	float dist = dist_sq * inv_dist;
 
-	float is_directional = (light.type == RT_LIGHT_TYPE_DIRECTIONAL) ? 1.0 : 0.0;
-
-	// Cone axis.
-	vec3 sphere_axis = to_light * inv_dist;
-	vec3 dir_axis = -normalize(light.position);
-	s.cone_axis = mix(sphere_axis, dir_axis, is_directional);
-
-	// Distance (0 for directional = no falloff).
-	s.distance_sq = mix(dist_sq, 0.0, is_directional);
-
-	// Cone angle from subtended solid angle.
-	float sin_theta_sphere = clamp(light.radius * inv_dist, 0.0, 1.0);
-	float cos_theta_sphere = sqrt(max(0.0, 1.0 - sin_theta_sphere * sin_theta_sphere));
-	float cos_theta_dir = cos(light.radius);
-	s.cos_theta_max = mix(cos_theta_sphere, cos_theta_dir, is_directional);
-	s.cos_theta_max = min(s.cos_theta_max, 0.999999);
+	// Cone axis and parameters (avoid normalizing light.position for non-directional lights at origin).
+	if (light.type == RT_LIGHT_TYPE_DIRECTIONAL) {
+		s.cone_axis = -normalize(light.position);
+		s.distance_sq = 0.0;
+		s.cos_theta_max = min(cos(light.radius), 0.999999);
+		s.max_distance = 10000.0;
+	} else {
+		s.cone_axis = to_light * inv_dist;
+		s.distance_sq = dist_sq;
+		float sin_theta_sphere = clamp(light.radius * inv_dist, 0.0, 1.0);
+		s.cos_theta_max = min(sqrt(max(0.0, 1.0 - sin_theta_sphere * sin_theta_sphere)), 0.999999);
+		s.max_distance = dist + light.radius;
+	}
 
 	s.emission = light.emission;
-
-	// Max shadow ray distance.
-	float sphere_max = dist + light.radius;
-	float dir_max = 10000.0;
-	s.max_distance = mix(sphere_max, dir_max, is_directional);
 
 	return s;
 }
@@ -187,15 +179,12 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 	hitObjectTraceRayEXT(hitObject, tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
 			0x01, 0, 0, 0,
-			origin, 0.001, direction, t_max, 0);
+			origin, 0.001, direction, t_max, 1);
 
 	return !(hitObjectIsHitEXT(hitObject));
 #else
-	/// The miss shader writes radiance = vec3(1.0) for shadow rays (visible).
-	/// If an opaque hit occurs, miss is never called and radiance stays vec3(0.0).
-	// Save full payload, set up shadow ray, then restore after trace.
-	PathPayload saved_payload = payload;
-
+	// The miss shader writes radiance = vec3(1.0) for shadow rays (visible).
+	// If an opaque hit occurs, miss is never called and radiance stays vec3(0.0).
 	PathState shadow_ps;
 	shadow_ps.radiance = vec3(0.0);
 	shadow_ps.throughput = vec3(0.0);
@@ -206,20 +195,16 @@ bool lights_trace_shadow_ray(vec3 origin, vec3 direction, float max_dist, inout 
 	shadow_ps.next_ray_dir = vec3(0.0, 0.0, 1.0);
 	shadow_ps.brdf_pdf = 0.0;
 	shadow_ps.light_select_pdf = 0.0;
-	path_pack(payload, shadow_ps);
+	path_pack(shadow_payload, shadow_ps);
 
 	traceRayEXT(tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
 			0x01, 0, 0, 0,
-			origin, 0.001, direction, t_max, 0);
+			origin, 0.001, direction, t_max, 1);
 
 	// Unpack to check visibility (miss shader packs radiance = 1.0).
-	shadow_ps = path_unpack(payload);
-	bool visible = shadow_ps.radiance.x > 0.5;
-
-	payload = saved_payload;
-
-	return visible;
+	shadow_ps = path_unpack(shadow_payload);
+	return shadow_ps.radiance.x > 0.5;
 #endif
 }
 
@@ -317,6 +302,13 @@ vec3 lights_evaluate_direct_lighting(
 			return vec3(0.0);
 		}
 
+		// Delta specular lobe (alpha < 1e-4) is sampled exclusively by mirror bounce rays (prev_is_delta)
+		// and has spec_pdf = 0 in evalCombinedBRDFPdf; exclude it from Area Light NEE to avoid double-counting.
+		bool is_delta_spec = (material.roughness * material.roughness) < 1e-4;
+		if (is_delta_spec && brdf_spec_prob >= 1.0) {
+			return vec3(0.0);
+		}
+
 		// Balance Heuristic MIS weight against BRDF bounce area-light intersection in raygen.
 		float p_light = light_select_pdf / max(solid_angle, 1e-6);
 		float p_brdf = evalCombinedBRDFPdf(N, L, V, material, brdf_spec_prob);
@@ -331,6 +323,9 @@ vec3 lights_evaluate_direct_lighting(
 
 		vec3 brdf_diffuse, brdf_specular;
 		evalCombinedBRDFSeparate(N, L, V, material, brdf_diffuse, brdf_specular);
+		if (is_delta_spec) {
+			brdf_specular = vec3(0.0);
+		}
 
 		vec3 light_emission = light.emission;
 		if (light.area_texture_idx != 0xFFFFFFFFu) {

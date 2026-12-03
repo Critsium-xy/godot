@@ -32,6 +32,7 @@
 
 #include "scene/3d/node_3d.h"
 #include "scene/resources/material.h"
+#include "servers/rendering/rendering_server_types.h"
 
 class LocalVolume3D : public Node3D {
 	GDCLASS(LocalVolume3D, Node3D);
@@ -59,38 +60,20 @@ public:
 
 private:
 	RID volume_rid;
-
-	Preset preset = PRESET_CLOUD;
+	RenderingServerTypes::LocalVolumeParams params;
+	RenderingServerTypes::LocalVolumeParams saved_custom_params;
+	bool has_saved_custom = false;
 	Ref<Material> material;
-	int bake_resolution = 64;
-	Shape shape = SHAPE_ELLIPSOID;
-	BlendMode blend_mode = BLEND_ADD;
-	Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
-	float edge_fade = 0.35f;
-	float density = 0.06f;
-	float coverage = 0.70f;
-	float noise_scale = 1.0f;
-	float detail_erosion = 0.35f;
-	Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
-	float absorption = 1.0f;
-	float anisotropy = 0.60f;
-	Color emission_color = Color(1.0f, 0.42f, 0.08f, 1.0f);
-	float emission_energy = 0.0f;
-	float emission_threshold = 0.45f;
-	Vector2 wind_direction = Vector2(1.0f, 0.0f);
-	float wind_speed = 2.0f;
-	bool cast_shadow = true;
-	bool receive_shadow = true;
-	float shadow_strength = 0.85f;
-	float shadow_softness = 0.45f;
 
 	void _sync_params();
 	void _sync_transform();
 	void _sync_visibility();
 	void _sync_scenario(bool p_entered);
+	void _on_material_changed();
 
 protected:
 	void _notification(int p_what);
+	void _validate_property(PropertyInfo &p_property) const;
 	static void _bind_methods();
 
 public:

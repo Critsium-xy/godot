@@ -32,6 +32,7 @@
 
 #include "core/io/resource.h"
 #include "scene/resources/texture.h"
+#include "servers/rendering/rendering_server_types.h"
 
 class VolumetricCloud : public Resource {
 	GDCLASS(VolumetricCloud, Resource);
@@ -50,80 +51,7 @@ public:
 
 private:
 	RID cloud_rid;
-
-	bool enabled = true;
-	RenderMode render_mode = RENDER_MODE_VOLUMETRIC;
-
-	// Shape & layer geometry.
-	float coverage = 0.54f;
-	float density = 0.22f;
-	float sharpness = 0.72f;
-	float cloud_floor = 1500.0f;
-	float cloud_ceiling = 7500.0f;
-	float cloud_scale = 1.0f;
-	float weather_noise_scale = 48000.0f;
-	float shape_noise_scale = 7500.0f;
-	float detail_noise_scale = 1200.0f;
-	float vertical_noise_detail = 1.0f;
-
-	// Nubis shaping & cloud type.
-	float detail_erosion = 0.42f;
-	float detail_inversion_height = 2.0f;
-	float coverage_density_influence = 0.25f;
-	float curl_strength = 0.45f;
-	float cloud_type_influence = 0.25f;
-	float cloud_type_scale = 0.41f;
-	float cloud_type_bias = 0.0f;
-	float cloud_type_contrast = 1.5f;
-
-	// Weather map world-mask mode.
-	bool weather_map_as_mask = false;
-	float weather_map_world_size = 32000.0f;
-
-	// Lighting & scattering.
-	float light_absorption = 1.15f;
-	float powder_strength = 0.65f;
-	float anisotropy = 0.60f;
-	float back_anisotropy = -0.25f;
-	int multi_scatter_octaves = 3;
-	float ambient_occlusion_strength = 0.65f;
-	float silver_lining_intensity = 0.55f;
-	Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
-	float ambient_sky_affect = 0.85f;
-	float aerial_perspective_distance = 65000.0f;
-
-	// Sky IBL (Specular Reflections vs Diffuse Ambient).
-	bool sky_ibl_enabled = true;
-	float sky_reflection_affect = 1.0f;
-	float sky_ambient_affect = 0.30f;
-
-	// Wind.
-	Vector2 wind_direction = Vector2(1.0f, 0.3f);
-	float wind_speed = 25.0f;
-	float detail_wind_speed = 8.0f;
-
-	// Shadows & 3D Cloud-Gap God Rays.
-	bool cast_shadows = true;
-	int shadow_map_size = 512;
-	float shadow_coverage_radius = 16000.0f;
-	float shadow_strength = 0.85f;
-	bool shadow_pcf_filter = true;
-	bool god_rays_enabled = true;
-	float god_rays_intensity = 0.35f;
-	float god_rays_density = 0.40f;
-	float god_rays_max_distance = 16000.0f;
-	float god_rays_threshold = 0.08f;
-	float god_rays_shadow_darkening = 0.35f;
-
-	// Quality & denoising.
-	ResolutionScale resolution_scale = RESOLUTION_HALF;
-	bool checkerboard_rendering = false;
-	int max_steps = 64;
-	int light_steps = 6;
-	float temporal_blend = 0.92f;
-	float spatial_denoise_strength = 0.65f;
-	int sky_baked_resolution = 768;
-	int sky_baked_update_frames = 64;
+	RenderingServerTypes::VolumetricCloudParams params;
 
 	// Optional custom texture overrides (null = built-in procedural GPU noise / analytical profiles).
 	Ref<Texture2D> weather_map;
@@ -133,8 +61,13 @@ private:
 	Ref<Texture3D> detail_noise;
 
 	void _sync_params();
+	void _on_texture_changed();
+
+	template <typename T>
+	void _set_texture(Ref<T> &r_slot, RID &r_rid, const Ref<T> &p_tex);
 
 protected:
+	void _validate_property(PropertyInfo &p_property) const;
 	static void _bind_methods();
 
 public:

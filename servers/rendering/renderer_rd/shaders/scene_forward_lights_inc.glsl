@@ -58,6 +58,21 @@ half V_GGX(half NdotL, half NdotV, half alpha) {
 	return saturateHalf(v);
 }
 
+#ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
+float sample_rt_shadow(uint p_rt_shadow_index, float p_shadow_opacity, vec2 p_screen_uv, out vec3 r_color_tint) {
+#ifdef USE_MULTIVIEW
+	float rt_layer = float(p_rt_shadow_index * 2u + uint(ViewIndex));
+#else
+	float rt_layer = float(p_rt_shadow_index);
+#endif
+	vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(p_screen_uv, rt_layer), 0.0).rgb;
+	vec3 rt_effective = mix(vec3(1.0), rt_trans, p_shadow_opacity);
+	float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
+	r_color_tint = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+	return rt_scalar;
+}
+#endif
+
 half D_GGX_anisotropic(half cos_theta_m, half alpha_x, half alpha_y, half cos_phi, half sin_phi) {
 	half alpha2 = alpha_x * alpha_y;
 	vec3 v = vec3(alpha_y * cos_phi, alpha_x * sin_phi, alpha2 * cos_theta_m);
@@ -463,6 +478,21 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	return half(nd * pow(max(distance, 0.0001), -decay));
 }
 
+#if defined(CLUSTERED_LOCAL_VOL_SHADOWS_SUPPORTED) && !defined(MODE_RENDER_SDF)
+vec3 _local_vol_view_to_world(vec3 p_view) {
+	vec4 p4 = vec4(p_view, 1.0);
+	return vec3(
+			dot(scene_data_block.data.inv_view_matrix[0], p4),
+			dot(scene_data_block.data.inv_view_matrix[1], p4),
+			dot(scene_data_block.data.inv_view_matrix[2], p4));
+}
+
+float _local_vol_step_jitter(float taa_frame_count) {
+	float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+	return fract(ign + taa_frame_count * 0.61803398875);
+}
+#endif
+
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
@@ -636,16 +666,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
 		if (use_rt_shadow) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(omni_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(omni_lights.data[idx].rt_shadow_index);
+			shadow *= half(sample_rt_shadow(omni_lights.data[idx].rt_shadow_index, omni_lights.data[idx].shadow_opacity, screen_uv, rt_shadow_trans));
+		}
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, omni_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+#if defined(CLUSTERED_LOCAL_VOL_SHADOWS_SUPPORTED) && !defined(MODE_RENDER_SDF)
+		if (shadow > half(0.004) && implementation_data.cloud_trans_params.y > 0.5) {
+			float vol_trans = sample_local_volume_shadow(_local_vol_view_to_world(vertex), _local_vol_view_to_world(omni_lights.data[idx].position), _local_vol_step_jitter(taa_frame_count));
+			shadow *= half(mix(1.0, vol_trans, omni_lights.data[idx].shadow_opacity));
 		}
 #endif
 	}
@@ -913,16 +940,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
 		if (use_rt_shadow) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(spot_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(spot_lights.data[idx].rt_shadow_index);
+			shadow *= half(sample_rt_shadow(spot_lights.data[idx].rt_shadow_index, spot_lights.data[idx].shadow_opacity, screen_uv, rt_shadow_trans));
+		}
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, spot_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+#if defined(CLUSTERED_LOCAL_VOL_SHADOWS_SUPPORTED) && !defined(MODE_RENDER_SDF)
+		if (shadow > half(0.004) && implementation_data.cloud_trans_params.y > 0.5) {
+			float vol_trans = sample_local_volume_shadow(_local_vol_view_to_world(vertex), _local_vol_view_to_world(spot_lights.data[idx].position), _local_vol_step_jitter(taa_frame_count));
+			shadow *= half(mix(1.0, vol_trans, spot_lights.data[idx].shadow_opacity));
 		}
 #endif
 	}
@@ -1177,16 +1201,13 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 #ifdef CLUSTERED_RT_SHADOWS_SUPPORTED
 		if (use_rt_shadow) {
-#ifdef USE_MULTIVIEW
-			float rt_layer = float(area_lights.data[idx].rt_shadow_index * 2u + uint(ViewIndex));
-#else
-			float rt_layer = float(area_lights.data[idx].rt_shadow_index);
+			shadow *= half(sample_rt_shadow(area_lights.data[idx].rt_shadow_index, area_lights.data[idx].shadow_opacity, screen_uv, rt_shadow_trans));
+		}
 #endif
-			vec3 rt_trans = textureLod(sampler2DArray(rt_shadow_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, rt_layer), 0.0).rgb;
-			vec3 rt_effective = mix(vec3(1.0), rt_trans, area_lights.data[idx].shadow_opacity);
-			float rt_scalar = max(rt_effective.r, max(rt_effective.g, rt_effective.b));
-			shadow *= half(rt_scalar);
-			rt_shadow_trans = (rt_scalar > 1e-4) ? (rt_effective / rt_scalar) : vec3(1.0);
+#if defined(CLUSTERED_LOCAL_VOL_SHADOWS_SUPPORTED) && !defined(MODE_RENDER_SDF)
+		if (shadow > half(0.004) && implementation_data.cloud_trans_params.y > 0.5) {
+			float vol_trans = sample_local_volume_shadow(_local_vol_view_to_world(vertex), _local_vol_view_to_world(area_lights.data[idx].position), _local_vol_step_jitter(taa_frame_count));
+			shadow *= half(mix(1.0, vol_trans, area_lights.data[idx].shadow_opacity));
 		}
 #endif
 	}

@@ -13,9 +13,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(r16f, set = 0, binding = 1) uniform restrict writeonly image2D shadow_map_out;
 layout(set = 0, binding = 2) uniform sampler2D weather_tex;
 layout(set = 0, binding = 3) uniform sampler3D shape_tex;
-layout(set = 0, binding = 4) uniform sampler3D detail_tex;
-layout(set = 0, binding = 5) uniform sampler2D height_profile_1_tex;
-layout(set = 0, binding = 6) uniform sampler2D height_profile_2_tex;
+layout(set = 0, binding = 4) uniform sampler2D height_profile_1_tex;
+layout(set = 0, binding = 5) uniform sampler2D height_profile_2_tex;
 
 layout(push_constant, std430) uniform ShadowPushConstant {
 	vec2 center_xz;
@@ -56,14 +55,13 @@ void main() {
 	for (int i = 0; i < SHADOW_STEPS; ++i) {
 		float t = (float(i) + 0.5) * ds;
 		vec3 pos = ro + rd * t;
-		float d = vc_sample_density(pos, 0.0, 0.0, weather_tex, shape_tex, detail_tex, height_profile_1_tex, height_profile_2_tex, 0.5);
+		float d = vc_sample_density(pos, 0.0, 0.0, weather_tex, shape_tex, shape_tex, height_profile_1_tex, height_profile_2_tex, 0.5);
 		od_sky += d * ds;
 	}
 
 	float sigma_shadow = (3000.0 / thickness) * 0.018 * vc.light_absorption;
 	float trans = exp(-od_sky * sigma_shadow);
 
-	// Smooth border fade near the outer 8% of the shadow map so coverage never hard-clips.
 	vec2 edge = smoothstep(vec2(0.0), vec2(0.08), uv) * smoothstep(vec2(1.0), vec2(0.92), uv);
 	float mask = sp.strength * sun_up * edge.x * edge.y;
 	float shadow_val = mix(1.0, trans, mask);
@@ -84,22 +82,16 @@ cloud_volumes;
 layout(set = 0, binding = 4) uniform sampler3D custom_vol_albedo_density[8];
 
 float vc_shadow_sample_custom_d(int slot, vec3 uvw) {
-	if (slot == 0) {
-		return textureLod(custom_vol_albedo_density[0], uvw, 0.0).a;
-	} else if (slot == 1) {
-		return textureLod(custom_vol_albedo_density[1], uvw, 0.0).a;
-	} else if (slot == 2) {
-		return textureLod(custom_vol_albedo_density[2], uvw, 0.0).a;
-	} else if (slot == 3) {
-		return textureLod(custom_vol_albedo_density[3], uvw, 0.0).a;
-	} else if (slot == 4) {
-		return textureLod(custom_vol_albedo_density[4], uvw, 0.0).a;
-	} else if (slot == 5) {
-		return textureLod(custom_vol_albedo_density[5], uvw, 0.0).a;
-	} else if (slot == 6) {
-		return textureLod(custom_vol_albedo_density[6], uvw, 0.0).a;
+	switch (slot) {
+		case 0: return textureLod(custom_vol_albedo_density[0], uvw, 0.0).a;
+		case 1: return textureLod(custom_vol_albedo_density[1], uvw, 0.0).a;
+		case 2: return textureLod(custom_vol_albedo_density[2], uvw, 0.0).a;
+		case 3: return textureLod(custom_vol_albedo_density[3], uvw, 0.0).a;
+		case 4: return textureLod(custom_vol_albedo_density[4], uvw, 0.0).a;
+		case 5: return textureLod(custom_vol_albedo_density[5], uvw, 0.0).a;
+		case 6: return textureLod(custom_vol_albedo_density[6], uvw, 0.0).a;
+		default: return textureLod(custom_vol_albedo_density[7], uvw, 0.0).a;
 	}
-	return textureLod(custom_vol_albedo_density[7], uvw, 0.0).a;
 }
 
 layout(push_constant, std430) uniform VolShadowPushConstant {
@@ -113,11 +105,11 @@ layout(push_constant, std430) uniform VolShadowPushConstant {
 }
 vp;
 
-float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
+// Extinction formula mirrored in scene_forward_clustered_inc.glsl::lvs_eval_volume_density_local.
+float vc_shadow_sample_volumes(vec3 world_pos) {
 	int count = min(vc.cloud_volume_count, 32);
 	float add_dens = 0.0;
 	float sub_dens = 0.0;
-	float max_str = 0.0;
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
 		float str = v.wind_detail_shadow.w;
@@ -139,8 +131,7 @@ float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
 				continue;
 			}
 			float vol_abs = max(v.shadow_optical.y, 0.05);
-			add_dens += d * max(vol_dens, 0.01) * vol_abs * str * 2.2;
-			max_str = max(max_str, str);
+			add_dens += d * max(vol_dens, 0.01) * vol_abs * str * 2.53;
 			continue;
 		}
 		float softness = clamp(v.shadow_optical.x, 0.0, 1.0);
@@ -153,19 +144,11 @@ float vc_shadow_sample_volumes(vec3 world_pos, out float out_max_strength) {
 			sub_dens += shape_w * max(vol_dens, 0.05) * 4.0;
 			continue;
 		}
-		float cov = v.density_cov_fade_blend.y;
-		float n_scale = max(v.albedo_scale.w, 0.05);
-		vec3 wpos = vec3(world_pos.x - v.wind_detail_shadow.x, world_pos.y, world_pos.z - v.wind_detail_shadow.y);
-		vec4 shape_s = textureLod(shape_tex, wpos / (24.0 * n_scale), 0.0);
-		float low_fbm = shape_s.g * 0.625 + shape_s.b * 0.25 + shape_s.a * 0.125;
-		float base_c = vc_remap(shape_s.r, -(1.0 - low_fbm) * 0.85, 1.0, 0.0, 1.0) * shape_w;
-		float d = clamp(vc_remap(base_c, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
+		float d = vc_vol_procedural_base_density(world_pos, shape_w, v, shape_tex);
 		float penumbra = mix(d, d * shape_w, softness);
 		float vol_abs = max(v.shadow_optical.y, 0.05);
-		add_dens += penumbra * vol_dens * vol_abs * str * 2.2;
-		max_str = max(max_str, str);
+		add_dens += penumbra * vol_dens * vol_abs * str * 2.53;
 	}
-	out_max_strength = max_str;
 	return max(add_dens - sub_dens, 0.0);
 }
 
@@ -189,11 +172,9 @@ void main() {
 	float dy = max(vc.sun_direction.y, 0.12);
 	vec2 slope_xz = vc.sun_direction.xz / dy;
 
-	// Oblique sun-aligned ray passing through (ref_xz.x, vol_min_y, ref_xz.y).
 	vec3 ray_ro = vec3(ref_xz.x, vp.vol_min_y, ref_xz.y);
 	vec3 ray_rd = normalize(vec3(slope_xz.x, 1.0, slope_xz.y));
 
-	// Fast ray-box early-out: if this oblique column misses every ADD volume, fill 1.0 without sampling 3D noise.
 	bool hit_any = false;
 	for (int i = 0; i < vcount; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
@@ -223,7 +204,7 @@ void main() {
 	float border_mask = sun_up * edge.x * edge.y;
 
 	// Prefix-sum optical depth from TOP slice (vol_max_y) down to BOTTOM slice (vol_min_y).
-	// Each slice k stores transmittance accumulated strictly ABOVE slice k -> zero upward shadow projection!
+	// Optical depth already incorporates per-volume absorption (independent of sky cloud light_absorption).
 	float od = 0.0;
 	for (int k = vp.map_slices - 1; k >= 0; --k) {
 		float y_center = vp.vol_min_y + (float(k) + 0.5) * dh;
@@ -233,12 +214,11 @@ void main() {
 		vec3 p_hi = vec3(ref_xz.x + slope_xz.x * (y_hi - vp.vol_min_y), y_hi, ref_xz.y + slope_xz.y * (y_hi - vp.vol_min_y));
 		vec3 p_lo = vec3(ref_xz.x + slope_xz.x * (y_lo - vp.vol_min_y), y_lo, ref_xz.y + slope_xz.y * (y_lo - vp.vol_min_y));
 
-		float s_dummy;
-		od += vc_shadow_sample_volumes(p_hi, s_dummy) * (ds * 0.5);
-		float trans = exp(-od * vc.light_absorption);
+		od += vc_shadow_sample_volumes(p_hi) * (ds * 0.5);
+		float trans = exp(-od);
 		float val = mix(1.0, trans, border_mask);
 		imageStore(vol_shadow_map_out, ivec3(px, k), vec4(val, 0.0, 0.0, 0.0));
-		od += vc_shadow_sample_volumes(p_lo, s_dummy) * (ds * 0.5);
+		od += vc_shadow_sample_volumes(p_lo) * (ds * 0.5);
 	}
 }
 

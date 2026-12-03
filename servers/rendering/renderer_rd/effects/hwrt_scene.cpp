@@ -233,8 +233,8 @@ void HWRTScene::_prune_caches() {
 		}
 	}
 
-	// Prune freed materials from material_cache so stale RIDs cannot linger or collide after reuse.
-	if (!material_cache.is_empty() && material_storage) {
+	// Periodically prune freed materials from material_cache without scanning O(M) every viewport.
+	if ((frame_counter % 60u) == 0 && !material_cache.is_empty() && material_storage) {
 		LocalVector<RID> dead_mats;
 		for (const KeyValue<RID, CachedMaterial> &E : material_cache) {
 			if (!material_storage->owns_material(E.key)) {
@@ -1121,8 +1121,11 @@ RID HWRTScene::render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Pr
 		return RID();
 	}
 
-	if (p_render_buffers->has_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG) && debug_allocated_size != size) {
-		p_render_buffers->clear_context(RB_SCOPE_HWRT_DEBUG);
+	if (p_render_buffers->has_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG)) {
+		const RD::TextureFormat existing = p_render_buffers->get_texture_format(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG);
+		if ((int)existing.width != size.x || (int)existing.height != size.y) {
+			p_render_buffers->clear_context(RB_SCOPE_HWRT_DEBUG);
+		}
 	}
 	if (!p_render_buffers->has_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG)) {
 		RD::TextureFormat tf;
@@ -1133,7 +1136,6 @@ RID HWRTScene::render_debug(Ref<RenderSceneBuffersRD> p_render_buffers, const Pr
 		tf.texture_type = RD::TEXTURE_TYPE_2D;
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 		p_render_buffers->create_texture_from_format(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG, tf);
-		debug_allocated_size = size;
 	}
 
 	RID out_tex = p_render_buffers->get_texture(RB_SCOPE_HWRT_DEBUG, RB_HWRT_DEBUG);
@@ -1191,7 +1193,6 @@ void HWRTScene::clear() {
 		debug_ubo = RID();
 	}
 	debug_initialized = false;
-	debug_allocated_size = Size2i();
 
 	for (uint32_t s = 0; s < FRAME_RING_SLOTS; s++) {
 		FrameRingSlot &ring = ring_slots[s];

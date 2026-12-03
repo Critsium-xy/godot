@@ -345,26 +345,35 @@ void RTAOEffect::render(
 			// 3. Variance-Guided Coarse-to-Fine À-Trous Edge-Preserving Filter
 			filtered_slice = tmp_a_slice;
 			if (denoise_iters > 0) {
+				AtrousUBO aubo = {};
+				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
+				aubo.trace_size[0] = trace_size.x;
+				aubo.trace_size[1] = trace_size.y;
+				aubo.full_size[0] = full_size.x;
+				aubo.full_size[1] = full_size.y;
+				aubo.half_res = p_settings.half_resolution ? 1u : 0u;
+				rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+
+				struct AtrousPassPC {
+					int32_t step_size;
+					float phi_ao;
+					uint32_t pass_flags;
+					uint32_t pad0;
+				};
+
 				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
 				for (uint32_t pass = 0; pass < denoise_iters; pass++) {
 					RID src_tex = (pass % 2 == 0) ? tmp_a_slice : tmp_b_slice;
 					RID dst_img = (pass % 2 == 0) ? tmp_b_slice : tmp_a_slice;
 					RID src_var = (pass % 2 == 0) ? var_a_slice : var_b_slice;
 					RID dst_var = (pass % 2 == 0) ? var_b_slice : var_a_slice;
-					const int32_t step = 1 << (denoise_iters - 1u - pass);
-					const float phi_ao = Math::lerp(3.0f, 1.8f, float(pass) / float(MAX(1u, denoise_iters - 1u)));
 
-					AtrousUBO aubo = {};
-					MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
-					aubo.trace_size[0] = trace_size.x;
-					aubo.trace_size[1] = trace_size.y;
-					aubo.full_size[0] = full_size.x;
-					aubo.full_size[1] = full_size.y;
-					aubo.step_size = step;
-					aubo.phi_ao = phi_ao;
-					aubo.half_res = p_settings.half_resolution ? 1u : 0u;
-
-					rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+					AtrousPassPC pc = {
+						1 << (denoise_iters - 1u - pass),
+						Math::lerp(3.0f, 1.8f, float(pass) / float(MAX(1u, denoise_iters - 1u))),
+						0u,
+						0u,
+					};
 
 					RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_tex }));
 					RD::Uniform u_in_var(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, src_var }));
@@ -378,6 +387,7 @@ void RTAOEffect::render(
 					RD::ComputeListID cl = rd->compute_list_begin();
 					rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
 					rd->compute_list_bind_uniform_set(cl, uset, 0);
+					rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 					rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 					rd->compute_list_end();
 

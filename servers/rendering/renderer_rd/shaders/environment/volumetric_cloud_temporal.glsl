@@ -16,13 +16,16 @@ layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D curr_hi
 layout(rg32f, set = 0, binding = 6) uniform restrict writeonly image2D curr_history_depth_out;
 layout(set = 0, binding = 7) uniform sampler2D low_depth_tex;
 
-// Reversible Karis luma tonemap so variance clipping + temporal blend suppress HDR fireflies.
+// Reversible max-channel Reinhard/Karis tonemap: strictly maps [0, +inf) -> [0, 1) per channel
+// so saturated HDR colors (fire, toxic glow, sunset) never clip at 0.999 during variance clipping.
 vec3 karis_tonemap(vec3 c) {
-	return c / (1.0 + dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)));
+	vec3 m = max(c, vec3(0.0));
+	return m / (1.0 + max(m.r, max(m.g, m.b)));
 }
 
 vec3 karis_untonemap(vec3 c) {
-	return c / max(1.0 - dot(clamp(c, vec3(0.0), vec3(0.999)), vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+	vec3 m = clamp(c, vec3(0.0), vec3(0.999));
+	return m / max(1.0 - max(m.r, max(m.g, m.b)), 1e-4);
 }
 
 // 5-tap Catmull-Rom filter (Jimenez / Filmic SMAA) for sharp sub-pixel history sampling.

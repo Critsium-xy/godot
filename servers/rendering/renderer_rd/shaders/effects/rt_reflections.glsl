@@ -5,14 +5,13 @@
 #VERSION_DEFINES
 
 #include "hwrt_scene_inc.glsl"
+#include "rt_common_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #ifndef RT_REFL_MAX_LIGHTS
 #define RT_REFL_MAX_LIGHTS 16
 #endif
-
-#define RT_PI 3.14159265359
 
 #define RT_REFL_FLAG_ORTHOGONAL (1u << 0)
 #define RT_REFL_FLAG_HIT_SHADOWS (1u << 1)
@@ -25,6 +24,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define RT_REFL_FLAG_OPAQUE_ONLY (1u << 8)
 #define RT_REFL_FLAG_HYBRID_SSR (1u << 9)
 #define RT_REFL_FLAG_RESOLVE_SSR (1u << 10)
+#define RT_REFL_FLAG_PREMULTIPLY_OUTPUT (1u << 11)
 
 struct RTReflLight {
 	vec4 pos_or_dir;   // xyz = world dir to light (dir) or world pos (pos), w = type (0=dir, 1=omni, 2=spot, 3=area)
@@ -75,21 +75,9 @@ float decode_roughness(float raw_w) {
 	return clamp(r / (127.0 / 255.0), 0.0, 1.0);
 }
 
-vec2 dir_to_oct_uv(vec3 n) {
-	vec3 p = n / (abs(n.x) + abs(n.y) + abs(n.z));
-	vec2 uv = p.xy;
-	if (p.z < 0.0) {
-		vec2 s = vec2(uv.x >= 0.0 ? 1.0 : -1.0, uv.y >= 0.0 ? 1.0 : -1.0);
-		uv = (1.0 - abs(uv.yx)) * s;
-	}
-	uv = uv * 0.5 + 0.5;
-	float border = params.sky_params.x;
-	return uv * (1.0 - border * 2.0) + border;
-}
-
 vec3 sample_radiance_octmap(vec3 world_dir, float roughness_val) {
 	vec3 sky_dir = normalize((params.sky_inv_orientation * vec4(world_dir, 0.0)).xyz);
-	vec2 oct_uv = dir_to_oct_uv(sky_dir);
+	vec2 oct_uv = rt_dir_to_oct_uv(sky_dir, params.sky_params.x);
 	float max_lod = params.sky_params.y;
 	float lod = clamp(sqrt(clamp(roughness_val, 0.0, 1.0)) * max_lod, 0.0, max_lod);
 
@@ -125,10 +113,6 @@ vec3 evaluate_ambient_irradiance(vec3 world_normal) {
 		amb = mix(amb, sky_amb, params.reflection_color_sky_mix.a);
 	}
 	return amb;
-}
-
-float ign(vec2 p) {
-	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 vec2 pixel_rand_2d(ivec2 px, uint frame) {
@@ -170,15 +154,6 @@ vec3 sample_ggx_reflection_dir(vec3 view_dir, vec3 normal_dir, float roughness, 
 		refl = reflect(-view_dir, normal_dir);
 	}
 	return normalize(refl);
-}
-
-float compute_radial_attenuation(float dist, float inv_range, float decay) {
-	float nd = dist * inv_range;
-	nd *= nd;
-	nd *= nd;
-	nd = max(1.0 - nd, 0.0);
-	nd *= nd;
-	return nd * pow(max(dist, 0.0001), -decay);
 }
 
 float trace_secondary_shadow(vec3 origin, vec3 dir, float max_t) {
@@ -260,10 +235,7 @@ vec3 shade_reflected_hit(
 			shadow_dist = max(dist - 0.02, 0.005);
 
 			if (ltype == 2u) {
-				float cos_theta = dot(-light_dir, normalize(l.spot_dir_cos.xyz));
-				float spot_denom = max(1.0 - l.spot_dir_cos.w, 1e-4);
-				float spot_factor = clamp((cos_theta - l.spot_dir_cos.w) / spot_denom, 0.0, 1.0);
-				atten *= pow(spot_factor, max(l.params.y, 0.01));
+				atten *= compute_spot_attenuation(light_dir, l.spot_dir_cos.xyz, l.spot_dir_cos.w, l.params.y);
 			} else if (ltype == 3u) {
 				float front = max(dot(-light_dir, normalize(l.spot_dir_cos.xyz)), 0.0);
 				atten *= front;
@@ -363,7 +335,8 @@ void main() {
 		ssr_val *= ssr_rough_fade;
 		if (ssr_val.a >= 0.98) {
 			vec3 ssr_rad = min(max(ssr_val.rgb / max(ssr_val.a, 1e-4), vec3(0.0)), vec3(64.0));
-			imageStore(output_reflection, pixel_pos, vec4(ssr_rad, coverage));
+			float out_scale = bool(params.flags & RT_REFL_FLAG_PREMULTIPLY_OUTPUT) ? coverage : 1.0;
+			imageStore(output_reflection, pixel_pos, vec4(ssr_rad * out_scale, coverage));
 			// SSR does not output a reflection hit distance; write -1.0 (unknown) rather than
 			// a fabricated 0.5m distance that corrupts virtual reflection reprojection and DLSS-RR.
 			imageStore(output_hit_dist, pixel_pos, vec4(-1.0));
@@ -376,7 +349,9 @@ void main() {
 	vec3 view_pos = view_pos_h.xyz / view_pos_h.w;
 	vec3 world_pos = (params.cam_transform * vec4(view_pos, 1.0)).xyz;
 
-	vec3 view_normal = normalize(nr_raw.xyz * 2.0 - 1.0);
+	vec3 raw_vn = nr_raw.xyz * 2.0 - 1.0;
+	float vn_len2 = dot(raw_vn, raw_vn);
+	vec3 view_normal = (vn_len2 > 1e-8) ? (raw_vn * inversesqrt(vn_len2)) : vec3(0.0, 0.0, 1.0);
 	vec3 world_normal = normalize(mat3(params.cam_transform) * view_normal);
 
 	vec3 view_dir;
@@ -506,6 +481,7 @@ void main() {
 		hit_dist = (hit_dist > 0.0) ? min(hit_dist, trans_t0) : trans_t0;
 	}
 
-	imageStore(output_reflection, pixel_pos, vec4(radiance, coverage));
+	float out_scale = bool(params.flags & RT_REFL_FLAG_PREMULTIPLY_OUTPUT) ? coverage : 1.0;
+	imageStore(output_reflection, pixel_pos, vec4(radiance * out_scale, coverage));
 	imageStore(output_hit_dist, pixel_pos, vec4(hit_dist, 0.0, 0.0, 0.0));
 }

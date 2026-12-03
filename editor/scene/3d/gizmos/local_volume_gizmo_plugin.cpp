@@ -33,14 +33,12 @@
 #include "editor/editor_node.h"
 #include "editor/editor_string_names.h"
 #include "editor/scene/3d/gizmos/gizmo_3d_helper.h"
-#include "editor/settings/editor_settings.h"
 #include "scene/3d/local_volume_3d.h"
 
 LocalVolumeGizmoPlugin::LocalVolumeGizmoPlugin() {
 	helper.instantiate();
-	Color gizmo_color = Color(0.75f, 0.90f, 1.0f, 0.85f);
-	create_material("shape_material", gizmo_color);
-	create_icon_material("cloud_volume_icon", EditorNode::get_singleton()->get_editor_theme()->get_icon(SNAME("GizmoFogVolume"), EditorStringName(EditorIcons)));
+	create_material("shape_material", Color(0.75f, 0.90f, 1.0f, 0.85f));
+	create_icon_material("local_volume_icon", EditorNode::get_singleton()->get_editor_theme()->get_icon(SNAME("GizmoFogVolume"), EditorStringName(EditorIcons)));
 	create_handle_material("handles");
 }
 
@@ -61,7 +59,8 @@ String LocalVolumeGizmoPlugin::get_handle_name(const EditorNode3DGizmo *p_gizmo,
 }
 
 Variant LocalVolumeGizmoPlugin::get_handle_value(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) const {
-	return Vector3(p_gizmo->get_node_3d()->call("get_size"));
+	LocalVolume3D *lv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
+	return lv ? lv->get_size() : Vector3();
 }
 
 void LocalVolumeGizmoPlugin::begin_handle_action(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary) {
@@ -69,16 +68,16 @@ void LocalVolumeGizmoPlugin::begin_handle_action(const EditorNode3DGizmo *p_gizm
 }
 
 void LocalVolumeGizmoPlugin::set_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, Camera3D *p_camera, const Point2 &p_point) {
-	LocalVolume3D *cv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
-	Vector3 size = cv->get_size();
+	LocalVolume3D *lv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
+	Vector3 size = lv->get_size();
 
 	Vector3 sg[2];
 	helper->get_segment(p_camera, p_point, sg);
 
 	Vector3 position;
 	helper->box_set_handle(sg, p_id, size, position);
-	cv->set_size(size);
-	cv->set_global_position(position);
+	lv->set_size(size);
+	lv->set_global_position(position);
 }
 
 void LocalVolumeGizmoPlugin::commit_handle(const EditorNode3DGizmo *p_gizmo, int p_id, bool p_secondary, const Variant &p_restore, bool p_cancel) {
@@ -86,16 +85,26 @@ void LocalVolumeGizmoPlugin::commit_handle(const EditorNode3DGizmo *p_gizmo, int
 }
 
 void LocalVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
-	LocalVolume3D *cv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
+	LocalVolume3D *lv = Object::cast_to<LocalVolume3D>(p_gizmo->get_node_3d());
 	p_gizmo->clear();
 
 	const Ref<Material> material = get_material("shape_material", p_gizmo);
 	Ref<Material> handles_material = get_material("handles");
-	const Vector3 size = cv->get_size();
+	const Vector3 size = lv->get_size();
 	const Vector3 half = size * 0.5f;
 
 	Vector<Vector3> lines;
-	const LocalVolume3D::Shape shape = cv->get_shape();
+	const LocalVolume3D::Shape shape = lv->get_shape();
+
+	auto push_ring = [&](const Vector3 &p_center, const Vector3 &p_axis_a, const Vector3 &p_axis_b) {
+		constexpr int SEGS = 32;
+		for (int i = 0; i < SEGS; i++) {
+			float a0 = (float(i) / SEGS) * Math::TAU;
+			float a1 = (float(i + 1) / SEGS) * Math::TAU;
+			lines.push_back(p_center + p_axis_a * Math::cos(a0) + p_axis_b * Math::sin(a0));
+			lines.push_back(p_center + p_axis_a * Math::cos(a1) + p_axis_b * Math::sin(a1));
+		}
+	};
 
 	if (shape == LocalVolume3D::SHAPE_BOX) {
 		AABB aabb(-half, size);
@@ -106,51 +115,28 @@ void LocalVolumeGizmoPlugin::redraw(EditorNode3DGizmo *p_gizmo) {
 			lines.push_back(b);
 		}
 	} else if (shape == LocalVolume3D::SHAPE_ELLIPSOID) {
-		constexpr int SEGS = 32;
-		for (int i = 0; i < SEGS; i++) {
-			float a0 = (float(i) / SEGS) * Math::TAU;
-			float a1 = (float(i + 1) / SEGS) * Math::TAU;
-			float c0 = Math::cos(a0), s0 = Math::sin(a0);
-			float c1 = Math::cos(a1), s1 = Math::sin(a1);
-			// XZ ring
-			lines.push_back(Vector3(c0 * half.x, 0.0f, s0 * half.z));
-			lines.push_back(Vector3(c1 * half.x, 0.0f, s1 * half.z));
-			// XY ring
-			lines.push_back(Vector3(c0 * half.x, s0 * half.y, 0.0f));
-			lines.push_back(Vector3(c1 * half.x, s1 * half.y, 0.0f));
-			// YZ ring
-			lines.push_back(Vector3(0.0f, s0 * half.y, c0 * half.z));
-			lines.push_back(Vector3(0.0f, s1 * half.y, c1 * half.z));
-		}
+		push_ring(Vector3(), Vector3(half.x, 0.0f, 0.0f), Vector3(0.0f, 0.0f, half.z));
+		push_ring(Vector3(), Vector3(half.x, 0.0f, 0.0f), Vector3(0.0f, half.y, 0.0f));
+		push_ring(Vector3(), Vector3(0.0f, 0.0f, half.z), Vector3(0.0f, half.y, 0.0f));
 	} else { // SHAPE_CYLINDER
-		constexpr int SEGS = 32;
-		for (int i = 0; i < SEGS; i++) {
-			float a0 = (float(i) / SEGS) * Math::TAU;
-			float a1 = (float(i + 1) / SEGS) * Math::TAU;
-			float c0 = Math::cos(a0), s0 = Math::sin(a0);
-			float c1 = Math::cos(a1), s1 = Math::sin(a1);
-			// Top ring
-			lines.push_back(Vector3(c0 * half.x, half.y, s0 * half.z));
-			lines.push_back(Vector3(c1 * half.x, half.y, s1 * half.z));
-			// Bottom ring
-			lines.push_back(Vector3(c0 * half.x, -half.y, s0 * half.z));
-			lines.push_back(Vector3(c1 * half.x, -half.y, s1 * half.z));
+		push_ring(Vector3(0.0f, half.y, 0.0f), Vector3(half.x, 0.0f, 0.0f), Vector3(0.0f, 0.0f, half.z));
+		push_ring(Vector3(0.0f, -half.y, 0.0f), Vector3(half.x, 0.0f, 0.0f), Vector3(0.0f, 0.0f, half.z));
+		const Vector3 struts[4] = {
+			Vector3(half.x, 0.0f, 0.0f),
+			Vector3(-half.x, 0.0f, 0.0f),
+			Vector3(0.0f, 0.0f, half.z),
+			Vector3(0.0f, 0.0f, -half.z),
+		};
+		for (const Vector3 &s : struts) {
+			lines.push_back(s + Vector3(0.0f, -half.y, 0.0f));
+			lines.push_back(s + Vector3(0.0f, half.y, 0.0f));
 		}
-		// 4 vertical struts
-		lines.push_back(Vector3(half.x, -half.y, 0.0f));
-		lines.push_back(Vector3(half.x, half.y, 0.0f));
-		lines.push_back(Vector3(-half.x, -half.y, 0.0f));
-		lines.push_back(Vector3(-half.x, half.y, 0.0f));
-		lines.push_back(Vector3(0.0f, -half.y, half.z));
-		lines.push_back(Vector3(0.0f, half.y, half.z));
-		lines.push_back(Vector3(0.0f, -half.y, -half.z));
-		lines.push_back(Vector3(0.0f, half.y, -half.z));
 	}
 
 	Vector<Vector3> handles = helper->box_get_handles(size);
 	p_gizmo->add_lines(lines, material);
 	p_gizmo->add_collision_segments(lines);
-	const Ref<Material> icon = get_material("cloud_volume_icon", p_gizmo);
+	const Ref<Material> icon = get_material("local_volume_icon", p_gizmo);
 	p_gizmo->add_unscaled_billboard(icon, 0.05);
 	p_gizmo->add_handles(handles, handles_material);
 }

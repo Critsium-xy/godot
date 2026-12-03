@@ -284,6 +284,14 @@ layout(set = 0, binding = 6, std140) uniform AtrousParams {
 }
 params;
 
+layout(push_constant, std430) uniform AtrousPassPC {
+	int step_size;
+	float phi_ao;
+	uint pass_flags;
+	uint pad0;
+}
+pass_pc;
+
 ivec2 to_full_pixel(ivec2 p) {
 	ivec2 fp = (params.half_res != 0u) ? (p * 2) : p;
 	return clamp(fp, ivec2(0), params.full_size - ivec2(1));
@@ -323,7 +331,7 @@ void main() {
 		}
 	}
 
-	float effective_var = (params.step_size == 1) ? max(filtered_var, 0.0015) : filtered_var;
+	float effective_var = (pass_pc.step_size == 1) ? max(filtered_var, 0.0015) : filtered_var;
 	if (effective_var < 1e-5) {
 		imageStore(output_ao, pixel_pos, center);
 		imageStore(output_var, pixel_pos, vec4(0.0));
@@ -335,7 +343,7 @@ void main() {
 	vec3 center_n = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.012);
-	float phi_v = params.phi_ao * sqrt(max(effective_var, 0.0)) + 0.03;
+	float phi_v = pass_pc.phi_ao * sqrt(max(effective_var, 0.0)) + 0.03;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
 
@@ -348,7 +356,7 @@ void main() {
 			if (dx == 0 && dy == 0) {
 				continue;
 			}
-			ivec2 p = pixel_pos + ivec2(dx, dy) * params.step_size;
+			ivec2 p = pixel_pos + ivec2(dx, dy) * pass_pc.step_size;
 			if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.trace_size))) {
 				continue;
 			}

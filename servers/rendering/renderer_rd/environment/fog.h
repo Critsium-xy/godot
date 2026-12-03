@@ -398,6 +398,7 @@ public:
 		RID pt_rt_geometry_buffer;
 		RID pt_rt_material_buffer;
 		BindlessBlock *pt_rt_bindless = nullptr;
+		Span<const RID> pt_rt_bda_buffers;
 		bool rt_colored_translucent = false;
 		uint32_t rt_max_translucent_bounces = 8;
 

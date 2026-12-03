@@ -211,13 +211,14 @@ public:
 
 	virtual RID volumetric_cloud_allocate() override;
 	virtual void volumetric_cloud_initialize(RID p_rid) override;
-	virtual void volumetric_cloud_set_parameters(RID p_cloud, const Dictionary &p_params) override;
+	virtual void volumetric_cloud_set_parameters(RID p_cloud, const RenderingServerTypes::VolumetricCloudParams &p_params) override;
 
-	virtual RID cloud_volume_allocate() override;
-	virtual void cloud_volume_initialize(RID p_rid) override;
-	virtual void cloud_volume_set_transform(RID p_volume, const Transform3D &p_transform) override;
-	virtual void cloud_volume_set_visible(RID p_volume, bool p_visible) override;
-	virtual void cloud_volume_set_parameters(RID p_volume, const Dictionary &p_params) override;
+	virtual RID local_volume_allocate() override;
+	virtual void local_volume_initialize(RID p_rid) override;
+	virtual void local_volume_set_transform(RID p_volume, const Transform3D &p_transform) override;
+	virtual void local_volume_set_visible(RID p_volume, bool p_visible) override;
+	virtual void local_volume_set_scenario(RID p_volume, RID p_scenario) override;
+	virtual void local_volume_set_parameters(RID p_volume, const RenderingServerTypes::LocalVolumeParams &p_params) override;
 
 	/* ENVIRONMENT API */
 

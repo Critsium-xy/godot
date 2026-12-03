@@ -187,7 +187,6 @@ private:
 				uint32_t index_count = 0;
 				uint32_t lod_index = 0;
 				uint64_t format = 0;
-				uint64_t size_bytes = 0;
 				bool built = false;
 			};
 			LocalVector<RTBLASEntry> rt_blases; // Shared static BLAS cache (owned by MeshStorage, shared by HWRTScene & RenderRaytracing).
@@ -456,8 +455,8 @@ public:
 	bool mesh_instance_get_surface_rt_data(RID p_mesh_instance, RID p_mesh, uint32_t p_surface_index, MeshSurfaceRTData &r_data, float p_proxy_lod_bias = -1.0f) const;
 	bool mesh_instance_has_surface_vertex_buffer(RID p_mesh_instance, uint32_t p_surface_index, RID p_vertex_buffer) const;
 #ifdef RAYTRACING_ENABLED
-	RID mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod_index, bool &r_needs_build, uint64_t *r_size_bytes = nullptr);
-	RID mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_index, uint32_t p_lod_index, uint64_t *r_size_bytes = nullptr);
+	RID mesh_surface_get_or_build_blas(void *p_surface, uint32_t p_lod_index, bool *r_did_build = nullptr);
+	RID mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_index, uint32_t p_lod_index, bool *r_did_build = nullptr);
 #endif
 
 	virtual int mesh_get_surface_count(RID p_mesh) const override;

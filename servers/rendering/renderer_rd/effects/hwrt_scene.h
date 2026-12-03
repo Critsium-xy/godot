@@ -243,7 +243,6 @@ private:
 	RID debug_pipeline;
 	RID debug_ubo;
 	bool debug_initialized = false;
-	Size2i debug_allocated_size;
 
 	void _ensure_debug_initialized();
 

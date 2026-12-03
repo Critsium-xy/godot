@@ -1064,7 +1064,6 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			u.binding = 22;
 			u.append_id(cloud_vol_shadow_tex);
 			uniforms.push_back(u);
-			copy_uniforms.push_back(u);
 		}
 
 		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
@@ -1285,7 +1284,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		if (!rt_scene_set.is_valid() || !pt_rt_bindless_set.is_valid()) {
 			rt_scene_set = RID();
 			pt_rt_bindless_set = RID();
-			density_pipeline_idx = VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
+			density_pipeline_idx = using_hddagi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_HDDAGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
 		}
 	} else
 #endif
@@ -1319,6 +1318,11 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	if (pt_rt_bindless_set.is_valid() && rt_scene_set.is_valid()) {
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, rt_scene_set, 1);
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, pt_rt_bindless_set, 2);
+		for (uint32_t i = 0; i < p_settings.pt_rt_bda_buffers.size(); i++) {
+			if (p_settings.pt_rt_bda_buffers[i].is_valid()) {
+				RD::get_singleton()->compute_list_add_buffer_dependency(compute_list, p_settings.pt_rt_bda_buffers[i], false);
+			}
+		}
 	} else {
 		if (using_hddagi) {
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->hddagi_uniform_set, 1);
@@ -1421,7 +1425,7 @@ bool Fog::bake_fog_material_to_local_3d(RID p_material, const Transform3D &p_tra
 	MaterialStorage::store_transform(p_transform, volume_ubo.transform);
 	RD::get_singleton()->buffer_update(volumetric_fog.volume_ubo, 0, sizeof(VolumetricFogShader::VolumeUBO), &volume_ubo);
 
-	// Map CloudVolume3D::Shape (0=BOX, 1=ELLIPSOID, 2=CYLINDER) to FogVolume SDF shape (0=ELLIPSOID, 1=CONE, 2=CYLINDER, 3=BOX).
+	// Map LocalVolume3D::Shape (0=BOX, 1=ELLIPSOID, 2=CYLINDER) to FogVolume SDF shape (0=ELLIPSOID, 1=CONE, 2=CYLINDER, 3=BOX).
 	uint32_t fog_shape = 0;
 	if (p_cloud_shape == 0) {
 		fog_shape = 3; // BOX
@@ -1439,7 +1443,6 @@ bool Fog::bake_fog_material_to_local_3d(RID p_material, const Transform3D &p_tra
 	push_constant.size[1] = MAX(p_size.y, 0.1f);
 	push_constant.size[2] = MAX(p_size.z, 0.1f);
 	push_constant.shape = fog_shape;
-	MaterialStorage::store_transform(p_transform.affine_inverse(), push_constant.transform);
 
 	RD::Uniform u_em(RD::UNIFORM_TYPE_IMAGE, 1, p_emission_3d);
 	RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, volumetric_fog.volume_ubo);

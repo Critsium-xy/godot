@@ -121,11 +121,15 @@ void BindlessBlock::begin_frame(uint64_t p_frame_id) {
 
 	if (use_update_after_bind) {
 		// In UPDATE_AFTER_BIND mode, uniform sets are NOT auto-invalidated when textures are freed.
-		// Retire destroyed texture RIDs without touching their live Vulkan descriptor until in-flight GPU work finishes.
-		for (uint32_t i = 1; i < textures.size(); i++) {
-			RID tex = textures[i];
-			if (tex != default_texture && !rd->texture_is_valid(tex)) {
-				_retire_dead_slot(i, tex);
+		// Only scan slots when RenderingDevice has actually freed a texture since the last check.
+		const uint64_t cur_free_epoch = rd->get_texture_free_epoch();
+		if (cached_texture_free_epoch != cur_free_epoch) {
+			cached_texture_free_epoch = cur_free_epoch;
+			for (uint32_t i = 1; i < textures.size(); i++) {
+				RID tex = textures[i];
+				if (tex != default_texture && !rd->texture_is_valid(tex)) {
+					_retire_dead_slot(i, tex);
+				}
 			}
 		}
 

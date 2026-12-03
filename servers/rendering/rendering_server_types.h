@@ -32,10 +32,12 @@
 
 #include "core/io/image.h"
 #include "core/math/aabb.h"
+#include "core/math/color.h"
 #include "core/math/rect2.h"
 #include "core/math/rect2i.h"
 #include "core/math/transform_3d.h"
 #include "core/math/vector2.h"
+#include "core/math/vector3.h"
 #include "core/math/vector4.h"
 #include "core/string/ustring.h"
 #include "core/templates/rid.h"
@@ -218,6 +220,106 @@ inline Rect2 get_splash_stretched_screen_rect(const Size2 &p_image_size, const S
 
 struct RenderInfo {
 	int info[RSE::VIEWPORT_RENDER_INFO_TYPE_MAX][RSE::VIEWPORT_RENDER_INFO_MAX] = {};
+};
+
+/* VOLUMETRIC CLOUD & LOCAL VOLUME */
+
+struct VolumetricCloudParams {
+	bool enabled = true;
+	int render_mode = 1; // 0 = SKY_BAKED, 1 = VOLUMETRIC
+
+	float coverage = 0.54f;
+	float density = 0.22f;
+	float sharpness = 0.72f;
+	float cloud_floor = 1500.0f;
+	float cloud_ceiling = 7500.0f;
+	float cloud_scale = 1.0f;
+	float weather_noise_scale = 48000.0f;
+	float shape_noise_scale = 7500.0f;
+	float detail_noise_scale = 1200.0f;
+	float vertical_noise_detail = 1.0f;
+
+	float detail_erosion = 0.42f;
+	float detail_inversion_height = 2.0f;
+	float coverage_density_influence = 0.25f;
+	float curl_strength = 0.45f;
+	float cloud_type_influence = 0.25f;
+	float cloud_type_scale = 0.41f;
+	float cloud_type_bias = 0.0f;
+	float cloud_type_contrast = 1.5f;
+
+	bool weather_map_as_mask = false;
+	float weather_map_world_size = 32000.0f;
+
+	float light_absorption = 1.15f;
+	float powder_strength = 0.65f;
+	float anisotropy = 0.60f;
+	float back_anisotropy = -0.25f;
+	int multi_scatter_octaves = 3;
+	float ambient_occlusion_strength = 0.65f;
+	float silver_lining_intensity = 0.55f;
+	Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
+	float ambient_sky_affect = 0.85f;
+	float aerial_perspective_distance = 65000.0f;
+	bool sky_ibl_enabled = true;
+	float sky_reflection_affect = 1.0f;
+	float sky_ambient_affect = 0.30f;
+
+	Vector2 wind_direction = Vector2(1.0f, 0.3f);
+	float wind_speed = 25.0f;
+	float detail_wind_speed = 8.0f;
+
+	bool cast_shadows = true;
+	int shadow_map_size = 512;
+	float shadow_coverage_radius = 16000.0f;
+	float shadow_strength = 0.85f;
+	bool shadow_pcf_filter = true;
+	bool god_rays_enabled = true;
+	float god_rays_intensity = 0.35f;
+	float god_rays_density = 0.40f;
+	float god_rays_max_distance = 16000.0f;
+	float god_rays_threshold = 0.08f;
+	float god_rays_shadow_darkening = 0.35f;
+
+	int resolution_scale = 0; // 0 = Half, 1 = Quarter, 2 = Eighth
+	bool checkerboard_rendering = false;
+	int max_steps = 64;
+	int light_steps = 6;
+	float temporal_blend = 0.92f;
+	float spatial_denoise_strength = 0.65f;
+	int sky_baked_resolution = 768;
+	int sky_baked_update_frames = 64;
+
+	RID weather_map;
+	RID height_profile_1;
+	RID height_profile_2;
+	RID shape_noise;
+	RID detail_noise;
+};
+
+struct LocalVolumeParams {
+	int shape = 1; // 0 = BOX, 1 = ELLIPSOID, 2 = CYLINDER
+	int blend_mode = 0; // 0 = ADD, 1 = SUBTRACT
+	Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
+	float edge_fade = 0.35f;
+	float density = 0.06f;
+	float coverage = 0.70f;
+	float noise_scale = 1.0f;
+	float detail_erosion = 0.35f;
+	Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
+	float absorption = 1.0f;
+	float anisotropy = 0.60f;
+	Color emission_color = Color(1.0f, 0.42f, 0.08f, 1.0f);
+	float emission_energy = 0.0f;
+	float emission_threshold = 0.45f;
+	Vector2 wind_direction = Vector2(1.0f, 0.0f);
+	float wind_speed = 2.0f;
+	bool cast_shadow = true;
+	bool receive_shadow = true;
+	float shadow_strength = 0.85f;
+	float shadow_softness = 0.45f;
+	RID material;
+	int bake_resolution = 64;
 };
 
 } // namespace RenderingServerTypes

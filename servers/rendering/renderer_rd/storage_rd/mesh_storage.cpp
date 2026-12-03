@@ -842,10 +842,9 @@ bool MeshStorage::mesh_get_surface_rt_data(RID p_mesh, uint32_t p_surface_index,
 }
 
 #ifdef RAYTRACING_ENABLED
-RID MeshStorage::mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod_index, bool &r_needs_build, uint64_t *r_size_bytes) {
-	r_needs_build = false;
-	if (r_size_bytes) {
-		*r_size_bytes = 0;
+RID MeshStorage::mesh_surface_get_or_build_blas(void *p_surface, uint32_t p_lod_index, bool *r_did_build) {
+	if (r_did_build) {
+		*r_did_build = false;
 	}
 	Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 	if (!s || s->primitive != RSE::PRIMITIVE_TRIANGLES || (s->format & RSE::ARRAY_FLAG_USE_2D_VERTICES) != 0 ||
@@ -893,11 +892,13 @@ RID MeshStorage::mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod
 				entry.blas.is_valid() &&
 				rd->acceleration_structure_is_valid(entry.blas)) {
 			if (!entry.built) {
+				if (rd->blas_build(entry.blas) != OK) {
+					return RID();
+				}
 				entry.built = true;
-				r_needs_build = true;
-			}
-			if (r_size_bytes) {
-				*r_size_bytes = entry.size_bytes;
+				if (r_did_build) {
+					*r_did_build = true;
+				}
 			}
 			return entry.blas;
 		}
@@ -939,43 +940,33 @@ RID MeshStorage::mesh_surface_get_or_create_blas(void *p_surface, uint32_t p_lod
 	new_entry.index_count = idx_count;
 	new_entry.lod_index = effective_lod;
 	new_entry.format = s->format;
-	new_entry.size_bytes = 0;
-	new_entry.built = true;
+	new_entry.built = false;
 
+	uint32_t slot_idx;
 	if (existing_idx >= 0) {
-		s->rt_blases[existing_idx] = new_entry;
+		slot_idx = (uint32_t)existing_idx;
+		s->rt_blases[slot_idx] = new_entry;
 	} else {
+		slot_idx = s->rt_blases.size();
 		s->rt_blases.push_back(new_entry);
 	}
 
-	r_needs_build = true;
+	if (rd->blas_build(blas) != OK) {
+		return RID();
+	}
+	s->rt_blases[slot_idx].built = true;
+	if (r_did_build) {
+		*r_did_build = true;
+	}
 	return blas;
 }
 
-RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_index, uint32_t p_lod_index, uint64_t *r_size_bytes) {
+RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface_index, uint32_t p_lod_index, bool *r_did_build) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	if (!mesh || p_surface_index >= mesh->surface_count) {
 		return RID();
 	}
-	bool needs_build = false;
-	RID blas = mesh_surface_get_or_create_blas(mesh->surfaces[p_surface_index], p_lod_index, needs_build, r_size_bytes);
-	if (!blas.is_valid()) {
-		return RID();
-	}
-	if (needs_build) {
-		Error err = RD::get_singleton()->blas_build(blas);
-		if (err != OK) {
-			Mesh::Surface *s = mesh->surfaces[p_surface_index];
-			for (uint32_t i = 0; i < s->rt_blases.size(); i++) {
-				if (s->rt_blases[i].blas == blas) {
-					s->rt_blases[i].built = false;
-					break;
-				}
-			}
-			return RID();
-		}
-	}
-	return blas;
+	return mesh_surface_get_or_build_blas(mesh->surfaces[p_surface_index], p_lod_index, r_did_build);
 }
 #endif // RAYTRACING_ENABLED
 
@@ -2613,7 +2604,21 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	if (multimesh->data_cache.size()) {
 		float *cache_data = multimesh->data_cache.ptrw();
 		memcpy(cache_data + (multimesh->motion_vectors_current_offset * multimesh->stride_cache), p_buffer.ptr(), p_buffer.size() * sizeof(float));
-		_multimesh_mark_all_dirty(multimesh, true, true); //update AABB
+		if (multimesh->motion_vectors_enabled && !used_motion_vectors) {
+			memcpy(cache_data + (multimesh->motion_vectors_previous_offset * multimesh->stride_cache), p_buffer.ptr(), p_buffer.size() * sizeof(float));
+		}
+		// When motion vectors are enabled, keep data dirty so _update_dirty_multimeshes() propagates
+		// previous_data_cache_dirty_regions for next-frame ping-pong syncing; otherwise skip duplicate GPU upload.
+		if (multimesh->motion_vectors_enabled) {
+			_multimesh_mark_all_dirty(multimesh, true, true);
+		} else {
+			if (multimesh->data_cache_dirty_region_count > 0) {
+				uint32_t region_count = Math::division_round_up((uint32_t)multimesh->instances, (uint32_t)MULTIMESH_DIRTY_REGION_SIZE);
+				memset(multimesh->data_cache_dirty_regions, 0, region_count * sizeof(bool));
+				multimesh->data_cache_dirty_region_count = 0;
+			}
+			_multimesh_mark_all_dirty(multimesh, false, true);
+		}
 	} else {
 		if (!multimesh->indirect && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D &&
 				RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) &&

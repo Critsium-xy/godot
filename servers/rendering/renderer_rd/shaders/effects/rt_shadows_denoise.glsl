@@ -269,6 +269,14 @@ layout(set = 0, binding = 4, std140) uniform AtrousParams {
 }
 params;
 
+layout(push_constant, std430) uniform AtrousPassPC {
+	int step_size;
+	float phi_color;
+	uint pass_flags;
+	uint pad0;
+}
+pass_pc;
+
 vec3 reconstruct_view_pos(vec2 uv, float depth) {
 	vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec4 v = params.inv_projection * clip;
@@ -310,7 +318,7 @@ void main() {
 	vec3 center_n = decode_view_normal(texelFetch(normal_roughness_buffer, pixel_pos, 0).xyz);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.01);
-	float phi_c = params.phi_color * sqrt(max(filtered_var, 0.0)) + 0.015;
+	float phi_c = pass_pc.phi_color * sqrt(max(filtered_var, 0.0)) + 0.015;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
 
@@ -323,7 +331,7 @@ void main() {
 			if (dx == 0 && dy == 0) {
 				continue;
 			}
-			ivec2 p = pixel_pos + ivec2(dx, dy) * params.step_size;
+			ivec2 p = pixel_pos + ivec2(dx, dy) * pass_pc.step_size;
 			if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, params.screen_size))) {
 				continue;
 			}

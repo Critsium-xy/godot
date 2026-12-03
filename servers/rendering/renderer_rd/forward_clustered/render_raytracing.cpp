@@ -317,49 +317,138 @@ uint64_t RenderRaytracing::mat_ubo_pool_get_address(uint32_t p_slot) const {
 // Cache management
 // ---------------------------------------------------------------------------
 
+void RenderRaytracing::_free_material_cache_entry(RTMaterialCacheEntry &p_entry) {
+	if (!p_entry.ptr) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (p_entry.ptr->uniform_buffer.is_valid() && rd) {
+		rd->free_rid(p_entry.ptr->uniform_buffer);
+	}
+	if (p_entry.ptr->uniform_pool_slot != UINT32_MAX) {
+		mat_ubo_pool_release(p_entry.ptr->uniform_pool_slot);
+	}
+	memdelete(p_entry.ptr);
+	p_entry.ptr = nullptr;
+}
+
+void RenderRaytracing::_free_deformed_entry(RTDeformedCacheEntry *p_entry) {
+	if (!p_entry) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (p_entry->ptr) {
+		if (p_entry->ptr->blas.is_valid() && rd) {
+			rd->free_rid(p_entry->ptr->blas);
+		}
+		memdelete(p_entry->ptr);
+		p_entry->ptr = nullptr;
+	}
+	if (p_entry->owned_vb_full.is_valid() && rd) {
+		rd->free_rid(p_entry->owned_vb_full);
+		p_entry->owned_vb_full = RID();
+	}
+	if (p_entry->prev_pos_vb.is_valid() && rd) {
+		rd->free_rid(p_entry->prev_pos_vb);
+		p_entry->prev_pos_vb = RID();
+	}
+}
+
+void RenderRaytracing::_free_merged_mm_entry(RTMergedMMEntry *p_entry) {
+	if (!p_entry) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (p_entry->blas.is_valid() && rd) {
+		rd->free_rid(p_entry->blas);
+		p_entry->blas = RID();
+	}
+	if (p_entry->merged_vtx_buffer.is_valid() && rd) {
+		rd->free_rid(p_entry->merged_vtx_buffer);
+		p_entry->merged_vtx_buffer = RID();
+	}
+	if (p_entry->merged_attr_buffer.is_valid() && rd) {
+		rd->free_rid(p_entry->merged_attr_buffer);
+		p_entry->merged_attr_buffer = RID();
+	}
+	if (p_entry->replicated_idx_buffer.is_valid() && rd) {
+		rd->free_rid(p_entry->replicated_idx_buffer);
+		p_entry->replicated_idx_buffer = RID();
+	}
+	if (p_entry->prev_pos_buffer.is_valid() && rd) {
+		rd->free_rid(p_entry->prev_pos_buffer);
+		p_entry->prev_pos_buffer = RID();
+	}
+}
+
+void RenderRaytracing::_clear_material_cache() {
+	for (KeyValue<MaterialCacheKey, RTMaterialCacheEntry> &kv : material_cache) {
+		_free_material_cache_entry(kv.value);
+	}
+	material_cache.clear();
+}
+
+void RenderRaytracing::_prune_stale_caches(uint32_t p_current_frame) {
+	if (p_current_frame - last_cache_prune_frame < 60u) {
+		return;
+	}
+	last_cache_prune_frame = p_current_frame;
+
+	RD *rd = RD::get_singleton();
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	if (mesh_storage && !surface_cache.is_empty()) {
+		LocalVector<SurfaceCacheKey> dead_surfaces;
+		for (const KeyValue<SurfaceCacheKey, RTCacheEntry> &kv : surface_cache) {
+			if (!mesh_storage->owns_mesh(kv.key.mesh)) {
+				dead_surfaces.push_back(kv.key);
+			}
+		}
+		for (const SurfaceCacheKey &k : dead_surfaces) {
+			RTCacheEntry &entry = surface_cache[k];
+			if (entry.ptr) {
+				if (entry.ptr->owns_blas && entry.ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(entry.ptr->blas)) {
+					rd->free_rid(entry.ptr->blas);
+				}
+				memdelete(entry.ptr);
+			}
+			surface_cache.erase(k);
+		}
+	}
+
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	if (material_storage && !material_cache.is_empty()) {
+		LocalVector<MaterialCacheKey> dead_materials;
+		for (const KeyValue<MaterialCacheKey, RTMaterialCacheEntry> &kv : material_cache) {
+			if (!material_storage->owns_material(kv.key.material)) {
+				dead_materials.push_back(kv.key);
+			}
+		}
+		for (const MaterialCacheKey &k : dead_materials) {
+			_free_material_cache_entry(material_cache[k]);
+			material_cache.erase(k);
+		}
+	}
+}
+
 void RenderRaytracing::cleanup_caches() {
 	RD *rd = RD::get_singleton();
 
-	for (uint32_t i = 0; i < surface_chunks.size(); i++) {
-		if (surface_chunks[i]) {
-			for (uint32_t j = 0; j < RT_CACHE_CHUNK_SIZE; j++) {
-				RTCacheEntry *entry = &surface_chunks[i][j];
-				if (entry->ptr) {
-					if (entry->ptr->owns_blas && entry->ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(entry->ptr->blas)) {
-						rd->free_rid(entry->ptr->blas);
-					}
-					memdelete(entry->ptr);
-					entry->ptr = nullptr;
-				}
+	for (KeyValue<SurfaceCacheKey, RTCacheEntry> &kv : surface_cache) {
+		if (kv.value.ptr) {
+			if (kv.value.ptr->owns_blas && kv.value.ptr->blas.is_valid() && rd && rd->acceleration_structure_is_valid(kv.value.ptr->blas)) {
+				rd->free_rid(kv.value.ptr->blas);
 			}
-			memdelete_arr(surface_chunks[i]);
+			memdelete(kv.value.ptr);
+			kv.value.ptr = nullptr;
 		}
 	}
-	surface_chunks.clear();
+	surface_cache.clear();
 
 	// Free all cached deformed surface data.
 	{
 		LocalVector<RID> live = deformed_pool.get_owned_list();
 		for (uint32_t i = 0; i < live.size(); i++) {
-			RTDeformedCacheEntry *e = deformed_pool.get_or_null(live[i]);
-			if (!e) {
-				continue;
-			}
-			if (e->ptr) {
-				if (e->ptr->blas.is_valid()) {
-					rd->free_rid(e->ptr->blas);
-				}
-				memdelete(e->ptr);
-				e->ptr = nullptr;
-			}
-			if (e->owned_vb_full.is_valid()) {
-				rd->free_rid(e->owned_vb_full);
-				e->owned_vb_full = RID();
-			}
-			if (e->prev_pos_vb.is_valid()) {
-				rd->free_rid(e->prev_pos_vb);
-				e->prev_pos_vb = RID();
-			}
+			_free_deformed_entry(deformed_pool.get_or_null(live[i]));
 			deformed_pool.free(live[i]);
 		}
 	}
@@ -368,30 +457,7 @@ void RenderRaytracing::cleanup_caches() {
 	{
 		LocalVector<RID> live = merged_mm_pool.get_owned_list();
 		for (uint32_t i = 0; i < live.size(); i++) {
-			RTMergedMMEntry *e = merged_mm_pool.get_or_null(live[i]);
-			if (!e) {
-				continue;
-			}
-			if (e->blas.is_valid()) {
-				rd->free_rid(e->blas);
-				e->blas = RID();
-			}
-			if (e->merged_vtx_buffer.is_valid()) {
-				rd->free_rid(e->merged_vtx_buffer);
-				e->merged_vtx_buffer = RID();
-			}
-			if (e->merged_attr_buffer.is_valid()) {
-				rd->free_rid(e->merged_attr_buffer);
-				e->merged_attr_buffer = RID();
-			}
-			if (e->replicated_idx_buffer.is_valid()) {
-				rd->free_rid(e->replicated_idx_buffer);
-				e->replicated_idx_buffer = RID();
-			}
-			if (e->prev_pos_buffer.is_valid()) {
-				rd->free_rid(e->prev_pos_buffer);
-				e->prev_pos_buffer = RID();
-			}
+			_free_merged_mm_entry(merged_mm_pool.get_or_null(live[i]));
 			merged_mm_pool.free(live[i]);
 		}
 	}
@@ -401,92 +467,7 @@ void RenderRaytracing::cleanup_caches() {
 	dedicated_ubo_active_this_frame.clear();
 	procedural_buffers_active_this_frame.clear();
 
-	// Free all cached material data
-	for (uint32_t i = 0; i < material_chunks.size(); i++) {
-		if (material_chunks[i]) {
-			for (uint32_t j = 0; j < RT_CACHE_CHUNK_SIZE; j++) {
-				RTMaterialCacheEntry *entry = &material_chunks[i][j];
-				if (entry->ptr) {
-					if (entry->ptr->uniform_buffer.is_valid()) {
-						RD::get_singleton()->free_rid(entry->ptr->uniform_buffer);
-					}
-					if (entry->ptr->uniform_pool_slot != UINT32_MAX) {
-						mat_ubo_pool_release(entry->ptr->uniform_pool_slot);
-					}
-					memdelete(entry->ptr);
-					entry->ptr = nullptr;
-				}
-			}
-			memdelete_arr(material_chunks[i]);
-		}
-	}
-	material_chunks.clear();
-
-	// Reset counters
-	material_free_slots.clear();
-	next_material_slot = 0;
-	vram_used = 0;
-	cache_hits = 0;
-	cache_misses = 0;
-}
-
-// ---------------------------------------------------------------------------
-// RID helpers
-// ---------------------------------------------------------------------------
-
-uint32_t RenderRaytracing::get_rid_index(RID p_rid) {
-	return static_cast<uint32_t>(p_rid.get_id() & 0xFFFFFFFFULL);
-}
-
-uint32_t RenderRaytracing::get_rid_version(RID p_rid) {
-	return static_cast<uint32_t>(p_rid.get_id() >> 32);
-}
-
-RTCacheEntry *RenderRaytracing::get_surface_cache_entry(uint32_t p_index) {
-	uint32_t chunk_idx = p_index >> RT_CACHE_CHUNK_SHIFT;
-	uint32_t entry_idx = p_index & RT_CACHE_CHUNK_MASK;
-
-	// Grow vector if needed, initializing new slots to nullptr
-	while (chunk_idx >= surface_chunks.size()) {
-		surface_chunks.push_back(nullptr);
-	}
-
-	if (!surface_chunks[chunk_idx]) {
-		surface_chunks.set(chunk_idx, memnew_arr(RTCacheEntry, RT_CACHE_CHUNK_SIZE));
-		for (uint32_t i = 0; i < RT_CACHE_CHUNK_SIZE; i++) {
-			surface_chunks[chunk_idx][i] = RTCacheEntry();
-		}
-	}
-
-	return &surface_chunks[chunk_idx][entry_idx];
-}
-
-RTMaterialCacheEntry *RenderRaytracing::get_material_cache_entry(uint32_t p_index) {
-	uint32_t chunk_idx = p_index >> RT_CACHE_CHUNK_SHIFT;
-	uint32_t entry_idx = p_index & RT_CACHE_CHUNK_MASK;
-
-	// Grow vector if needed, initializing new slots to nullptr
-	while (chunk_idx >= material_chunks.size()) {
-		material_chunks.push_back(nullptr);
-	}
-
-	if (!material_chunks[chunk_idx]) {
-		material_chunks.set(chunk_idx, memnew_arr(RTMaterialCacheEntry, RT_CACHE_CHUNK_SIZE));
-		for (uint32_t i = 0; i < RT_CACHE_CHUNK_SIZE; i++) {
-			material_chunks[chunk_idx][i] = RTMaterialCacheEntry();
-		}
-	}
-
-	return &material_chunks[chunk_idx][entry_idx];
-}
-
-uint32_t RenderRaytracing::allocate_material_slot() {
-	if (!material_free_slots.is_empty()) {
-		uint32_t slot = material_free_slots[material_free_slots.size() - 1];
-		material_free_slots.resize(material_free_slots.size() - 1);
-		return slot;
-	}
-	return next_material_slot++;
+	_clear_material_cache();
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +516,6 @@ void RenderRaytracing::prepare_frame() {
 	procedural_buffers_active_this_frame.clear();
 
 	const uint32_t current_frame = RSG::rasterizer->get_frame_number();
-	RD *rd = RD::get_singleton();
 
 	// TTL-evict stale deformed-surface entries.
 	{
@@ -543,27 +523,10 @@ void RenderRaytracing::prepare_frame() {
 		LocalVector<RID> live = deformed_pool.get_owned_list();
 		for (uint32_t i = 0; i < live.size(); i++) {
 			RTDeformedCacheEntry *e = deformed_pool.get_or_null(live[i]);
-			if (!e) {
+			if (!e || e->last_used_frame == 0 || current_frame - e->last_used_frame <= DEFORMED_CACHE_TTL) {
 				continue;
 			}
-			if (e->last_used_frame == 0 || current_frame - e->last_used_frame <= DEFORMED_CACHE_TTL) {
-				continue;
-			}
-			if (e->ptr) {
-				if (e->ptr->blas.is_valid()) {
-					rd->free_rid(e->ptr->blas);
-				}
-				memdelete(e->ptr);
-				e->ptr = nullptr;
-			}
-			if (e->owned_vb_full.is_valid()) {
-				rd->free_rid(e->owned_vb_full);
-				e->owned_vb_full = RID();
-			}
-			if (e->prev_pos_vb.is_valid()) {
-				rd->free_rid(e->prev_pos_vb);
-				e->prev_pos_vb = RID();
-			}
+			_free_deformed_entry(e);
 			deformed_pool.free(live[i]);
 		}
 	}
@@ -574,42 +537,28 @@ void RenderRaytracing::prepare_frame() {
 		LocalVector<RID> live = merged_mm_pool.get_owned_list();
 		for (uint32_t i = 0; i < live.size(); i++) {
 			RTMergedMMEntry *e = merged_mm_pool.get_or_null(live[i]);
-			if (!e) {
+			if (!e || e->last_used_frame == 0 || current_frame - e->last_used_frame <= MM_BLAS_CACHE_TTL) {
 				continue;
 			}
-			if (e->last_used_frame == 0 || current_frame - e->last_used_frame <= MM_BLAS_CACHE_TTL) {
-				continue;
-			}
-			if (e->blas.is_valid()) {
-				rd->free_rid(e->blas);
-				e->blas = RID();
-			}
-			if (e->merged_vtx_buffer.is_valid()) {
-				rd->free_rid(e->merged_vtx_buffer);
-				e->merged_vtx_buffer = RID();
-			}
-			if (e->merged_attr_buffer.is_valid()) {
-				rd->free_rid(e->merged_attr_buffer);
-				e->merged_attr_buffer = RID();
-			}
-			if (e->replicated_idx_buffer.is_valid()) {
-				rd->free_rid(e->replicated_idx_buffer);
-				e->replicated_idx_buffer = RID();
-			}
-			if (e->prev_pos_buffer.is_valid()) {
-				rd->free_rid(e->prev_pos_buffer);
-				e->prev_pos_buffer = RID();
-			}
+			_free_merged_mm_entry(e);
 			merged_mm_pool.free(live[i]);
+		}
+	}
+
+	_prune_stale_caches(current_frame);
+
+	// Invalidate cached RT materials if any texture was replaced (streaming, hot reload, viewport resize).
+	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+	if (texture_storage) {
+		const uint64_t current_tex_epoch = texture_storage->get_rt_texture_replace_epoch();
+		if (cached_texture_replace_epoch != current_tex_epoch) {
+			_clear_material_cache();
+			cached_texture_replace_epoch = current_tex_epoch;
 		}
 	}
 
 	// Finish async HG compiles so live_ready_mask matches this frame (sync path fills at build_tlas end).
 	SceneShaderRaytracing::get_singleton()->drain_completed_compiles();
-
-	// Reset per-frame metrics
-	cache_hits = 0;
-	cache_misses = 0;
 
 	if (bindless_block) {
 		if (!bindless_block->is_initialized()) {
@@ -635,8 +584,10 @@ RTSurfaceData *RenderRaytracing::process_surface(
 		const void *p_surf,
 		void *p_mesh_surface,
 		uint32_t p_surface_invalidation_counter,
-		const Transform3D &p_transform,
-		LocalVector<RID> &r_dirty_blas_list) {
+		bool *r_did_build_blas) {
+	if (r_did_build_blas) {
+		*r_did_build_blas = false;
+	}
 	const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf =
 			static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
 
@@ -650,35 +601,27 @@ RTSurfaceData *RenderRaytracing::process_surface(
 		}
 	}
 
-	uint32_t cache_key = (mesh_rid.get_local_index() << 8) | (surf->surface_index & 0xFF);
-	uint32_t mesh_version = get_rid_version(mesh_rid);
-	RTCacheEntry *entry = get_surface_cache_entry(cache_key);
+	SurfaceCacheKey cache_key{ mesh_rid, surf->surface_index };
+	RTCacheEntry &entry = surface_cache[cache_key];
 
-	uint32_t current_frame = RSG::rasterizer->get_frame_number();
-	bool needs_refresh = !entry->ptr ||
-			entry->cached_rid_version != mesh_version ||
-			entry->cached_counter != p_surface_invalidation_counter;
+	bool needs_refresh = !entry.ptr || entry.cached_counter != p_surface_invalidation_counter;
 
-	if (!needs_refresh && entry->ptr->blas.is_valid() && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
-		cache_hits++;
-		entry->last_used_frame = current_frame;
-		return entry->ptr;
+	if (!needs_refresh && entry.ptr->blas.is_valid() && RD::get_singleton()->acceleration_structure_is_valid(entry.ptr->blas)) {
+		return entry.ptr;
 	}
-
-	cache_misses++;
 
 	// Allocate or reuse entry. Static BLASes are owned by MeshStorage's shared cache
 	// (owns_blas == false) so HWRTScene and RenderRaytracing share the exact same BLAS RID.
-	if (!entry->ptr) {
-		entry->ptr = memnew(RTSurfaceData);
-	} else if (entry->ptr->owns_blas && entry->ptr->blas.is_valid()) {
-		if (entry->cached_rid_version == mesh_version && RD::get_singleton()->acceleration_structure_is_valid(entry->ptr->blas)) {
-			RD::get_singleton()->free_rid(entry->ptr->blas);
+	if (!entry.ptr) {
+		entry.ptr = memnew(RTSurfaceData);
+	} else if (entry.ptr->owns_blas && entry.ptr->blas.is_valid()) {
+		if (RD::get_singleton()->acceleration_structure_is_valid(entry.ptr->blas)) {
+			RD::get_singleton()->free_rid(entry.ptr->blas);
 		}
-		entry->ptr->blas = RID();
+		entry.ptr->blas = RID();
 	}
 
-	RTSurfaceData *surf_data = entry->ptr;
+	RTSurfaceData *surf_data = entry.ptr;
 	surf_data->blas = RID();
 	surf_data->owns_blas = false;
 
@@ -696,11 +639,7 @@ RTSurfaceData *RenderRaytracing::process_surface(
 		geom.index_buffer_address = rd->buffer_get_device_address(index_buffer);
 	}
 
-	bool needs_build = false;
-	surf_data->blas = mesh_storage->mesh_surface_get_or_create_blas(p_mesh_surface, 0, needs_build, &surf_data->blas_size);
-	if (surf_data->blas.is_valid() && needs_build) {
-		r_dirty_blas_list.push_back(surf_data->blas);
-	}
+	surf_data->blas = mesh_storage->mesh_surface_get_or_build_blas(p_mesh_surface, 0, r_did_build_blas);
 
 	surf->cached_final_transform_valid = false;
 
@@ -708,9 +647,7 @@ RTSurfaceData *RenderRaytracing::process_surface(
 		return surf_data;
 	}
 
-	entry->cached_counter = p_surface_invalidation_counter;
-	entry->cached_rid_version = mesh_version;
-	entry->last_used_frame = current_frame;
+	entry.cached_counter = p_surface_invalidation_counter;
 
 	return surf_data;
 }
@@ -821,7 +758,6 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 	}
 
 	if (needs_full_rebuild) {
-		cache_misses++;
 		if (!entry.ptr) {
 			entry.ptr = memnew(RTSurfaceData);
 		}
@@ -833,10 +769,7 @@ RTSurfaceData *RenderRaytracing::process_deformed_surface(
 				static_cast<uint32_t>(p_source.cache_key), entry.ptr, r_dirty_blas_list);
 		entry.blas_built_once = entry.ptr->blas.is_valid();
 	} else if (data_changed) {
-		cache_misses++;
 		r_dirty_blas_update_list.push_back(entry.ptr->blas);
-	} else {
-		cache_hits++;
 	}
 
 	if (entry.ptr && entry.ptr->blas.is_valid()) {
@@ -1454,7 +1387,7 @@ void RenderRaytracing::update_procedural_blas(RTProceduralState *p_state, LocalV
 // Material processing
 // ---------------------------------------------------------------------------
 
-RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter) {
+RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t p_material_invalidation_counter, bool p_is_procedural) {
 	// Static default material for invalid/null materials
 	static RTMaterialData s_default_mat;
 	static bool s_default_mat_initialized = false;
@@ -1481,42 +1414,38 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		return &s_default_mat;
 	}
 
-	// Cache lookup
-	uint32_t mat_idx = get_rid_index(p_material_rid);
-	uint32_t mat_version = get_rid_version(p_material_rid);
-	RTMaterialCacheEntry *entry = get_material_cache_entry(mat_idx);
+	MaterialCacheKey cache_key{ p_material_rid, p_is_procedural };
+	RTMaterialCacheEntry &entry = material_cache[cache_key];
 
-	uint32_t current_frame = RSG::rasterizer->get_frame_number();
-	bool needs_refresh = !entry->ptr ||
-			entry->cached_rid_version != mat_version ||
-			entry->cached_counter != p_material_invalidation_counter;
+	bool needs_refresh = !entry.ptr || entry.cached_counter != p_material_invalidation_counter;
 
 	if (!needs_refresh) {
-		entry->last_used_frame = current_frame;
-		if (entry->ptr->is_custom_shader) {
+		if (entry.ptr->is_custom_shader) {
 			uint32_t shader_id = RendererRD::MaterialStorage::get_singleton()->material_get_shader_id(p_material_rid);
-			uint32_t old_sbt = entry->ptr->rt_sbt_offset;
-			uint32_t new_sbt = SceneShaderRaytracing::get_singleton()->register_custom_shader(shader_id, p_material_rid);
-			entry->ptr->rt_sbt_offset = new_sbt;
+			uint32_t old_sbt = entry.ptr->rt_sbt_offset;
+			uint32_t new_sbt = p_is_procedural
+					? SceneShaderRaytracing::get_singleton()->register_procedural_shader(shader_id, p_material_rid)
+					: SceneShaderRaytracing::get_singleton()->register_custom_shader(shader_id, p_material_rid);
+			entry.ptr->rt_sbt_offset = new_sbt;
 			// HG slot change invalidates cached UBO layout / BDA.
 			if (old_sbt != new_sbt) {
 				needs_refresh = true;
 			}
 		}
 		if (!needs_refresh) {
-			if (entry->ptr->uniform_buffer.is_valid()) {
-				dedicated_ubo_active_this_frame.push_back(entry->ptr->uniform_buffer);
+			if (entry.ptr->uniform_buffer.is_valid()) {
+				dedicated_ubo_active_this_frame.push_back(entry.ptr->uniform_buffer);
 			}
-			return entry->ptr;
+			return entry.ptr;
 		}
 	}
 
 	// Cache miss - need to rebuild material
-	if (!entry->ptr) {
-		entry->ptr = memnew(RTMaterialData);
+	if (!entry.ptr) {
+		entry.ptr = memnew(RTMaterialData);
 	}
 
-	RTMaterialData *mat_data = entry->ptr;
+	RTMaterialData *mat_data = entry.ptr;
 	RT_MaterialData &mat = mat_data->data;
 
 	// Initialize defaults
@@ -1689,7 +1618,9 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 		release_custom_ubo();
 	} else {
 		mat_data->is_custom_shader = true;
-		mat_data->rt_sbt_offset = SceneShaderRaytracing::get_singleton()->register_custom_shader(shader_id, p_material_rid);
+		mat_data->rt_sbt_offset = p_is_procedural
+				? SceneShaderRaytracing::get_singleton()->register_procedural_shader(shader_id, p_material_rid)
+				: SceneShaderRaytracing::get_singleton()->register_custom_shader(shader_id, p_material_rid);
 
 		const SceneShaderRaytracing::CustomShaderEntry *cse =
 				SceneShaderRaytracing::get_singleton()->get_custom_shader_entry(mat_data->rt_sbt_offset);
@@ -1708,9 +1639,10 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 				}
 
 				uint32_t offset = cse->uniform_offsets[u.order];
-				uint32_t elem_size = ShaderLanguage::get_datatype_size(u.type);
-				uint32_t elem_stride = (u.array_size > 0) ? ((elem_size + 15u) & ~15u) : elem_size;
-				uint32_t total_size = (u.array_size > 0) ? (elem_stride * (uint32_t)u.array_size) : elem_size;
+				const bool is_global = (u.scope == ShaderLanguage::ShaderNode::Uniform::SCOPE_GLOBAL);
+				uint32_t elem_size = is_global ? (uint32_t)sizeof(uint32_t) : ShaderLanguage::get_datatype_size(u.type);
+				uint32_t elem_stride = (!is_global && u.array_size > 0) ? ((elem_size + 15u) & ~15u) : elem_size;
+				uint32_t total_size = (!is_global && u.array_size > 0) ? (elem_stride * (uint32_t)u.array_size) : elem_size;
 				if (offset + total_size > cse->uniform_total_size) {
 					continue;
 				}
@@ -1924,9 +1856,7 @@ RTMaterialData *RenderRaytracing::process_material(RID p_material_rid, uint16_t 
 	}
 
 	// Update cache entry
-	entry->cached_counter = p_material_invalidation_counter;
-	entry->cached_rid_version = mat_version;
-	entry->last_used_frame = current_frame;
+	entry.cached_counter = p_material_invalidation_counter;
 
 	return mat_data;
 }
@@ -1979,7 +1909,7 @@ void RenderRaytracing::build_acceleration_structures(RTViewportState *p_state, c
 }
 
 void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
-	// Grow-only uploads. Callers must not free these in prepare_frame().
+	// Grow-only geometric uploads. Callers must not free these in prepare_frame().
 	auto update_or_grow = [](RID &p_buffer, uint32_t &p_capacity, const void *p_data, uint32_t p_size) {
 		if (p_size == 0) {
 			return;
@@ -1988,14 +1918,11 @@ void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
 			if (p_buffer.is_valid()) {
 				RD::get_singleton()->free_rid(p_buffer);
 			}
-			p_capacity = p_size;
-			Vector<uint8_t> init;
-			init.resize(p_size);
-			memcpy(init.ptrw(), p_data, p_size);
-			p_buffer = RD::get_singleton()->storage_buffer_create(p_size, init);
-		} else {
-			RD::get_singleton()->buffer_update(p_buffer, 0, p_size, p_data);
+			uint32_t new_cap = MAX(4096u, Math::next_power_of_2(p_size));
+			p_capacity = new_cap;
+			p_buffer = RD::get_singleton()->storage_buffer_create(new_cap);
 		}
+		RD::get_singleton()->buffer_update(p_buffer, 0, p_size, p_data);
 	};
 
 	update_or_grow(p_state->geometry_buffer, p_state->geometry_buffer_capacity,
@@ -2055,30 +1982,13 @@ bool RenderRaytracing::_build_merged_mm_blas(
 	if (mm_entry.mm_validator != mm_validator) {
 		// Local index has been recycled (or first-ever access). Release any slots
 		// the previous owner left behind so we don't leak until TTL.
-		RD *rd_local = RD::get_singleton();
 		for (uint32_t s = 0; s < mm_entry.per_surface.size(); s++) {
 			RID &h = mm_entry.per_surface[s];
 			RTMergedMMEntry *old = merged_mm_pool.get_or_null(h);
-			if (!old) {
-				h = RID();
-				continue;
+			if (old) {
+				_free_merged_mm_entry(old);
+				merged_mm_pool.free(h);
 			}
-			if (old->blas.is_valid()) {
-				rd_local->free_rid(old->blas);
-			}
-			if (old->merged_vtx_buffer.is_valid()) {
-				rd_local->free_rid(old->merged_vtx_buffer);
-			}
-			if (old->merged_attr_buffer.is_valid()) {
-				rd_local->free_rid(old->merged_attr_buffer);
-			}
-			if (old->replicated_idx_buffer.is_valid()) {
-				rd_local->free_rid(old->replicated_idx_buffer);
-			}
-			if (old->prev_pos_buffer.is_valid()) {
-				rd_local->free_rid(old->prev_pos_buffer);
-			}
-			merged_mm_pool.free(h);
 			h = RID();
 		}
 		mm_entry.per_surface.clear();
@@ -2203,7 +2113,8 @@ bool RenderRaytracing::_build_merged_mm_blas(
 		src_attr_buf = mesh_storage->mesh_surface_get_attribute_buffer(p_mesh_surface);
 		ERR_FAIL_COND_V(!src_attr_buf.is_valid(), false);
 	} else {
-		src_attr_buf = entry.merged_attr_buffer;
+		// Avoid aliasing restrict readonly & restrict writeonly on entry.merged_attr_buffer.
+		src_attr_buf = mesh_storage->get_default_rd_storage_buffer();
 	}
 
 	MergeShader::Mode merge_mode = indexed ? MergeShader::MODE_INDEXED : MergeShader::MODE_NON_INDEXED;
@@ -2595,7 +2506,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 
 				// Material for procedural geometry (already validated above).
 				uint16_t proc_mat_counter = material_storage->material_get_rt_invalidation_counter(proc_material_rid);
-				RTMaterialData *proc_mat_data = process_material(proc_material_rid, proc_mat_counter);
+				RTMaterialData *proc_mat_data = process_material(proc_material_rid, proc_mat_counter, true);
 				material_data.push_back(proc_mat_data->data);
 
 				// Procedural instances disable triangle culling and are opaque.
@@ -2751,8 +2662,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 					surf_data = process_deformed_surface(surf, mesh_surface, src, dirty_blas_list, dirty_blas_update_list);
 				}
 			}
+			bool did_build_static_blas = false;
 			if (!surf_data) {
-				surf_data = process_surface(surf, mesh_surface, surface_counter, instance_transform, dirty_blas_list);
+				surf_data = process_surface(surf, mesh_surface, surface_counter, &did_build_static_blas);
 			}
 			if (!surf_data || !surf_data->blas.is_valid()) {
 				surf = surf->next;
@@ -2818,7 +2730,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				uint32_t vertices = mesh_storage->mesh_surface_get_vertices_drawn_count(mesh_surface);
 				uint32_t prim_count = _rt_indices_to_primitives(surf->primitive, vertices);
 				tlas_primitive_count += prim_count;
-				uint32_t build_delta = dirty_blas_list.size() - pre_build_size;
+				uint32_t build_delta = (dirty_blas_list.size() - pre_build_size) + (did_build_static_blas ? 1u : 0u);
 				uint32_t refit_delta = dirty_blas_update_list.size() - pre_refit_size;
 				rt_blas_builds += build_delta;
 				rt_blas_refits += refit_delta;
@@ -2931,8 +2843,9 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 			const uint32_t mm_stride = mesh_storage->multimesh_get_stride(pending.mm_rid);
 			const uint32_t mm_cur_offset = mesh_storage->multimesh_get_current_instance_offset(pending.mm_rid);
 
+			bool did_build_mm_static_blas = false;
 			RTSurfaceData *surf_data = process_surface(pending.mm_surf, pending.mesh_surface,
-					pending.surface_counter, pending.instance_transform, dirty_blas_list);
+					pending.surface_counter, &did_build_mm_static_blas);
 			if (!surf_data || !surf_data->blas.is_valid()) {
 				continue;
 			}
@@ -2987,7 +2900,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 				uint32_t vertices = mesh_storage->mesh_surface_get_vertices_drawn_count(pending.mesh_surface);
 				uint32_t prim_count = _rt_indices_to_primitives(pending.mm_surf->primitive, vertices);
 				tlas_primitive_count += prim_count * pending.mm_count;
-				uint32_t build_delta = dirty_blas_list.size() - mm_pre_build_size;
+				uint32_t build_delta = (dirty_blas_list.size() - mm_pre_build_size) + (did_build_mm_static_blas ? 1u : 0u);
 				uint32_t refit_delta = dirty_blas_update_list.size() - mm_pre_refit_size;
 				rt_blas_builds += build_delta;
 				rt_blas_refits += refit_delta;
@@ -3627,26 +3540,46 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 
 	RID result;
 	if (shader_rd.is_valid()) {
-		// Release the previous frame's scene uniform set now (before allocating
-		// this frame's). Disposal is deferred by RenderingDevice until the frame
-		// that used it has finished on the GPU, so this is safe and prevents the
-		// uniform_set_owner pool from leaking one RID per accumulated frame.
-		//
-		// The set references render-buffer resources, so RenderingDevice may have
-		// already auto-freed it via its dependency cascade (e.g. a texture/buffer
-		// it referenced was recreated). RID::is_valid() only checks for non-null,
-		// so we must query uniform_set_is_valid() to avoid a double free.
-		if (p_state->scene_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(p_state->scene_uniform_set)) {
-			RD::get_singleton()->free_rid(p_state->scene_uniform_set);
+		// Cache scene_uniform_set across frames when shader_rd and every bound RID are unchanged.
+		thread_local LocalVector<RID> current_rids;
+		current_rids.clear();
+		for (int ui = 0; ui < uniforms.size(); ui++) {
+			const uint32_t id_count = uniforms[ui].get_id_count();
+			for (uint32_t ri = 0; ri < id_count; ri++) {
+				current_rids.push_back(uniforms[ui].get_id(ri));
+			}
 		}
-		p_state->scene_uniform_set = RID();
 
-		result = RD::get_singleton()->uniform_set_create(
-				uniforms,
-				shader_rd,
-				RenderForwardClustered::SCENE_UNIFORM_SET,
-				/*p_linear_pool=*/true);
-		p_state->scene_uniform_set = result;
+		bool can_reuse = p_state->scene_uniform_set.is_valid() &&
+				p_state->cached_scene_uniform_shader == shader_rd &&
+				p_state->cached_scene_uniform_rids.size() == current_rids.size() &&
+				RD::get_singleton()->uniform_set_is_valid(p_state->scene_uniform_set);
+		if (can_reuse) {
+			for (uint32_t ri = 0; ri < current_rids.size(); ri++) {
+				if (p_state->cached_scene_uniform_rids[ri] != current_rids[ri]) {
+					can_reuse = false;
+					break;
+				}
+			}
+		}
+
+		if (can_reuse) {
+			result = p_state->scene_uniform_set;
+		} else {
+			if (p_state->scene_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(p_state->scene_uniform_set)) {
+				RD::get_singleton()->free_rid(p_state->scene_uniform_set);
+			}
+			p_state->scene_uniform_set = RID();
+
+			result = RD::get_singleton()->uniform_set_create(
+					uniforms,
+					shader_rd,
+					RenderForwardClustered::SCENE_UNIFORM_SET,
+					/*p_linear_pool=*/false);
+			p_state->scene_uniform_set = result;
+			p_state->cached_scene_uniform_shader = shader_rd;
+			p_state->cached_scene_uniform_rids = current_rids;
+		}
 
 		// === SET 1: Bindless textures ===
 		if (bindless_block && bindless_block->is_initialized()) {
@@ -3662,67 +3595,45 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 // Trace-time buffer dependencies
 // ---------------------------------------------------------------------------
 
-void RenderRaytracing::register_raytracing_buffer_dependencies(RD::RaytracingListID p_list) {
-	RD *rd = RD::get_singleton();
+void RenderRaytracing::collect_active_bda_buffers(LocalVector<RID> &r_buffers) {
+	auto push_valid = [&](RID p_buf) {
+		if (p_buf.is_valid()) {
+			r_buffers.push_back(p_buf);
+		}
+	};
 
-	// The hit shader reads vertex / attribute / index data via BDA stored in
-	// RT_GeometryData. The draw graph cannot infer those reads from the BDA, so
-	// every per-frame-written buffer that the trace will touch via BDA must be
-	// declared here -- otherwise the producing copy/dispatch may not be visible
-	// to the trace. (Static mesh VB/AB/IB are uploaded once via the transfer
-	// worker and don't need per-frame barriers.)
-
-	// Mat UBO pool buffer dependency.
-	if (mat_ubo_pool_buffer.is_valid()) {
-		rd->raytracing_list_add_buffer_dependency(p_list, mat_ubo_pool_buffer, /*p_writable=*/false);
-	}
-
-	// Dedicated per-material UBO buffer dependencies (for oversized/overflow custom materials).
+	push_valid(mat_ubo_pool_buffer);
 	for (uint32_t i = 0; i < dedicated_ubo_active_this_frame.size(); i++) {
-		if (dedicated_ubo_active_this_frame[i].is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, dedicated_ubo_active_this_frame[i], /*p_writable=*/false);
-		}
+		push_valid(dedicated_ubo_active_this_frame[i]);
 	}
-
-	// Exposed procedural AABB GPU buffer dependencies.
 	for (uint32_t i = 0; i < procedural_buffers_active_this_frame.size(); i++) {
-		if (procedural_buffers_active_this_frame[i].is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, procedural_buffers_active_this_frame[i], /*p_writable=*/false);
-		}
+		push_valid(procedural_buffers_active_this_frame[i]);
 	}
-
-	// Deformed surface buffer dependencies.
 	for (uint32_t i = 0; i < deformed_active_this_frame.size(); i++) {
 		RTDeformedCacheEntry *e = deformed_pool.get_or_null(deformed_active_this_frame[i]);
-		if (!e) {
-			continue;
-		}
-		if (e->owned_vb_full.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->owned_vb_full, /*p_writable=*/false);
-		}
-		if (e->prev_pos_vb.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->prev_pos_vb, /*p_writable=*/false);
+		if (e) {
+			push_valid(e->owned_vb_full);
+			push_valid(e->prev_pos_vb);
 		}
 	}
-
-	// Merged MultiMesh buffer dependencies.
 	for (uint32_t i = 0; i < merged_mm_active_this_frame.size(); i++) {
 		RTMergedMMEntry *e = merged_mm_pool.get_or_null(merged_mm_active_this_frame[i]);
-		if (!e) {
-			continue;
+		if (e) {
+			push_valid(e->merged_vtx_buffer);
+			push_valid(e->merged_attr_buffer);
+			push_valid(e->replicated_idx_buffer);
+			push_valid(e->prev_pos_buffer);
 		}
-		if (e->merged_vtx_buffer.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->merged_vtx_buffer, /*p_writable=*/false);
-		}
-		if (e->merged_attr_buffer.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->merged_attr_buffer, /*p_writable=*/false);
-		}
-		if (e->replicated_idx_buffer.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->replicated_idx_buffer, /*p_writable=*/false);
-		}
-		if (e->prev_pos_buffer.is_valid()) {
-			rd->raytracing_list_add_buffer_dependency(p_list, e->prev_pos_buffer, /*p_writable=*/false);
-		}
+	}
+}
+
+void RenderRaytracing::register_raytracing_buffer_dependencies(RD::RaytracingListID p_list) {
+	RD *rd = RD::get_singleton();
+	thread_local LocalVector<RID> bda_buffers;
+	bda_buffers.clear();
+	collect_active_bda_buffers(bda_buffers);
+	for (uint32_t i = 0; i < bda_buffers.size(); i++) {
+		rd->raytracing_list_add_buffer_dependency(p_list, bda_buffers[i], /*p_writable=*/false);
 	}
 }
 

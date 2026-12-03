@@ -426,7 +426,8 @@ protected:
 			float cloud_shadow_light_dir_ceiling[4];
 			float cloud_vol_shadow_bounds[4];
 			float cloud_vol_shadow_light_dir_max_y[4];
-			float cloud_trans_params[4]; // x = transparent occlusion active (1.0/0.0), yzw = reserved
+			float cloud_trans_params[4]; // x = transparent occlusion active (1.0/0.0), y = local volume shadow count for local lights, zw = reserved
+			float local_vol_shadow_bounds_sphere[4]; // xyz = world bounding sphere center of shadow-casting LocalVolume3Ds, w = radius
 		};
 
 		struct PushConstantUbershader {
@@ -925,7 +926,18 @@ protected:
 	/* Volumetric fog */
 	RID shadow_sampler;
 
-	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization = 1.0f, bool p_use_rt_shadows = false, bool p_rt_colored_translucent = false, uint32_t p_rt_max_translucent_bounces = 8, bool p_use_pt_rt_shadows = false, RID p_pt_rt_tlas = RID(), RID p_pt_rt_geometry_buffer = RID(), RID p_pt_rt_material_buffer = RID(), BindlessBlock *p_pt_rt_bindless = nullptr);
+	struct VolumetricFogRTParams {
+		bool use_rt_shadows = false;
+		bool rt_colored_translucent = false;
+		uint32_t rt_max_translucent_bounces = 8;
+		bool use_pt_rt_shadows = false;
+		RID pt_rt_tlas;
+		RID pt_rt_geometry_buffer;
+		RID pt_rt_material_buffer;
+		BindlessBlock *pt_rt_bindless = nullptr;
+		Span<const RID> pt_rt_bda_buffers;
+	};
+	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, float p_ibl_exposure_normalization = 1.0f, const VolumetricFogRTParams &p_rt_params = VolumetricFogRTParams());
 
 	/* Render shadows */
 

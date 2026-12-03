@@ -105,4 +105,5 @@ private:
 	uint64_t texture_version = 1;
 	uint64_t internal_frame_counter = 0;
 	uint64_t last_begin_frame_id = 0;
+	uint64_t cached_texture_free_epoch = 0;
 };

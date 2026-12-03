@@ -307,10 +307,10 @@ layout(set = 0, binding = 20) uniform texture2DArray sky_texture;
 #else
 layout(set = 0, binding = 20) uniform texture2D sky_texture;
 #endif
+layout(set = 0, binding = 22) uniform texture3D cloud_vol_shadow_map;
 #endif // MODE_COPY
 
 layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
-layout(set = 0, binding = 22) uniform texture3D cloud_vol_shadow_map;
 
 float get_depth_at_pos(float cell_depth_size, int z) {
 	float d = float(z) * cell_depth_size + cell_depth_size * 0.5; //center of voxels
@@ -446,15 +446,20 @@ vec3 vfog_trace_rt_shadow(vec3 origin, vec3 dir, float t_max, bool allow_colored
 				vec2 uv0, uv1, uv2;
 				if ((geom.flags & 8u) != 0u) {
 					vec2 uv_scale = unpackHalf2x16(geom.uv_scale_packed);
-					uv0 = unpackUnorm2x16(ab.v[i0 * stride_u32 + off_u32]) * uv_scale;
-					uv1 = unpackUnorm2x16(ab.v[i1 * stride_u32 + off_u32]) * uv_scale;
-					uv2 = unpackUnorm2x16(ab.v[i2 * stride_u32 + off_u32]) * uv_scale;
+					uv0 = unpackUnorm2x16(ab.v[i0 * stride_u32 + off_u32]);
+					uv1 = unpackUnorm2x16(ab.v[i1 * stride_u32 + off_u32]);
+					uv2 = unpackUnorm2x16(ab.v[i2 * stride_u32 + off_u32]);
+					if (uv_scale.x != 0.0 || uv_scale.y != 0.0) {
+						uv0 = (uv0 - 0.5) * uv_scale;
+						uv1 = (uv1 - 0.5) * uv_scale;
+						uv2 = (uv2 - 0.5) * uv_scale;
+					}
 				} else {
 					uv0 = vec2(uintBitsToFloat(ab.v[i0 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i0 * stride_u32 + off_u32 + 1u]));
 					uv1 = vec2(uintBitsToFloat(ab.v[i1 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i1 * stride_u32 + off_u32 + 1u]));
 					uv2 = vec2(uintBitsToFloat(ab.v[i2 * stride_u32 + off_u32]), uintBitsToFloat(ab.v[i2 * stride_u32 + off_u32 + 1u]));
 				}
-				uv = (b.x * uv0 + b.y * uv1 + b.z * uv2) * mat.uv1_scale + mat.uv1_offset;
+				uv = fract((b.x * uv0 + b.y * uv1 + b.z * uv2) * mat.uv1_scale + mat.uv1_offset);
 			}
 
 			vec4 color_alpha = textureLod(sampler2D(pt_bindless_textures[nonuniformEXT(mat.albedo_texture_idx)], linear_sampler), uv, 0.0) * mat.albedo_color;
@@ -736,7 +741,7 @@ void main() {
 						vec2 ref_xz = cv_world_pos.xz + params.cloud_vol_shadow_light_dir_max_y.xz * t_ref;
 						vec2 vuv = (ref_xz - params.cloud_vol_shadow_bounds.xy) * params.cloud_vol_shadow_bounds.z + 0.5;
 						if (all(greaterThanEqual(vuv, vec2(0.0))) && all(lessThanEqual(vuv, vec2(1.0)))) {
-							float y_span = max(vol_max_y - vol_min_y, 0.5);
+							float y_span = max(vol_max_y - vol_min_y, 1.0);
 							float vw = clamp((cv_world_pos.y - vol_min_y) / y_span, 0.0, 1.0);
 							float s_vol = textureLod(sampler3D(cloud_vol_shadow_map, linear_sampler), vec3(vuv, vw), 0.0).r;
 							float inv_slices = 1.0 / max(float(textureSize(sampler3D(cloud_vol_shadow_map, linear_sampler), 0).z), 1.0);

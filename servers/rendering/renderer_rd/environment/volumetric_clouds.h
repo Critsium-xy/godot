@@ -30,12 +30,13 @@
 
 #pragma once
 
+#include "core/math/basis.h"
 #include "core/math/color.h"
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "core/math/vector2.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/rid_owner.h"
-#include "core/variant/dictionary.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_noise.glsl.gen.h"
@@ -48,6 +49,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_types.h"
 
 #define RB_SCOPE_VOLUMETRIC_CLOUD SNAME("VolumetricCloud")
 
@@ -61,112 +63,19 @@ class HWRTScene;
 
 class VolumetricCloudsRD {
 public:
-	struct CloudData {
-		bool enabled = true;
-		int render_mode = 1; // 0 = SKY_BAKED, 1 = VOLUMETRIC
-
-		float coverage = 0.54f;
-		float density = 0.22f;
-		float sharpness = 0.72f;
-		float cloud_floor = 1500.0f;
-		float cloud_ceiling = 7500.0f;
-		float cloud_scale = 1.0f;
-		float weather_noise_scale = 48000.0f;
-		float shape_noise_scale = 7500.0f;
-		float detail_noise_scale = 1200.0f;
-		float vertical_noise_detail = 1.0f;
-
-		float detail_erosion = 0.42f;
-		float detail_inversion_height = 2.0f;
-		float coverage_density_influence = 0.25f;
-		float curl_strength = 0.45f;
-		float cloud_type_influence = 0.25f;
-		float cloud_type_scale = 0.41f;
-		float cloud_type_bias = 0.0f;
-		float cloud_type_contrast = 1.5f;
-
-		bool weather_map_as_mask = false;
-		float weather_map_world_size = 32000.0f;
-
-		float light_absorption = 1.15f;
-		float powder_strength = 0.65f;
-		float anisotropy = 0.60f;
-		float back_anisotropy = -0.25f;
-		int multi_scatter_octaves = 3;
-		float ambient_occlusion_strength = 0.65f;
-		float silver_lining_intensity = 0.55f;
-		Color ambient_color = Color(0.58f, 0.68f, 0.85f, 1.0f);
-		float ambient_sky_affect = 0.85f;
-		float aerial_perspective_distance = 65000.0f;
-		bool sky_ibl_enabled = true;
-		float sky_reflection_affect = 1.0f;
-		float sky_ambient_affect = 0.30f;
-
-		Vector2 wind_direction = Vector2(1.0f, 0.3f);
-		float wind_speed = 25.0f;
-		float detail_wind_speed = 8.0f;
-
-		bool cast_shadows = true;
-		int shadow_map_size = 512;
-		float shadow_coverage_radius = 16000.0f;
-		float shadow_strength = 0.85f;
-		bool shadow_pcf_filter = true;
-		bool god_rays_enabled = true;
-		float god_rays_intensity = 0.35f;
-		float god_rays_density = 0.40f;
-		float god_rays_max_distance = 16000.0f;
-		float god_rays_threshold = 0.08f;
-		float god_rays_shadow_darkening = 0.35f;
-
-		int resolution_scale = 0; // 0 = Half, 1 = Quarter, 2 = Eighth
-		bool checkerboard_rendering = false;
-		int max_steps = 64;
-		int light_steps = 6;
-		float temporal_blend = 0.92f;
-		float spatial_denoise_strength = 0.65f;
-		int sky_baked_resolution = 768;
-		int sky_baked_update_frames = 64;
-
-		RID weather_map;
-		RID height_profile_1;
-		RID height_profile_2;
-		RID shape_noise;
-		RID detail_noise;
-
+	struct CloudData : public RenderingServerTypes::VolumetricCloudParams {
 		uint64_t version = 1;
 	};
 
-	static constexpr int MAX_CLOUD_VOLUMES = 32;
+	static constexpr int MAX_LOCAL_VOLUMES = 32;
 	static constexpr int MAX_CUSTOM_MATERIAL_SLOTS = 8;
 
-	struct CloudVolumeData {
+	struct LocalVolumeData : public RenderingServerTypes::LocalVolumeParams {
 		RID scenario;
 		Transform3D transform;
 		bool visible = false;
-		int shape = 1; // 0 = BOX, 1 = ELLIPSOID, 2 = CYLINDER
-		int blend_mode = 0; // 0 = ADD, 1 = SUBTRACT
-		Vector3 size = Vector3(40.0f, 15.0f, 40.0f);
-		float edge_fade = 0.35f;
-		float density = 0.06f;
-		float coverage = 0.70f;
-		float noise_scale = 1.0f;
-		float detail_erosion = 0.35f;
-		Color albedo_color = Color(1.0f, 1.0f, 1.0f, 1.0f);
-		float absorption = 1.0f;
-		float anisotropy = 0.60f;
-		Color emission_color = Color(1.0f, 0.42f, 0.08f, 1.0f);
-		float emission_energy = 0.0f;
-		float emission_threshold = 0.45f;
-		Vector2 wind_direction = Vector2(1.0f, 0.0f);
-		float wind_speed = 2.0f;
-		bool cast_shadow = true;
-		bool receive_shadow = true;
-		float shadow_strength = 0.85f;
-		float shadow_softness = 0.45f;
 
 		// Optional custom FogMaterial / ShaderMaterial (shader_type fog) baked into local object-space 3D textures.
-		RID material;
-		int bake_resolution = 64;
 		RID baked_albedo_density_3d;
 		RID baked_emission_3d;
 		int baked_res = 0;
@@ -178,7 +87,8 @@ public:
 		int baked_shape = -1;
 	};
 
-	struct CloudVolumeGPU {
+	// Must stay layout-identical to scene_forward_clustered_inc.glsl::LocalVolShadowGPU (160 bytes).
+	struct LocalVolumeGPU {
 		float inv_xform_row0[4]; // world-to-local row 0 (xyz = basis row 0, w = tx)
 		float inv_xform_row1[4]; // world-to-local row 1 (xyz = basis row 1, w = ty)
 		float inv_xform_row2[4]; // world-to-local row 2 (xyz = basis row 2, w = tz)
@@ -188,9 +98,9 @@ public:
 		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
 		float shadow_optical[4]; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
 		float emission_rgb_energy[4]; // rgb = linear emission * energy, w = emission_energy
-		float custom_params[4]; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), yzw = reserved
+		float custom_params[4]; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), y = receive_shadow (0/1), zw = reserved
 	};
-	static_assert(sizeof(CloudVolumeGPU) == 160);
+	static_assert(sizeof(LocalVolumeGPU) == 160);
 
 	struct CloudShadowParams {
 		bool active = false;
@@ -202,13 +112,65 @@ public:
 		Vector3 light_dir = Vector3(0.0f, 1.0f, 0.0f);
 		bool pcf_filter = true;
 
-		// Dedicated 3D height-sliced shadow volume for ground-level CloudVolume3D nodes.
+		// Dedicated 3D height-sliced shadow volume for ground-level LocalVolume3D nodes.
 		bool vol_active = false;
 		RID vol_shadow_map;
 		Vector2 vol_center_xz;
 		float vol_inv_size = 0.0f;
 		float vol_min_y = 0.0f;
 		float vol_max_y = 1.0f;
+
+		// Analytical local-light shadow data for LocalVolume3D (independent of directional light / sun).
+		int local_vol_shadow_count = 0;
+		RID local_vol_shadow_ssbo;
+		RID local_vol_shape_tex;
+		RID local_vol_custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
+		Vector3 local_vol_shadow_bounds_center;
+		float local_vol_shadow_bounds_radius = 0.0f;
+
+		void clear_local_vol_shadows() {
+			local_vol_shadow_count = 0;
+			local_vol_shadow_ssbo = RID();
+			local_vol_shape_tex = RID();
+			for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
+				local_vol_custom_ad[s] = RID();
+			}
+			local_vol_shadow_bounds_center = Vector3();
+			local_vol_shadow_bounds_radius = 0.0f;
+		}
+	};
+
+	struct DirectionalLightPick {
+		Vector3 dir = Vector3(0.0f, 0.707f, 0.707f);
+		Color color = Color(0.0f, 0.0f, 0.0f);
+		float energy = 0.0f;
+		float score = -1.0f;
+	};
+
+	struct RTShadowSettings {
+		bool enabled = false;
+		bool colored_translucent = false;
+		uint32_t max_translucent_bounces = 8;
+#ifdef RAYTRACING_ENABLED
+		HWRTScene *hwrt_scene = nullptr;
+#endif
+	};
+
+	// Reusable triple-buffered tiled octahedral cache (used by both Sky-Baked mode and Sky IBL reflection cache).
+	struct TiledOctmapCache {
+		int size = 0;
+		RID tex[3];
+		int write_slot = 0;
+		int from_slot = 1;
+		int to_slot = 2;
+		int tile_idx = 0;
+		float blend = 1.0f;
+		bool needs_full_init = true;
+
+		void ensure(int p_size);
+		void free_textures();
+		void rotate_slots();
+		bool is_valid() const { return tex[0].is_valid(); }
 	};
 
 	class VolumetricCloudBuffers : public RenderBufferCustomDataRD {
@@ -226,17 +188,12 @@ public:
 		bool history_valid = false;
 		bool last_checkerboard = false;
 
-		// Sky-Baked mode per-viewport triple-buffered octahedral textures.
-		int sky_baked_size = 0;
-		RID sky_baked_tex[3];
-		int sky_baked_write_slot = 0;
-		int sky_baked_from_slot = 1;
-		int sky_baked_to_slot = 2;
-		int sky_baked_tile_idx = 0;
-		bool sky_baked_needs_full_init = true;
+		// Sky-Baked mode per-viewport triple-buffered octahedral cache.
+		TiledOctmapCache sky_baked;
 		bool sky_baked_fast_preview = false;
+		bool sky_baked_refine_fast = false;
 
-		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced CloudVolume3D Shadow Volume (R16F).
+		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced LocalVolume3D Shadow Volume (R16F).
 		int shadow_map_size = 0;
 		int vol_shadow_size = 0;
 		int vol_shadow_slices = 0;
@@ -251,12 +208,15 @@ public:
 		Vector3 last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
 
 		void ensure_volumetric_buffers(const Size2i &p_size);
-		void ensure_sky_baked_buffers(int p_size);
+		void free_volumetric_buffers();
+		void free_sky_baked_buffers();
 		void ensure_shadow_map(int p_size);
+		void free_shadow_map();
 		void ensure_vol_shadow_map(int p_size, int p_slices);
+		void free_vol_shadow_map();
 		void free_buffers();
 
-		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {}
+		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override { free_volumetric_buffers(); }
 		virtual void free_data() override { free_buffers(); }
 
 		~VolumetricCloudBuffers() { free_buffers(); }
@@ -338,7 +298,7 @@ private:
 		float silver_lining_intensity;
 		float has_height_profile_1;
 		float has_height_profile_2;
-		float _pad_hp;
+		float exposure_scale;
 
 		float secondary_light_dir[3];
 		float secondary_light_energy;
@@ -384,7 +344,7 @@ private:
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
-	mutable RID_Owner<CloudVolumeData, true> volume_owner;
+	mutable RID_Owner<LocalVolumeData, true> volume_owner;
 	RID active_scenario;
 
 	// Shaders & pipelines.
@@ -427,6 +387,7 @@ private:
 
 	RID ubo;
 	RID volume_ssbo;
+	RID shadow_volume_ssbo;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
 	RID linear_clamp_mip_sampler;
@@ -440,28 +401,25 @@ private:
 	bool noises_generated = false;
 	bool initialized = false;
 
-	// Decoupled 192x192 triple-buffered 4-frame coherent cloud reflection cache (~0.04 ms/frame).
-	// Each 4-frame cycle locks cam_pos/time so tiles never tear, and cross-fades smoothly between slots.
+	// Per-sky decoupled 192x192 triple-buffered 4-frame coherent cloud reflection caches (~0.04 ms/frame).
+	// Keyed by Sky RID so multi-viewport / split-screen / SubViewport never thrash each other.
 	static constexpr int REFL_OCTMAP_SIZE = 192;
-	RID refl_cloud_octmap[3];
-	int refl_write_slot = 0;
-	int refl_from_slot = 1;
-	int refl_to_slot = 2;
-	int refl_tile_idx = 0;
-	float refl_blend = 1.0f;
-	bool refl_needs_full_init = true;
-	RID refl_last_cloud_rid;
-	uint64_t refl_last_cloud_version = 0;
-	Vector3 refl_last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
-	Color refl_last_primary_color = Color(-1.0f, -1.0f, -1.0f);
-	float refl_last_primary_energy = -1.0f;
-	Vector3 refl_last_secondary_dir = Vector3(0.0f, 0.0f, 0.0f);
-	Color refl_last_secondary_color = Color(-1.0f, -1.0f, -1.0f);
-	float refl_last_secondary_energy = -1.0f;
-	Vector3 refl_cycle_cam_pos;
-	double refl_cycle_time = 0.0;
-	Vector3 refl_last_cam_pos;
-	uint32_t refl_dirty_counter = 0;
+	struct ReflectionCacheEntry {
+		TiledOctmapCache octmap;
+		RID last_cloud_rid;
+		uint64_t last_cloud_version = 0;
+		Vector3 last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
+		Color last_primary_color = Color(-1.0f, -1.0f, -1.0f);
+		float last_primary_energy = -1.0f;
+		Vector3 last_secondary_dir = Vector3(0.0f, 0.0f, 0.0f);
+		Color last_secondary_color = Color(-1.0f, -1.0f, -1.0f);
+		float last_secondary_energy = -1.0f;
+		Vector3 cycle_cam_pos;
+		double cycle_time = 0.0;
+		Vector3 last_cam_pos;
+		uint32_t dirty_counter = 0;
+	};
+	HashMap<RID, ReflectionCacheEntry> refl_caches;
 
 	struct ResolvedCloudTextures {
 		RID weather_rd;
@@ -474,19 +432,25 @@ private:
 		bool has_hp2 = false;
 	};
 
+	static void _free_rd(RID &r_rid);
 	static const CloudData &_get_standalone_cloud_data();
 	void _ensure_default_noises();
-	void _ensure_refl_octmap();
-	void _free_volume_baked_textures(CloudVolumeData *p_vd);
+	void _free_volume_baked_textures(LocalVolumeData *p_vd);
 	ResolvedCloudTextures _resolve_cloud_textures(const CloudData *p_cd) const;
 	void _fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, double p_time) const;
 	void _dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height);
-	int _gather_cloud_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr);
+	int _gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr);
+	void _gather_local_lights(const RenderDataRD *p_render_data, const LocalVector<AABB> &p_vol_aabbs, const Vector3 &p_cam_pos, VolumetricCloudUBO &r_u) const;
+	void _render_sky_baked(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, const Vector3 &p_sun_dir, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, VolumetricCloudUBO &r_u);
+	void _render_volumetric(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, bool p_has_sky_cloud, int p_volume_count, bool p_use_hwrt_shadows, const RTShadowSettings *p_rt_shadows, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, const Size2i &p_low_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, const RID *p_custom_ad, const RID *p_custom_em, RID p_dir_shadow_rd, RID p_dir_light_buf, RID p_shadow_atlas_rd, RID p_omni_light_buf, RID p_spot_light_buf, RID p_area_light_buf, RID p_area_atlas_rd, VolumetricCloudUBO &r_u);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 
 public:
 	static VolumetricCloudsRD *get_singleton() { return singleton; }
+
+	// Unified top-2 directional light selection shared by shadow map, main volumetric render, and sky reflection cache.
+	static int select_directional_lights(const RenderDataRD *p_render_data, DirectionalLightPick r_out[2], bool p_skip_sky_only, bool p_skip_light_only, bool p_apply_exposure);
 
 	void init();
 	void cleanup();
@@ -495,7 +459,7 @@ public:
 	void initialize_rid(RID p_rid);
 	bool owns_rid(RID p_rid) const { return cloud_owner.owns(p_rid); }
 	void free_rid(RID p_rid);
-	void set_parameters(RID p_rid, const Dictionary &p_params);
+	void set_parameters(RID p_rid, const RenderingServerTypes::VolumetricCloudParams &p_params);
 	const CloudData *get_cloud_data(RID p_rid) const { return cloud_owner.get_or_null(p_rid); }
 
 	RID allocate_volume_rid();
@@ -504,15 +468,19 @@ public:
 	void free_volume_rid(RID p_rid);
 	void set_volume_transform(RID p_rid, const Transform3D &p_transform);
 	void set_volume_visible(RID p_rid, bool p_visible);
-	void set_volume_parameters(RID p_rid, const Dictionary &p_params);
+	void set_volume_scenario(RID p_rid, RID p_scenario);
+	void set_volume_parameters(RID p_rid, const RenderingServerTypes::LocalVolumeParams &p_params);
 	void set_active_scenario(RID p_scenario) { active_scenario = p_scenario; }
 
 	bool is_sky_cloud_active(RID p_cloud_rid) const;
 	bool is_sky_ibl_active(RID p_cloud_rid) const;
-	bool has_visible_cloud_volumes() const;
+	bool has_visible_local_volumes() const;
 	bool is_cloud_active(RID p_cloud_rid) const;
 	float get_sky_reflection_affect(RID p_cloud_rid) const;
 	float get_sky_ambient_affect(RID p_cloud_rid) const;
+
+	// Clears stale temporal history and shadow state when clouds/volumes are inactive (or in Path Tracing).
+	void mark_inactive(const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_clear_shadows = false) const;
 
 	struct TransparentOcclusionData {
 		bool active = false;
@@ -522,39 +490,30 @@ public:
 
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	RID get_shadow_volume_ssbo() const { return shadow_volume_ssbo; }
 	TransparentOcclusionData get_transparent_occlusion_data(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 
-	// Amortized 1-tile/frame (4-frame cycle) update of the 192x192 triple-buffered cloud reflection cache.
-	// Returns true when SkyRD should refresh its radiance octmap (on cloud/light change, every 2 frames while moving, or every 8 frames on wind drift).
+	void free_reflection_cache(RID p_sky_rid);
+
+	// Amortized 1-tile/frame (4-frame cycle) update of the per-sky 192x192 triple-buffered cloud reflection cache.
 	bool update_reflection_cache(
+			RID p_sky_rid,
 			RID p_cloud_rid,
+			const RenderDataRD *p_render_data,
 			const Vector3 &p_cam_pos,
-			double p_time,
-			const Vector3 &p_primary_dir,
-			const Color &p_primary_color,
-			float p_primary_energy,
-			const Vector3 &p_secondary_dir,
-			const Color &p_secondary_color,
-			float p_secondary_energy);
+			double p_time);
 
 	// Fast 4-tap prefiltered cross-fade composite of the cached 192x192 cloud reflection snapshots onto SkyRD's radiance octmap.
 	void composite_to_sky_octmap(
+			RID p_sky_rid,
 			RID p_octmap_view,
 			const Size2i &p_octmap_size,
 			float p_border_size_y,
 			float p_exposure_scale,
+			const Basis &p_sky_orientation,
 			RID p_cloud_rid,
 			float p_cloud_affect = 1.0f,
 			float p_hdr_limit_ratio = 0.0f);
-
-	struct RTShadowSettings {
-		bool enabled = false;
-		bool colored_translucent = false;
-		uint32_t max_translucent_bounces = 8;
-#ifdef RAYTRACING_ENABLED
-		HWRTScene *hwrt_scene = nullptr;
-#endif
-	};
 
 	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows = nullptr);
 

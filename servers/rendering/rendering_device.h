@@ -413,6 +413,7 @@ public:
 	};
 
 	RID_Owner<Texture, true> texture_owner;
+	uint64_t texture_free_epoch = 0;
 	uint32_t texture_upload_region_size_px = 0;
 	uint32_t texture_download_region_size_px = 0;
 
@@ -478,6 +479,7 @@ public:
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);
 	bool texture_is_valid(RID p_texture);
+	uint64_t get_texture_free_epoch() const { return texture_free_epoch; }
 	TextureFormat texture_get_format(RID p_texture);
 	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
 	Size2i texture_size(RID p_texture);
@@ -1389,7 +1391,9 @@ private:
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
-	void _compute_list_add_tlas_blas_usages(const UniformSet *p_uniform_set);
+	void _add_tlas_blas_usages(const UniformSet *p_uniform_set, bool p_raytracing);
+	Error _blas_build_or_update(RID p_blas, bool p_update);
+	void _list_add_buffer_dependency(RID p_buffer, bool p_writable, bool p_raytracing);
 
 	RID_Owner<AccelerationStructure, true> acceleration_structure_owner;
 
@@ -1747,6 +1751,7 @@ public:
 	void compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
 	void compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
 	void compute_list_set_push_constant(ComputeListID p_list, const void *p_data, uint32_t p_data_size);
+	void compute_list_add_buffer_dependency(ComputeListID p_list, RID p_buffer, bool p_writable = false);
 	void compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	void compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
 	void compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);

@@ -31,7 +31,9 @@ void main() {
 	vec2 texel_size = 1.0 / vec2(params.target_size);
 	vec2 uv = (vec2(pos) + 0.5) * texel_size;
 
-	vec3 center_color = textureLod(upscaled_color, uv, 0.0).rgb;
+	vec3 center_raw = max(textureLod(upscaled_color, uv, 0.0).rgb, vec3(0.0));
+	// Tone-compress HDR values into [0, 1) so bright sunlit/emissive surfaces do not underflow bilateral weights.
+	vec3 center_color = center_raw / (vec3(1.0) + center_raw);
 
 	// Joint bilateral upscale: 4x4 low-res neighborhood weighted by
 	// color similarity and spatial distance.
@@ -55,7 +57,8 @@ void main() {
 			vec2 sample_uv = (vec2(tap) + 0.5) * lowres_texel_size;
 
 			float d = textureLod(lowres_depth, sample_uv, 0.0).r;
-			vec3 c = textureLod(upscaled_color, sample_uv, 0.0).rgb;
+			vec3 c_raw = max(textureLod(upscaled_color, sample_uv, 0.0).rgb, vec3(0.0));
+			vec3 c = c_raw / (vec3(1.0) + c_raw);
 
 			vec2 dist = vec2(dx, dy) - frac_part;
 			float sw = exp(dot(dist, dist) * spatial_sigma_inv2);
@@ -75,7 +78,7 @@ void main() {
 		}
 	}
 
-	float upscaled_depth = depth_sum / max(weight_sum, 1e-6);
+	float upscaled_depth = (weight_sum > 1e-5) ? (depth_sum / weight_sum) : closest_depth;
 
 	// Bias toward closer objects (higher reverse-Z) to dilate foreground.
 	float dilation_bias = 0.3;

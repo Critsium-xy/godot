@@ -354,6 +354,9 @@ void RTReflectionsEffect::render(
 					flags |= (1u << 10);
 				}
 			}
+			if (p_settings.skip_denoise) {
+				flags |= (1u << 11);
+			}
 			ubo.flags = flags;
 			ubo.light_count = light_count;
 
@@ -448,6 +451,23 @@ void RTReflectionsEffect::render(
 
 		// 3. Roughness-Adaptive 3-Pass Coarse-to-Fine À-Trous Filter (step 4 -> 2 -> 1)
 		{
+			AtrousUBO aubo = {};
+			MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
+			aubo.trace_size[0] = trace_size.x;
+			aubo.trace_size[1] = trace_size.y;
+			aubo.full_size[0] = full_size.x;
+			aubo.full_size[1] = full_size.y;
+			aubo.max_roughness = p_settings.max_roughness;
+			aubo.flags = p_settings.half_resolution ? 2u : 0u;
+			rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+
+			struct AtrousPassPC {
+				int32_t step_size;
+				float phi_color;
+				uint32_t pass_flags;
+				uint32_t pad0;
+			};
+
 			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
 			RID atrous_out_slice = use_bilateral_upsample ? raw_slice : final_slice;
 			const int32_t steps[3] = { 4, 2, 1 };
@@ -456,19 +476,7 @@ void RTReflectionsEffect::render(
 			for (int pass = 0; pass < 3; pass++) {
 				RID src_tex = (pass == 0) ? tmp_slice : ((pass == 1) ? atrous_out_slice : tmp_slice);
 				RID dst_img = (pass == 0) ? atrous_out_slice : ((pass == 1) ? tmp_slice : atrous_out_slice);
-
-				AtrousUBO aubo = {};
-				MaterialStorage::store_camera(cur_inv_projs[v], aubo.inv_projection);
-				aubo.trace_size[0] = trace_size.x;
-				aubo.trace_size[1] = trace_size.y;
-				aubo.full_size[0] = full_size.x;
-				aubo.full_size[1] = full_size.y;
-				aubo.step_size = steps[pass];
-				aubo.phi_color = phis[pass];
-				aubo.max_roughness = p_settings.max_roughness;
-				aubo.flags = (pass == 2 ? 1u : 0u) | (p_settings.half_resolution ? 2u : 0u);
-
-				rd->buffer_update(atrous_ubo, 0, sizeof(AtrousUBO), &aubo);
+				AtrousPassPC pc = { steps[pass], phis[pass], (pass == 2) ? 1u : 0u, 0u };
 
 				RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, src_tex }));
 				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, depth_tex }));
@@ -480,6 +488,7 @@ void RTReflectionsEffect::render(
 				RD::ComputeListID cl = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_ATROUS]);
 				rd->compute_list_bind_uniform_set(cl, uset, 0);
+				rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 				rd->compute_list_dispatch_threads(cl, trace_size.x, trace_size.y, 1);
 				rd->compute_list_end();
 			}

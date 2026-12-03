@@ -864,13 +864,14 @@ public:
 	/* VOLUMETRIC CLOUD API */
 
 	FUNCRIDSPLIT(volumetric_cloud)
-	FUNC2(volumetric_cloud_set_parameters, RID, const Dictionary &)
+	FUNC2(volumetric_cloud_set_parameters, RID, const RenderingServerTypes::VolumetricCloudParams &)
 	FUNC2(environment_set_volumetric_cloud, RID, RID)
 
-	FUNCRIDSPLIT(cloud_volume)
-	FUNC2(cloud_volume_set_transform, RID, const Transform3D &)
-	FUNC2(cloud_volume_set_visible, RID, bool)
-	FUNC2(cloud_volume_set_parameters, RID, const Dictionary &)
+	FUNCRIDSPLIT(local_volume)
+	FUNC2(local_volume_set_transform, RID, const Transform3D &)
+	FUNC2(local_volume_set_visible, RID, bool)
+	FUNC2(local_volume_set_scenario, RID, RID)
+	FUNC2(local_volume_set_parameters, RID, const RenderingServerTypes::LocalVolumeParams &)
 
 	/* ENVIRONMENT */
 

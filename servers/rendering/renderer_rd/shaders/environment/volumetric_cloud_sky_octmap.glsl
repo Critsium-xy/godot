@@ -20,14 +20,11 @@ layout(push_constant, std430) uniform SkyOctmapPushConstant {
 	float cloud_affect; // [0..1] blend strength of clouds onto sky octmap
 	float hdr_limit_ratio; // >0 enables hue-preserving soft-knee HDR cap relative to sky luminance (for diffuse IBL)
 	float _pad0;
+	vec4 sky_orient_row0; // Environment sky_orientation (sky-local -> world)
+	vec4 sky_orient_row1;
+	vec4 sky_orient_row2;
 }
 so;
-
-vec2 vc_dir_to_oct_local(vec3 d) {
-	d /= (abs(d.x) + abs(d.y) + abs(d.z));
-	vec2 o = d.z >= 0.0 ? d.xy : (1.0 - abs(d.yx)) * vec2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
-	return o * 0.5 + 0.5;
-}
 
 vec4 vc_sample_refl_filtered(sampler2D tex, vec2 uv, vec2 half_px) {
 	// 4-tap bilinear Kawase/tent prefilter (~3x3 footprint) suppresses motion shimmering at near-zero cost.
@@ -50,13 +47,26 @@ void main() {
 	}
 
 	vec2 uv = (vec2(px) + 0.5) / vec2(so.map_size);
-	vec3 rd = oct_to_vec3_with_border(uv, so.border_size_y);
+	vec3 sky_rd = oct_to_vec3_with_border(uv, so.border_size_y);
+	// Rotate sky-local direction into world space so Environment.sky_rotation aligns IBL clouds with world clouds.
+	vec3 world_rd = normalize(vec3(
+			dot(so.sky_orient_row0.xyz, sky_rd),
+			dot(so.sky_orient_row1.xyz, sky_rd),
+			dot(so.sky_orient_row2.xyz, sky_rd)));
 
-	vec2 cloud_uv = vc_dir_to_oct_local(rd);
+	vec2 cloud_uv = vec3_to_oct(world_rd);
 	vec2 filter_offset = vec2(0.75) / vec2(textureSize(refl_cloud_from_tex, 0));
-	vec4 c_from = vc_sample_refl_filtered(refl_cloud_from_tex, cloud_uv, filter_offset);
-	vec4 c_to = vc_sample_refl_filtered(refl_cloud_to_tex, cloud_uv, filter_offset);
-	vec4 cloud = mix(c_from, c_to, clamp(so.blend, 0.0, 1.0));
+	float b = clamp(so.blend, 0.0, 1.0);
+	vec4 cloud;
+	if (b <= 0.001) {
+		cloud = vc_sample_refl_filtered(refl_cloud_from_tex, cloud_uv, filter_offset);
+	} else if (b >= 0.999) {
+		cloud = vc_sample_refl_filtered(refl_cloud_to_tex, cloud_uv, filter_offset);
+	} else {
+		vec4 c_from = vc_sample_refl_filtered(refl_cloud_from_tex, cloud_uv, filter_offset);
+		vec4 c_to = vc_sample_refl_filtered(refl_cloud_to_tex, cloud_uv, filter_offset);
+		cloud = mix(c_from, c_to, b);
+	}
 	if (cloud.a >= 0.999) {
 		return;
 	}
@@ -66,7 +76,6 @@ void main() {
 
 	// For diffuse ambient IBL, soft-compress extreme sunlit cloud HDR spikes relative to the underlying
 	// sky luminance so bright white silver-linings do not overpower the blue-sky hemisphere integral.
-	// Scale the knee by cloud opacity (1 - T) because cloud_rgb is premultiplied by Beer-Lambert opacity.
 	if (so.hdr_limit_ratio > 0.0) {
 		float opacity = max(1.0 - cloud.a, 1e-4);
 		float sky_lum = max(dot(sky_col.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.05 * so.exposure_scale);
@@ -79,7 +88,6 @@ void main() {
 		}
 	}
 
-	// Energy-conserving blend between pure sky and cloud-composited sky.
 	vec3 composited = sky_col.rgb * cloud.a + cloud_rgb;
 	sky_col.rgb = mix(sky_col.rgb, composited, affect);
 	imageStore(sky_octmap_io, px, sky_col);
