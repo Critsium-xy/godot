@@ -3213,6 +3213,42 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 				0, nullptr,
 				p_acceleration_structure_barriers.size(), vk_accel_barriers,
 				0, nullptr);
+
+		bool has_as_write_to_read = false;
+		for (uint32_t i = 0; i < p_acceleration_structure_barriers.size(); i++) {
+			if (p_acceleration_structure_barriers[i].src_access.has_flag(BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT) &&
+					p_acceleration_structure_barriers[i].dst_access.has_flag(BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT)) {
+				has_as_write_to_read = true;
+				break;
+			}
+		}
+
+		if (has_as_write_to_read) {
+			// Ensure acceleration structure builds and preceding transfer uploads are globally
+			// visible to subsequent ray queries / ray tracing / dependent AS builds. On NVIDIA
+			// Vulkan drivers with inline VK_KHR_ray_query, a buffer-scoped barrier whose dst
+			// stages omit ACCELERATION_STRUCTURE_BUILD and MEMORY_READ can intermittently leave
+			// AS/transfer data stale and trigger VK_ERROR_DEVICE_LOST.
+			VkMemoryBarrier as_read_mb = {};
+			as_read_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			as_read_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+			as_read_mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+
+			VkPipelineStageFlags as_read_src_stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+			VkPipelineStageFlags as_read_dst_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+			if (raytracing_capabilities.raytracing_pipeline_support) {
+				as_read_dst_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+			}
+
+			vkCmdPipelineBarrier(
+					command_buffer->vk_command_buffer,
+					as_read_src_stages,
+					as_read_dst_stages,
+					0,
+					1, &as_read_mb,
+					0, nullptr,
+					0, nullptr);
+		}
 	}
 }
 
@@ -6703,7 +6739,10 @@ RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create(VectorView
 
 			case AccelerationStructureGeometry::TYPE_AABBS: {
 				const AccelerationStructureGeometry::Aabbs &a = geometry.geometry.aabbs;
-				ERR_FAIL_COND_V_MSG(a.stride < 24, AccelerationStructureID(), "AABB stride must be at least 24 bytes (two float3: min, max).");
+				if (a.stride < 24) {
+					VersatileResource::free(resources_allocator, accel_info);
+					ERR_FAIL_V_MSG(AccelerationStructureID(), "AABB stride must be at least 24 bytes (two float3: min, max).");
+				}
 				vk_geometry.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
 				vk_geometry.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
 				vk_geometry.geometry.aabbs.pNext = nullptr;

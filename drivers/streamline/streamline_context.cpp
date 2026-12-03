@@ -95,6 +95,7 @@ void StreamlineContext::load_functions(bool d3d12) {
 	this->slFreeResources = SL_GETPROC(PFun_slFreeResources, "slFreeResources");
 	this->slEvaluateFeature = SL_GETPROC(PFun_slEvaluateFeature, "slEvaluateFeature");
 	this->slSetTag = SL_GETPROC(PFun_slSetTag, "slSetTag");
+	this->slSetTagForFrame = SL_GETPROC(PFun_slSetTagForFrame, "slSetTagForFrame");
 	this->slSetConstants = SL_GETPROC(PFun_slSetConstants, "slSetConstants");
 #undef SL_GETPROC
 
@@ -499,6 +500,10 @@ void StreamlineContext::initialize(bool d3d12) {
 	pref.renderAPI = d3d12 ? sl::RenderAPI::eD3D12 : sl::RenderAPI::eVulkan;
 	pref.applicationId = 0x90d07004;
 	pref.flags = sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins | sl::PreferenceFlags::eDisableCLStateTracking;
+	const bool want_frame_based_tagging = (StreamlineContext::get().slSetTagForFrame != nullptr);
+	if (want_frame_based_tagging) {
+		pref.flags = pref.flags | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+	}
 
 	if (bool(GLOBAL_GET("rendering/streamline/streamline_log"))) {
 		pref.logLevel = sl::LogLevel::eVerbose;
@@ -510,6 +515,9 @@ void StreamlineContext::initialize(bool d3d12) {
 	}
 	sl::Result result = StreamlineContext::get().slInit(pref, sl::kSDKVersion);
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
+	if (want_frame_based_tagging) {
+		StreamlineContext::get().use_frame_based_tagging = true;
+	}
 }
 
 #endif

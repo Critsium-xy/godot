@@ -136,11 +136,16 @@ public:
 
 } // namespace RendererRD
 
+// Number of GPU frames to wait after retiring a Streamline viewport before
+// calling slFreeResources() and recycling the handle. Must exceed the max
+// in-flight frame count (RenderingDevice frame_count <= 3 plus swapchain queue).
+static constexpr uint64_t DLSS_RETIRE_FRAME_DELAY = 6;
+
 struct DLSSRetiredViewport {
 	sl::ViewportHandle viewport;
 	bool used_sr = false;
 	bool used_rr = false;
-	int frames_remaining = 4;
+	uint64_t retire_frame = 0;
 };
 
 static Vector<unsigned int> g_dlss_free_viewport_indices;
@@ -149,11 +154,44 @@ static unsigned int g_dlss_viewport_index = 1;
 static HashSet<DLSSContextInner *> g_live_dlss_contexts;
 static HashSet<DLSSEffect *> g_live_dlss_effects;
 
+static sl::ViewportHandle _dlss_allocate_viewport_handle() {
+	if (g_dlss_free_viewport_indices.is_empty()) {
+		g_dlss_free_viewport_indices.push_back(g_dlss_viewport_index++);
+	}
+	unsigned int idx = g_dlss_free_viewport_indices[g_dlss_free_viewport_indices.size() - 1];
+	g_dlss_free_viewport_indices.remove_at(g_dlss_free_viewport_indices.size() - 1);
+	return sl::ViewportHandle(idx);
+}
+
+static void _dlss_retire_viewport_handle(sl::ViewportHandle p_viewport, bool p_used_sr, bool p_used_rr) {
+	bool disable_dlssg = false;
+	{
+		MutexLock lock(StreamlineContext::get().state_mutex);
+		disable_dlssg = (StreamlineContext::get().dlssg_viewport == p_viewport);
+	}
+	if (disable_dlssg) {
+		StreamlineContext::get().dlssg_disable();
+	}
+	if (!p_used_sr && !p_used_rr) {
+		// Never evaluated on the GPU; safe to recycle immediately.
+		g_dlss_free_viewport_indices.push_back((unsigned int)p_viewport);
+		return;
+	}
+	// Defer slFreeResources + viewport handle recycling until in-flight GPU command buffers finish.
+	DLSSRetiredViewport rv;
+	rv.viewport = p_viewport;
+	rv.used_sr = p_used_sr;
+	rv.used_rr = p_used_rr;
+	rv.retire_frame = RD::get_singleton() ? RD::get_singleton()->get_frames_drawn() : 0;
+	g_retired_dlss_viewports.push_back(rv);
+}
+
 static void _dlss_process_retired_viewports(bool p_force_free_all = false) {
 	StreamlineContext &sl_ctx = StreamlineContext::get();
+	const uint64_t current_frame = RD::get_singleton() ? RD::get_singleton()->get_frames_drawn() : 0;
 	for (int i = g_retired_dlss_viewports.size() - 1; i >= 0; i--) {
 		DLSSRetiredViewport &rv = g_retired_dlss_viewports.write[i];
-		if (!p_force_free_all && --rv.frames_remaining > 0) {
+		if (!p_force_free_all && current_frame < rv.retire_frame + DLSS_RETIRE_FRAME_DELAY) {
 			continue;
 		}
 		if (sl_ctx.slFreeResources != nullptr) {
@@ -176,31 +214,13 @@ struct DLSSPendingUpscale {
 };
 
 DLSSContextInner::DLSSContextInner() {
-	if (g_dlss_free_viewport_indices.is_empty()) {
-		g_dlss_free_viewport_indices.push_back(g_dlss_viewport_index++);
-	}
-	viewport = g_dlss_free_viewport_indices[g_dlss_free_viewport_indices.size() - 1];
-	g_dlss_free_viewport_indices.remove_at(g_dlss_free_viewport_indices.size() - 1);
+	viewport = _dlss_allocate_viewport_handle();
 	g_live_dlss_contexts.insert(this);
 }
 
 DLSSContextInner::~DLSSContextInner() {
 	g_live_dlss_contexts.erase(this);
-	bool disable_dlssg = false;
-	{
-		MutexLock lock(StreamlineContext::get().state_mutex);
-		disable_dlssg = (StreamlineContext::get().dlssg_viewport == viewport);
-	}
-	if (disable_dlssg) {
-		StreamlineContext::get().dlssg_disable();
-	}
-	// Defer slFreeResources + viewport handle recycling until in-flight GPU command buffers finish.
-	DLSSRetiredViewport rv;
-	rv.viewport = viewport;
-	rv.used_sr = used_dlss_sr;
-	rv.used_rr = used_dlss_rr;
-	rv.frames_remaining = 4;
-	g_retired_dlss_viewports.push_back(rv);
+	_dlss_retire_viewport_handle(viewport, used_dlss_sr, used_dlss_rr);
 }
 
 DLSSEffect::DLSSEffect() {
@@ -219,6 +239,7 @@ DLSSEffect::~DLSSEffect() {
 }
 
 DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
+	_dlss_process_retired_viewports(false);
 	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
 
 	context->current_dlss_options.mode = context->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, context->current_optimal_settings);
@@ -353,21 +374,36 @@ void DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 
 void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSSContext::Parameters &p_params) {
 	DLSSContextInner *context = (DLSSContextInner *)p_params.context;
+	if (context == nullptr || StreamlineContext::get().render_token == nullptr) {
+		return;
+	}
 
-	void *native_cmdlist = RD::get_singleton()->get_device_driver()->command_buffer_get_native_handle(p_cmd_buffer);
+	RD *rd = RD::get_singleton();
+	if (!rd->texture_is_valid(p_params.color) ||
+			!rd->texture_is_valid(p_params.output) ||
+			!rd->texture_is_valid(p_params.depth) ||
+			!rd->texture_is_valid(p_params.velocity)) {
+		return;
+	}
+
+	void *native_cmdlist = rd->get_device_driver()->command_buffer_get_native_handle(p_cmd_buffer);
 
 	// Helper for tagging resources.
-	auto assign_resource = [context](sl::Resource *r_resources, sl::ResourceTag *r_resource_tags, int &r_num_resources, RID p_texture, sl::BufferType p_buffer_type, sl::ResourceLifecycle p_lifecycle, bool p_writable = false) {
-		if (p_texture.is_null()) {
-			return;
+	auto assign_resource = [context, rd](sl::Resource *r_resources, sl::ResourceTag *r_resource_tags, int &r_num_resources, RID p_texture, sl::BufferType p_buffer_type, sl::ResourceLifecycle p_lifecycle, bool p_writable = false) -> bool {
+		if (p_texture.is_null() || !rd->texture_is_valid(p_texture)) {
+			return false;
 		}
 
-		RD::TextureFormat texture_format = RD::get_singleton()->texture_get_format(p_texture);
-		uint64_t texture_image = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, p_texture);
-		uint64_t texture_view = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, p_texture);
-		uint64_t texture_device_memory = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, p_texture);
-		uint64_t texture_native_format = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, p_texture);
-		uint64_t texture_usage_flags = RD::get_singleton()->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, p_texture);
+		RD::TextureFormat texture_format = rd->texture_get_format(p_texture);
+		uint64_t texture_image = rd->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE, p_texture);
+		uint64_t texture_view = rd->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_VIEW, p_texture);
+		uint64_t texture_device_memory = rd->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY, p_texture);
+		uint64_t texture_native_format = rd->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, p_texture);
+		uint64_t texture_usage_flags = rd->get_driver_resource(RD::DriverResource::DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS, p_texture);
+
+		if (texture_image == 0 || (!context->is_d3d12 && texture_view == 0)) {
+			return false;
+		}
 
 		uint64_t texture_state;
 		if (context->is_d3d12) {
@@ -392,26 +428,60 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 
 		r_resource_tags[r_num_resources] = sl::ResourceTag(r_resources + r_num_resources, p_buffer_type, p_lifecycle, nullptr);
 		++r_num_resources;
+		return true;
+	};
+
+	auto set_tags = [context, native_cmdlist](const sl::ResourceTag *p_tags, uint32_t p_count) -> sl::Result {
+		StreamlineContext &sl_ctx = StreamlineContext::get();
+		if (sl_ctx.use_frame_based_tagging && sl_ctx.slSetTagForFrame != nullptr) {
+			return sl_ctx.slSetTagForFrame(*sl_ctx.render_token, context->viewport, p_tags, p_count, native_cmdlist);
+		}
+		if (sl_ctx.slSetTag != nullptr) {
+			return sl_ctx.slSetTag(context->viewport, p_tags, p_count, native_cmdlist);
+		}
+		return sl::Result::eErrorMissingOrInvalidAPI;
 	};
 
 	// Ray Reconstruction denoises and upscales in one step, replacing plain super
-	// resolution. It is only possible when the caller supplied the guide buffers.
-	const bool use_dlss_rr = p_params.dlss_rr &&
+	// resolution. It is only possible when the caller supplied valid guide buffers.
+	const bool guides_valid = rd->texture_is_valid(p_params.dlss_rr_diffuse_albedo) &&
+			rd->texture_is_valid(p_params.dlss_rr_specular_albedo) &&
+			rd->texture_is_valid(p_params.dlss_rr_normal_roughness) &&
+			rd->texture_is_valid(p_params.dlss_rr_specular_hit_dist);
+	const bool use_dlss_rr = p_params.dlss_rr && guides_valid &&
 			StreamlineContext::get().slDLSSDSetOptions != nullptr &&
 			StreamlineContext::get().streamline_capabilities.dlss_rr_available;
 
+	// Build and validate all native resource handles before mutating context or Streamline state.
+	sl::Resource resources[9];
+	sl::ResourceTag resource_tags[9];
+	int num_resources = 0;
+	if (!assign_resource(resources, resource_tags, num_resources, p_params.color, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent) ||
+			!assign_resource(resources, resource_tags, num_resources, p_params.output, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, true) ||
+			!assign_resource(resources, resource_tags, num_resources, p_params.depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent) ||
+			!assign_resource(resources, resource_tags, num_resources, p_params.velocity, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent)) {
+		return;
+	}
+	if (use_dlss_rr) {
+		if (!assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_diffuse_albedo, sl::kBufferTypeAlbedo, sl::ResourceLifecycle::eValidUntilPresent) ||
+				!assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_specular_albedo, sl::kBufferTypeSpecularAlbedo, sl::ResourceLifecycle::eValidUntilPresent) ||
+				!assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_normal_roughness, sl::kBufferTypeNormalRoughness, sl::ResourceLifecycle::eValidUntilPresent) ||
+				!assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_specular_hit_dist, sl::kBufferTypeSpecularHitDistance, sl::ResourceLifecycle::eValidUntilPresent)) {
+			return;
+		}
+	}
+
 	const bool mode_switched = !context->first_frame && (context->last_use_dlss_rr != use_dlss_rr);
 	if (mode_switched) {
-		// Disable the previously active feature so Streamline releases its resources on mode switch.
-		if (context->last_use_dlss_rr && StreamlineContext::get().slDLSSDSetOptions != nullptr) {
-			sl::DLSSDOptions off_opts = context->current_dlss_d_options;
-			off_opts.mode = sl::DLSSMode::eOff;
-			StreamlineContext::get().slDLSSDSetOptions(context->viewport, off_opts);
-		} else if (!context->last_use_dlss_rr && StreamlineContext::get().slDLSSSetOptions != nullptr) {
-			sl::DLSSOptions off_opts = context->current_dlss_options;
-			off_opts.mode = sl::DLSSMode::eOff;
-			StreamlineContext::get().slDLSSSetOptions(context->viewport, off_opts);
-		}
+		// Never call eOff on the active ViewportHandle while the previous frame's
+		// slEvaluateFeature may still be in flight on the GPU: Streamline/NGX destroys
+		// feature GPU resources synchronously, which triggers VK_ERROR_DEVICE_LOST.
+		// Retire the old viewport handle for deferred slFreeResources and allocate a fresh one.
+		_dlss_retire_viewport_handle(context->viewport, context->used_dlss_sr, context->used_dlss_rr);
+		context->viewport = _dlss_allocate_viewport_handle();
+		context->used_dlss_sr = false;
+		context->used_dlss_rr = false;
+		context->first_frame = true;
 	}
 
 	if (use_dlss_rr) {
@@ -520,25 +590,9 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 	}
 
 	// Tag resources.
-	if (StreamlineContext::get().slSetTag != nullptr) {
-		sl::Resource resources[9];
-		sl::ResourceTag resource_tags[9];
-		int num_resources = 0;
-
-		assign_resource(resources, resource_tags, num_resources, p_params.color, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent);
-		assign_resource(resources, resource_tags, num_resources, p_params.output, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, true);
-		assign_resource(resources, resource_tags, num_resources, p_params.depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent);
-		assign_resource(resources, resource_tags, num_resources, p_params.velocity, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent);
-
-		if (use_dlss_rr) {
-			assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_diffuse_albedo, sl::kBufferTypeAlbedo, sl::ResourceLifecycle::eValidUntilPresent);
-			assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_specular_albedo, sl::kBufferTypeSpecularAlbedo, sl::ResourceLifecycle::eValidUntilPresent);
-			assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_normal_roughness, sl::kBufferTypeNormalRoughness, sl::ResourceLifecycle::eValidUntilPresent);
-			assign_resource(resources, resource_tags, num_resources, p_params.dlss_rr_specular_hit_dist, sl::kBufferTypeSpecularHitDistance, sl::ResourceLifecycle::eValidUntilPresent);
-		}
-
-		sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resource_tags, num_resources, native_cmdlist);
-		ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slSetTag. Result: " + String(StreamlineContext::result_to_string(result)));
+	if (StreamlineContext::get().slSetTagForFrame != nullptr || StreamlineContext::get().slSetTag != nullptr) {
+		sl::Result result = set_tags(resource_tags, num_resources);
+		ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slSetTagForFrame/slSetTag. Result: " + String(StreamlineContext::result_to_string(result)));
 	}
 
 	// Toggle DLSS Frame Generation (only enabled in game mode).
@@ -635,8 +689,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			assign_resource(resources, resource_tags, num_resources, p_params.output, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, true);
 			assign_resource(resources, resource_tags, num_resources, p_params.output, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, true);
 
-			sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resource_tags, num_resources, native_cmdlist);
-			ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slSetTag for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
+			sl::Result result = set_tags(resource_tags, num_resources);
+			ERR_FAIL_COND_MSG(result != sl::Result::eOk, "Failed to call streamline slSetTagForFrame/slSetTag for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
 		}
 
 		{ // Evaluate NIS.
@@ -651,7 +705,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID p_cmd_buffer, const DLSS
 			sl::ResourceTag resource_tags[1];
 			int num_resources = 0;
 			assign_resource(resources, resource_tags, num_resources, p_params.color, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent);
-			StreamlineContext::get().slSetTag(context->viewport, resource_tags, num_resources, native_cmdlist);
+			set_tags(resource_tags, num_resources);
 		}
 	}
 }
@@ -667,6 +721,7 @@ void DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_drive
 }
 
 bool DLSSEffect::is_context_valid(DLSSContext *p_context) {
+	_dlss_process_retired_viewports(false);
 	DLSSContextInner *context = (DLSSContextInner *)p_context;
 	if (context == nullptr) {
 		WARN_PRINT_ONCE("DLSS unavailable: no context was created.");
@@ -681,8 +736,9 @@ bool DLSSEffect::is_context_valid(DLSSContext *p_context) {
 		WARN_PRINT_ONCE("DLSS unavailable: Streamline reports the adapter does not support it. Falling back to FSR2.");
 		return false;
 	}
-	if (StreamlineContext::get().slEvaluateFeature == nullptr || StreamlineContext::get().slSetTag == nullptr) {
-		WARN_PRINT_ONCE("DLSS unavailable: the Streamline interposer did not provide slEvaluateFeature/slSetTag. Falling back to FSR2.");
+	if (StreamlineContext::get().slEvaluateFeature == nullptr ||
+			(StreamlineContext::get().slSetTagForFrame == nullptr && StreamlineContext::get().slSetTag == nullptr)) {
+		WARN_PRINT_ONCE("DLSS unavailable: the Streamline interposer did not provide slEvaluateFeature/slSetTagForFrame. Falling back to FSR2.");
 		return false;
 	}
 	return true;
@@ -705,7 +761,7 @@ bool DLSSEffect::is_dlss_rr_supported() const {
 	return StreamlineContext::get().streamline_capabilities.dlss_rr_available &&
 			StreamlineContext::get().slDLSSDSetOptions != nullptr &&
 			StreamlineContext::get().slEvaluateFeature != nullptr &&
-			StreamlineContext::get().slSetTag != nullptr;
+			(StreamlineContext::get().slSetTagForFrame != nullptr || StreamlineContext::get().slSetTag != nullptr);
 }
 
 #else // !STREAMLINE_ENABLED
