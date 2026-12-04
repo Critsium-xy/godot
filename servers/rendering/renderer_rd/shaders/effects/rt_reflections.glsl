@@ -25,6 +25,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define RT_REFL_FLAG_HYBRID_SSR (1u << 9)
 #define RT_REFL_FLAG_RESOLVE_SSR (1u << 10)
 #define RT_REFL_FLAG_PREMULTIPLY_OUTPUT (1u << 11)
+#define RT_REFL_FLAG_USE_SHARC (1u << 12)
 
 struct RTReflLight {
 	vec4 pos_or_dir;   // xyz = world dir to light (dir) or world pos (pos), w = type (0=dir, 1=omni, 2=spot, 3=area)
@@ -45,6 +46,14 @@ layout(rgba16f, set = 1, binding = 3) uniform restrict writeonly image2D output_
 layout(r16f, set = 1, binding = 4) uniform restrict writeonly image2D output_hit_dist;
 layout(set = 1, binding = 6) uniform sampler2D occluder_depth_buffer;
 layout(set = 1, binding = 7) uniform sampler2D ssr_buffer;
+layout(set = 1, binding = 8, std430) restrict readonly buffer SharcKeysBuffer {
+	uint keys[];
+}
+sharc_keys;
+layout(set = 1, binding = 9, std430) restrict readonly buffer SharcResolvedBuffer {
+	vec4 resolved[];
+}
+sharc_resolved;
 
 layout(set = 1, binding = 5, std140) uniform RTReflectionParams {
 	mat4 inv_projection;
@@ -61,8 +70,8 @@ layout(set = 1, binding = 5, std140) uniform RTReflectionParams {
 	uint frame_index;
 	uint flags;
 	uint light_count;
-	uint pad0;
-	uint pad1;
+	float sharc_cell_size;
+	float rt_gi_energy;
 	RTReflLight lights[RT_REFL_MAX_LIGHTS];
 }
 params;
@@ -113,6 +122,38 @@ vec3 evaluate_ambient_irradiance(vec3 world_normal) {
 		amb = mix(amb, sky_amb, params.reflection_color_sky_mix.a);
 	}
 	return amb;
+}
+
+bool refl_sharc_query_level(vec3 world_pos, uint nface, uint level, float cell_size, out vec3 out_irrad) {
+	uint base_slot, checksum;
+	sharc_compute_level_hash(world_pos, nface, level, cell_size, base_slot, checksum);
+	for (uint p = 0u; p < SHARC_MAX_PROBES; ++p) {
+		uint slot = (base_slot + p) & SHARC_MASK;
+		if (sharc_keys.keys[slot] == checksum) {
+			vec4 val = sharc_resolved.resolved[slot];
+			if (val.a > 0.5) {
+				out_irrad = val.rgb;
+				return true;
+			}
+			out_irrad = vec3(0.0);
+			return false;
+		}
+	}
+	out_irrad = vec3(0.0);
+	return false;
+}
+
+bool refl_sharc_query(vec3 world_pos, vec3 world_normal, out vec3 out_irrad) {
+	uint level = sharc_compute_level(world_pos, params.cam_transform[3].xyz, params.sharc_cell_size);
+	uint nface = sharc_quantize_normal(world_normal);
+	if (refl_sharc_query_level(world_pos, nface, level, params.sharc_cell_size, out_irrad)) {
+		return true;
+	}
+	if (level < SHARC_MAX_LEVEL && refl_sharc_query_level(world_pos, nface, level + 1u, params.sharc_cell_size, out_irrad)) {
+		return true;
+	}
+	out_irrad = vec3(0.0);
+	return false;
 }
 
 vec2 pixel_rand_2d(ivec2 px, uint frame) {
@@ -192,9 +233,8 @@ vec3 shade_reflected_hit(
 	vec3 diffuse_color = albedo * (1.0 - metallic);
 	vec3 f0 = mix(vec3(0.04), albedo, metallic);
 
-	// 1. Emission + Indirect IBL (diffuse ambient + analytical DFG & horizon-attenuated sky specular matching Forward+)
+	// 1. Emission + Indirect GI (SHaRC world-space irradiance cache when RTGI is active) + Occlusion-Aware Specular IBL
 	vec3 total = emission * params.sky_params.w;
-	total += diffuse_color * evaluate_ambient_irradiance(hit_normal);
 
 	vec3 bounce_dir = reflect(-view_dir, hit_normal);
 	float ndotv = clamp(dot(hit_normal, view_dir), 0.001, 1.0);
@@ -202,7 +242,28 @@ vec3 shade_reflected_hit(
 	vec2 ab = env_brdf_approx(roughness, ndotv);
 	float f90 = clamp(50.0 * f0.g, metallic, 1.0);
 	vec3 spec_ibl_weight = max(f0 * ab.x + f90 * ab.y, vec3(0.0));
-	total += spec_ibl_weight * (horizon * horizon) * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12));
+
+	if (bool(params.flags & RT_REFL_FLAG_USE_SHARC)) {
+		vec3 indirect_diff;
+		if (refl_sharc_query(hit_pos, hit_normal, indirect_diff)) {
+			vec3 gi_irrad = indirect_diff * params.rt_gi_energy;
+			total += diffuse_color * gi_irrad;
+			// Use local SHaRC irradiance instead of unoccluded outdoor sky for secondary specular IBL
+			// so dark indoor surfaces never leak bright outdoor sky into reflections.
+			total += spec_ibl_weight * (horizon * horizon) * gi_irrad;
+		} else {
+			// SHaRC cache miss: gate fallback sky ambient & specular IBL with a visibility ray to prevent indoor sky leak.
+			float hit_bias = max(params.normal_bias * 2.0, 0.015);
+			float sky_vis = trace_secondary_shadow(hit_pos + hit_normal * hit_bias, hit_normal, params.max_distance);
+			if (sky_vis > 0.001) {
+				total += diffuse_color * evaluate_ambient_irradiance(hit_normal) * sky_vis;
+				total += spec_ibl_weight * (horizon * horizon) * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12)) * sky_vis;
+			}
+		}
+	} else {
+		total += diffuse_color * evaluate_ambient_irradiance(hit_normal);
+		total += spec_ibl_weight * (horizon * horizon) * evaluate_sky_reflection(bounce_dir, max(roughness, 0.12));
+	}
 
 	// 2. Direct Lighting from Active Scene Lights
 	bool do_hit_shadows = bool(params.flags & RT_REFL_FLAG_HIT_SHADOWS);
@@ -324,7 +385,10 @@ void main() {
 
 	vec2 uv = (vec2(full_pixel) + 0.5) / vec2(params.full_size);
 
-	// Hybrid SSR + RT: skip RT ray trace when SSR already has a solid on-screen hit, seeding the denoiser with SSR radiance for seamless transitions.
+	// Hybrid SSR + RT: skip RT ray trace when SSR already has a solid on-screen hit, and smoothly blend
+	// partial-confidence SSR transitions with RT hits to avoid hard blocky seams on rough/normal-mapped floors.
+	vec3 ssr_rad_blend = vec3(0.0);
+	float ssr_blend_weight = 0.0;
 	if (bool(params.flags & RT_REFL_FLAG_HYBRID_SSR)) {
 		vec4 ssr_val = textureLod(ssr_buffer, uv, 0.0);
 		if (bool(params.flags & RT_REFL_FLAG_RESOLVE_SSR)) {
@@ -341,6 +405,9 @@ void main() {
 			// a fabricated 0.5m distance that corrupts virtual reflection reprojection and DLSS-RR.
 			imageStore(output_hit_dist, pixel_pos, vec4(-1.0));
 			return;
+		} else if (ssr_val.a > 0.05) {
+			ssr_rad_blend = min(max(ssr_val.rgb / max(ssr_val.a, 1e-4), vec3(0.0)), vec3(64.0));
+			ssr_blend_weight = smoothstep(0.05, 0.98, ssr_val.a);
 		}
 	}
 
@@ -367,7 +434,7 @@ void main() {
 	}
 
 	vec3 ray_dir;
-	if (roughness < 0.04) {
+	if (roughness < 0.02) {
 		ray_dir = normalize(reflect(-view_dir, world_normal));
 	} else {
 		vec2 xi = pixel_rand_2d(pixel_pos, params.frame_index);
@@ -479,6 +546,10 @@ void main() {
 	if (trans_t0 < opaque_limit && trans_c0.a > 0.01) {
 		radiance = mix(radiance, trans_c0.rgb, trans_c0.a);
 		hit_dist = (hit_dist > 0.0) ? min(hit_dist, trans_t0) : trans_t0;
+	}
+
+	if (ssr_blend_weight > 0.001) {
+		radiance = mix(radiance, ssr_rad_blend, ssr_blend_weight);
 	}
 
 	float out_scale = bool(params.flags & RT_REFL_FLAG_PREMULTIPLY_OUTPUT) ? coverage : 1.0;

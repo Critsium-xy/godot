@@ -113,3 +113,52 @@ float compute_spot_attenuation(vec3 light_dir, vec3 spot_dir, float cos_spot_ang
 	float spot_rim = clamp((1.0 - cos_theta) / max(1.0 - cos_spot_angle, 1e-4), 0.0, 1.0);
 	return max(1.0 - pow(spot_rim, max(inv_spot_attenuation, 1e-4)), 0.0);
 }
+
+// Shared SHaRC world-space cascaded spatial hash helpers (RTGI, RT Reflections, VolumetricClouds).
+#ifndef SHARC_CAPACITY
+#define SHARC_CAPACITY 65536u
+#endif
+#define SHARC_MASK (SHARC_CAPACITY - 1u)
+#define SHARC_MAX_PROBES 4u
+#define SHARC_MAX_LEVEL 6u
+
+uint sharc_hash_u32(uint x) {
+	x ^= x >> 16u;
+	x *= 0x7feb352du;
+	x ^= x >> 15u;
+	x *= 0x846ca68bu;
+	x ^= x >> 16u;
+	return x;
+}
+
+uint sharc_quantize_normal(vec3 n) {
+	vec3 an = abs(n);
+	if (an.x >= an.y && an.x >= an.z) {
+		return (n.x >= 0.0) ? 0u : 1u;
+	} else if (an.y >= an.z) {
+		return (n.y >= 0.0) ? 2u : 3u;
+	} else {
+		return (n.z >= 0.0) ? 4u : 5u;
+	}
+}
+
+uint sharc_compute_level(vec3 world_pos, vec3 cam_pos, float cell_size) {
+	float dist = length(world_pos - cam_pos);
+	float base_cell = max(cell_size, 0.05);
+	return uint(clamp(floor(log2(max(dist / (base_cell * 12.0), 1.0))), 0.0, float(SHARC_MAX_LEVEL)));
+}
+
+void sharc_compute_level_hash(vec3 world_pos, uint nface, uint level, float cell_size, out uint out_slot, out uint out_checksum) {
+	float voxel_size = max(cell_size, 0.05) * exp2(float(level));
+	ivec3 cell = ivec3(floor(world_pos / voxel_size));
+
+	uint hx = sharc_hash_u32(uint(cell.x) ^ (level * 0x9e3779b9u));
+	uint hy = sharc_hash_u32(uint(cell.y) ^ (nface * 0x85ebca6bu));
+	uint hz = sharc_hash_u32(uint(cell.z) ^ 0xc2b2ae35u);
+
+	uint h0 = sharc_hash_u32(hx ^ (hy * 0x27d4eb2du) ^ (hz * 0x165667b1u));
+	uint h1 = sharc_hash_u32((hx * 0x85ebca6bu) ^ hy ^ (hz * 0x9e3779b9u) ^ (level << 3u) ^ nface);
+
+	out_slot = h0 & SHARC_MASK;
+	out_checksum = h1 | 1u; // Guaranteed non-zero.
+}

@@ -316,6 +316,7 @@ struct LocalVolumeParams {
 	float wind_speed = 2.0f;
 	bool cast_shadow = true;
 	bool receive_shadow = true;
+	bool receive_gi = true;
 	float shadow_strength = 0.85f;
 	float shadow_softness = 0.45f;
 	RID material;

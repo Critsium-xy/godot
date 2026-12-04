@@ -140,6 +140,9 @@ public:
 	void set_receive_shadow(bool p_enable);
 	bool get_receive_shadow() const;
 
+	void set_receive_gi(bool p_enable);
+	bool get_receive_gi() const;
+
 	void set_shadow_strength(float p_strength);
 	float get_shadow_strength() const;
 

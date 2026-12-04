@@ -296,6 +296,8 @@ void RTGIEffect::render(
 	RID nearest_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_mip_clamp = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID default_black_2d = texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	const bool has_velocity_buf = p_render_buffers->has_velocity_buffer(false);
 
 	RID radiance_tex = p_env.radiance_texture;
 	if (!radiance_tex.is_valid()) {
@@ -358,6 +360,9 @@ void RTGIEffect::render(
 		if (!depth_tex.is_valid() || !normal_tex.is_valid()) {
 			continue;
 		}
+		RID velocity_tex = has_velocity_buf ? p_render_buffers->get_velocity_buffer(false, v) : RID();
+		const bool view_has_velocity = velocity_tex.is_valid();
+		RID velocity_bound = view_has_velocity ? velocity_tex : default_black_2d;
 
 		RID raw_irrad_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_GI, RB_RT_GI_RAW_IRRAD, v, 0);
 		RID raw_sh_slice = p_render_buffers->get_texture_slice(RB_SCOPE_RT_GI, RB_RT_GI_RAW_SH, v, 0);
@@ -551,6 +556,7 @@ void RTGIEffect::render(
 			rubo.frame_index = r_rt_buffers.frame_index;
 			rubo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
 			rubo.half_res = p_settings.half_resolution ? 1u : 0u;
+			rubo.has_velocity = view_has_velocity ? 1u : 0u;
 			rd->buffer_update(restir_ubo, 0, sizeof(ReSTIRUBO), &rubo);
 		}
 
@@ -563,8 +569,9 @@ void RTGIEffect::render(
 			RD::Uniform u_res_prev(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, res_hist_read);
 			RD::Uniform u_res_out(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, res_hist_write);
 			RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, restir_ubo);
+			RD::Uniform u_vel(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest_clamp, velocity_bound }));
 
-			RID uset = uniform_set_cache->get_cache(restir_temporal_shader_rid, 0, u_depth, u_normal, u_prev_g, u_res_in, u_res_prev, u_res_out, u_ubo);
+			RID uset = uniform_set_cache->get_cache(restir_temporal_shader_rid, 0, u_depth, u_normal, u_prev_g, u_res_in, u_res_prev, u_res_out, u_ubo, u_vel);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[TRACE_MODE_RESTIR_TEMPORAL]);
@@ -611,26 +618,33 @@ void RTGIEffect::render(
 				tubo.history_valid = (r_rt_buffers.history_valid && r_rt_buffers.denoise_history_valid) ? 1u : 0u;
 				tubo.max_history_weight = 24.0f;
 				tubo.half_res = p_settings.half_resolution ? 1u : 0u;
+				tubo.flags = (view_has_velocity ? 1u : 0u) | (use_sharc ? 2u : 0u);
+				tubo.sharc_cell_size = CLAMP(p_settings.sharc_cell_size, 0.1f, 2.0f);
 
 				rd->buffer_update(temporal_ubo, 0, sizeof(TemporalUBO), &tubo);
 
 				RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_TEMPORAL);
-				RD::Uniform u_cur_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, raw_irrad_slice }));
-				RD::Uniform u_cur_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, raw_sh_slice }));
-				RD::Uniform u_hist_i(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, hist_irrad_read }));
-				RD::Uniform u_hist_s(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, hist_sh_read }));
-				RD::Uniform u_prev_m(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, moments_read }));
-				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, depth_tex }));
-				RD::Uniform u_norm(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, normal_tex }));
-				RD::Uniform u_prev_g(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, prev_guides_slice }));
-				RD::Uniform u_out_hi(RD::UNIFORM_TYPE_IMAGE, 8, hist_irrad_write);
-				RD::Uniform u_out_hs(RD::UNIFORM_TYPE_IMAGE, 9, hist_sh_write);
-				RD::Uniform u_out_m(RD::UNIFORM_TYPE_IMAGE, 10, moments_write);
-				RD::Uniform u_out_ai(RD::UNIFORM_TYPE_IMAGE, 11, tmp_irrad_a);
-				RD::Uniform u_out_as(RD::UNIFORM_TYPE_IMAGE, 12, tmp_sh_a);
-				RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, temporal_ubo);
+				LocalVector<RD::Uniform> t_uniforms;
+				t_uniforms.reserve(17);
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_clamp, raw_irrad_slice })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_clamp, raw_sh_slice })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear_clamp, hist_irrad_read })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp, hist_sh_read })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp, moments_read })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_clamp, depth_tex })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, normal_tex })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, prev_guides_slice })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, hist_irrad_write));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, hist_sh_write));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, moments_write));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, tmp_irrad_a));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, tmp_sh_a));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, temporal_ubo));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, Vector<RID>({ nearest_clamp, velocity_bound })));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, sharc_keys_buf));
+				t_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, sharc_resolved_buf));
 
-				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_hist_i, u_hist_s, u_prev_m, u_depth, u_norm, u_prev_g, u_out_hi, u_out_hs, u_out_m, u_out_ai, u_out_as, u_ubo);
+				RID uset = uniform_set_cache->get_cache_vec(shader_rid, 0, t_uniforms);
 				RD::ComputeListID cl = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_TEMPORAL]);
 				rd->compute_list_bind_uniform_set(cl, uset, 0);
@@ -707,6 +721,7 @@ void RTGIEffect::render(
 				subo.history_valid = (r_rt_buffers.history_valid && r_rt_buffers.denoise_history_valid) ? 1u : 0u;
 				subo.half_res = p_settings.half_resolution ? 1u : 0u;
 				subo.blend_factor = 0.14f;
+				subo.has_velocity = view_has_velocity ? 1u : 0u;
 
 				rd->buffer_update(stabilize_ubo, 0, sizeof(StabilizeUBO), &subo);
 
@@ -721,8 +736,9 @@ void RTGIEffect::render(
 				RD::Uniform u_out_i(RD::UNIFORM_TYPE_IMAGE, 7, stab_irrad_write);
 				RD::Uniform u_out_s(RD::UNIFORM_TYPE_IMAGE, 8, stab_sh_write);
 				RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, stabilize_ubo);
+				RD::Uniform u_vel(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest_clamp, velocity_bound }));
 
-				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_prev_i, u_prev_s, u_depth, u_norm, u_prev_g, u_out_i, u_out_s, u_ubo);
+				RID uset = uniform_set_cache->get_cache(shader_rid, 0, u_cur_i, u_cur_s, u_prev_i, u_prev_s, u_depth, u_norm, u_prev_g, u_out_i, u_out_s, u_ubo, u_vel);
 				RD::ComputeListID cl = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(cl, denoise_pipelines[DENOISE_MODE_STABILIZE]);
 				rd->compute_list_bind_uniform_set(cl, uset, 0);

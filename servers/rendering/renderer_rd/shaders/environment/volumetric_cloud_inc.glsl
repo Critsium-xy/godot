@@ -2,6 +2,7 @@
 // and energy-conserving Beer-Lambert + multi-scattering raymarching.
 
 const float VC_PI = 3.14159265358979323846;
+const float VC_INV_PI = 1.0 / VC_PI;
 const float VC_INV_4PI = 0.25 / VC_PI;
 const float VC_SKY_DIST_THRESHOLD = 150000.0;
 
@@ -121,6 +122,17 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float shape_noise_scale;
 	float detail_noise_scale;
 	uint checkerboard_mode; // 0 = off, 1 = even parity (x+y)&1==0, 2 = odd parity (x+y)&1==1
+
+	// Unified Environment Ambient / Sky IBL / VoxelGI / HDDAGI / RTGI (SHaRC) parameters for LocalVolume3D.
+	mat4 env_sky_inv_orientation;
+	vec4 env_ambient_color_energy; // rgb = linear env ambient * energy, a = bg_energy_multiplier
+	vec4 env_sky_params; // x = radiance_border_size, y = max_roughness_lod, z = ibl_exposure_norm, w = ambient_color_sky_mix
+	vec4 gi_params; // x = gi_inject, y = rt_gi_bounce_energy, z = rt_gi_sharc_cell_size, w = rt_gi_max_distance
+	uint gi_flags; // bit0=env_ambient, bit1=env_sky_cubemap, bit2=voxel_gi, bit3=hddagi, bit4=rt_gi, bit5=rt_gi_sharc, bit6=rt_shadows
+	uint voxel_gi_count;
+	float rt_gi_energy;
+	float rt_gi_dir_inv_pi;
+	uvec4 local_volume_quality; // x = max_raymarch_steps, y = sun_shadow_steps, z = local_light_shadow_steps, w = temporal_clip_gamma * 1000
 }
 vc;
 

@@ -13,10 +13,6 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-#ifndef SHARC_CAPACITY
-#define SHARC_CAPACITY 65536u
-#endif
-
 layout(set = 0, binding = 0, std430) restrict buffer SharcKeysBuffer {
 	uint keys[];
 }
@@ -114,6 +110,7 @@ layout(set = 0, binding = 5, std430) restrict writeonly buffer OutReservoirBuffe
 	GIReservoir data[];
 }
 res_out;
+layout(set = 0, binding = 7) uniform sampler2D velocity_buffer;
 layout(set = 0, binding = 6, std140) uniform ReSTIRParams {
 #else // MODE_RESTIR_SPATIAL (Set 0 = HWRTScene, Set 1 = pass bindings)
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
@@ -138,7 +135,7 @@ layout(set = 1, binding = 5, std140) uniform ReSTIRParams {
 	uint frame_index;
 	uint history_valid;
 	uint half_res;
-	uint pad0;
+	uint has_velocity;
 	uint pad1;
 }
 params;
@@ -254,54 +251,73 @@ void main() {
 	if (params.history_valid != 0u) {
 		vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 		vec4 prev_clip = params.reprojection * cur_clip;
-		if (prev_clip.w > 1e-5) {
-			vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-			vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
-			if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
-				float expected_z = linearize_prev_depth(prev_ndc.z);
+		bool static_valid = (prev_clip.w > 1e-5);
+		vec3 prev_ndc = static_valid ? (prev_clip.xyz / prev_clip.w) : vec3(-2.0);
+		bool static_in_z = static_valid && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0;
+		vec2 static_surf_uv = prev_ndc.xy * 0.5 + 0.5;
+		vec2 surf_uv = static_surf_uv;
+		bool is_moving = false;
+		bool has_vel_uv = false;
+		if (params.has_velocity != 0u) {
+			vec2 vel = texelFetch(velocity_buffer, full_pixel, 0).xy;
+			if (!any(isnan(vel)) && !any(isinf(vel))) {
+				surf_uv = uv + vel;
+				has_vel_uv = true;
+				is_moving = !static_in_z || length(surf_uv - static_surf_uv) > 0.0005;
+			}
+		}
+		if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && (is_moving ? has_vel_uv : static_in_z)) {
+			float cur_lin_z = abs(view_pos.z);
+			float expected_z = static_in_z ? linearize_prev_depth(prev_ndc.z) : cur_lin_z;
+			float max_z_err = is_moving ? 0.16 : 0.08;
+			float min_n_dot = is_moving ? 0.45 : 0.72;
 
-				// Pick the best matching integer reservoir in the 2x2 neighborhood (never interpolate reservoirs).
-				// Exact inverse of full_pixel = tp * 2 so odd internal resolutions (e.g. DLSS 0.67x) have zero drift.
-				vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
-				ivec2 base_p = ivec2(floor(fc + 0.5));
-				ivec2 best_p = ivec2(-1);
-				float best_err = 1e9;
-				for (int dy = 0; dy <= 1; dy++) {
-					for (int dx = 0; dx <= 1; dx++) {
-						ivec2 cand_p = clamp(ivec2(floor(fc)) + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
-						vec4 g = texelFetch(prev_guides_buffer, cand_p, 0);
-						if (g.w <= 0.0) {
-							continue;
-						}
-						float z_err = abs(expected_z - g.w) / max(expected_z, 0.05);
-						float n_dot = dot(world_n, g.xyz);
-						if (z_err <= 0.08 && n_dot >= 0.72) {
-							float err = z_err + (1.0 - n_dot) * 0.25 + (cand_p == base_p ? 0.0 : 0.01);
-							if (err < best_err) {
-								best_err = err;
-								best_p = cand_p;
-							}
+			// Pick the best matching integer reservoir in the 2x2 neighborhood (never interpolate reservoirs).
+			// Exact inverse of full_pixel = tp * 2 so odd internal resolutions (e.g. DLSS 0.67x) have zero drift.
+			vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
+			ivec2 base_p = ivec2(floor(fc + 0.5));
+			ivec2 best_p = ivec2(-1);
+			float best_err = 1e9;
+			for (int dy = 0; dy <= 1; dy++) {
+				for (int dx = 0; dx <= 1; dx++) {
+					ivec2 cand_p = clamp(ivec2(floor(fc)) + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+					vec4 g = texelFetch(prev_guides_buffer, cand_p, 0);
+					if (g.w <= 0.0) {
+						continue;
+					}
+					float z_err = abs(expected_z - g.w) / max(expected_z, 0.05);
+					if (is_moving) {
+						// Camera-attached viewmodels (e.g. FPS weapons) stay near constant view-space Z while moving in world space.
+						float z_err_view = abs(cur_lin_z - g.w) / max(cur_lin_z, 0.05);
+						z_err = min(z_err, z_err_view);
+					}
+					float n_dot = dot(world_n, g.xyz);
+					if (z_err <= max_z_err && n_dot >= min_n_dot) {
+						float err = z_err + (1.0 - n_dot) * 0.25 + (cand_p == base_p ? 0.0 : 0.01);
+						if (err < best_err) {
+							best_err = err;
+							best_p = cand_p;
 						}
 					}
 				}
+			}
 
-				if (best_p.x >= 0) {
-					uint prev_idx = uint(best_p.y) * uint(params.trace_size.x) + uint(best_p.x);
-					GIReservoir prev_r = res_prev.data[prev_idx];
-					// Cap temporal sample count so dynamic lights remain responsive while locking onto skylights.
-					prev_r.rad_m.w = min(prev_r.rad_m.w, 20.0);
-					if (prev_r.rad_m.w > 0.0 && prev_r.hit_norm_w.w > 0.0 && !isnan(prev_r.hit_norm_w.w) && !isinf(prev_r.hit_norm_w.w)) {
-						vec3 prev_dir;
-						float prev_cos;
-						float prev_p = eval_target_pdf(world_pos, world_n, prev_r, prev_dir, prev_cos);
-						if (prev_p > 0.0) {
-							float w_prev = prev_p * prev_r.hit_norm_w.w * prev_r.rad_m.w;
-							w_sum += w_prev;
-							m_sum += prev_r.rad_m.w;
-							if (rand01(rng) * w_sum <= w_prev) {
-								chosen = prev_r;
-								chosen_p = prev_p;
-							}
+			if (best_p.x >= 0) {
+				uint prev_idx = uint(best_p.y) * uint(params.trace_size.x) + uint(best_p.x);
+				GIReservoir prev_r = res_prev.data[prev_idx];
+				// Cap temporal sample count so dynamic lights remain responsive while locking onto skylights.
+				prev_r.rad_m.w = min(prev_r.rad_m.w, 20.0);
+				if (prev_r.rad_m.w > 0.0 && prev_r.hit_norm_w.w > 0.0 && !isnan(prev_r.hit_norm_w.w) && !isinf(prev_r.hit_norm_w.w)) {
+					vec3 prev_dir;
+					float prev_cos;
+					float prev_p = eval_target_pdf(world_pos, world_n, prev_r, prev_dir, prev_cos);
+					if (prev_p > 0.0) {
+						float w_prev = prev_p * prev_r.hit_norm_w.w * prev_r.rad_m.w;
+						w_sum += w_prev;
+						m_sum += prev_r.rad_m.w;
+						if (rand01(rng) * w_sum <= w_prev) {
+							chosen = prev_r;
+							chosen_p = prev_p;
 						}
 					}
 				}
@@ -400,7 +416,7 @@ void main() {
 	float chosen_p = 0.0;
 	vec3 chosen_dir = world_n;
 	float chosen_cos = 0.0;
-	bool borrowed = false;
+	vec3 ray_origin = compute_ray_origin(world_pos, world_n, length(view_pos));
 
 	// Pairwise MIS spatial reuse (4 rotated taps per pixel): eliminates corner/pillar darkening bias
 	// caused by asymmetric neighbor domains under constant 1/M weighting.
@@ -515,14 +531,15 @@ void main() {
 				float denom_i = n_m * p_n_at_q + center_m * p_i_at_x;
 				float m_i = (denom_i > 1e-8) ? ((n_m * p_n_at_q) / denom_i) : 0.0;
 				float w_cand = m_i * p_i_at_x * nr.hit_norm_w.w;
-				if (w_cand > 0.0) {
+				// Pre-merge visibility check: skip occluded neighbor candidates before merging so they never
+				// win selection and zero out the pixel into black blotches around pillars, corners, or moving objects.
+				if (w_cand > 0.0 && check_sample_visibility(ray_origin, nr)) {
 					w_sum += w_cand;
 					if (rand01(rng) * w_sum <= w_cand) {
 						chosen = nr;
 						chosen_p = cand_p;
 						chosen_dir = cand_dir;
 						chosen_cos = cand_cos;
-						borrowed = true;
 					}
 				}
 			}
@@ -541,19 +558,12 @@ void main() {
 			chosen_p = center_p;
 			chosen_dir = center_dir;
 			chosen_cos = center_cos;
-			borrowed = false;
 		}
 	}
 
 	float final_w = 0.0;
 	if (chosen_p > 1e-6 && w_sum > 0.0) {
 		final_w = clamp(w_sum / chosen_p, 0.0, 20.0);
-		if (borrowed) {
-			vec3 ray_origin = compute_ray_origin(world_pos, world_n, length(view_pos));
-			if (!check_sample_visibility(ray_origin, chosen)) {
-				final_w = 0.0;
-			}
-		}
 	}
 
 	vec3 gi_rgb = clamp_firefly(chosen.rad_m.rgb * chosen_cos * final_w);
@@ -573,13 +583,6 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #ifndef RT_GI_MAX_LIGHTS
 #define RT_GI_MAX_LIGHTS 16
 #endif
-
-#ifndef SHARC_CAPACITY
-#define SHARC_CAPACITY 65536u
-#endif
-#define SHARC_MASK (SHARC_CAPACITY - 1u)
-#define SHARC_MAX_PROBES 4u
-
 
 #define RT_GI_FLAG_HIT_SHADOWS (1u << 0)
 #define RT_GI_FLAG_USE_AMBIENT_LIGHT (1u << 1)
@@ -729,44 +732,10 @@ vec3 evaluate_sky_gi(vec3 world_dir) {
 
 // --- SHaRC World-Space Cascaded Spatial Hash Radiance Cache ---
 
-uint hash_u32(uint x) {
-	x ^= x >> 16u;
-	x *= 0x7feb352du;
-	x ^= x >> 15u;
-	x *= 0x846ca68bu;
-	x ^= x >> 16u;
-	return x;
-}
-
-uint sharc_quantize_normal(vec3 n) {
-	vec3 an = abs(n);
-	if (an.x >= an.y && an.x >= an.z) {
-		return (n.x >= 0.0) ? 0u : 1u;
-	} else if (an.y >= an.z) {
-		return (n.y >= 0.0) ? 2u : 3u;
-	} else {
-		return (n.z >= 0.0) ? 4u : 5u;
-	}
-}
-
 void sharc_compute_hash(vec3 world_pos, vec3 world_normal, out uint out_slot, out uint out_checksum) {
-	vec3 cam_pos = params.cam_transform[3].xyz;
-	float dist = length(world_pos - cam_pos);
-	float base_cell = max(params.sharc_cell_size, 0.05);
-	uint level = uint(clamp(floor(log2(max(dist / (base_cell * 12.0), 1.0))), 0.0, 6.0));
-	float voxel_size = base_cell * exp2(float(level));
-	ivec3 cell = ivec3(floor(world_pos / voxel_size));
+	uint level = sharc_compute_level(world_pos, params.cam_transform[3].xyz, params.sharc_cell_size);
 	uint nface = sharc_quantize_normal(world_normal);
-
-	uint hx = hash_u32(uint(cell.x) ^ (level * 0x9e3779b9u));
-	uint hy = hash_u32(uint(cell.y) ^ (nface * 0x85ebca6bu));
-	uint hz = hash_u32(uint(cell.z) ^ 0xc2b2ae35u);
-
-	uint h0 = hash_u32(hx ^ (hy * 0x27d4eb2du) ^ (hz * 0x165667b1u));
-	uint h1 = hash_u32((hx * 0x85ebca6bu) ^ hy ^ (hz * 0x9e3779b9u) ^ (level << 3u) ^ nface);
-
-	out_slot = h0 & SHARC_MASK;
-	out_checksum = h1 | 1u; // Guaranteed non-zero.
+	sharc_compute_level_hash(world_pos, nface, level, params.sharc_cell_size, out_slot, out_checksum);
 }
 
 bool sharc_query(vec3 world_pos, vec3 world_normal, out vec3 out_irrad) {

@@ -2073,7 +2073,24 @@ void fragment_shader(in SceneData scene_data) {
 			rt_gi = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
 #endif // USE_MULTIVIEW
 		}
+		vec3 env_ambient_before_gi = ambient_light;
 		ambient_light = mix(ambient_light, rt_gi.rgb, rt_gi.a);
+		// Provide local RTGI irradiance as fallback indirect specular where RT Reflections / ReflectionProbes do not cover:
+		// - Rough surfaces (roughness 0.45..0.80+) always blend smoothly to RTGI irradiance (matching diffuse hemisphere integral).
+		// - When RT Reflections are disabled, compare hemispherical RTGI against pre-GI hemispherical environment ambient
+		//   (rather than directional specular peak) so dark indoor rooms suppress sky leak without wiping out outdoor sun reflections.
+		bool has_rt_refl_for_inst = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS) &&
+				bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_RT_REFLECTIONS);
+		float rt_gi_spec_blend = smoothstep(0.45, 0.80, roughness);
+		if (!has_rt_refl_for_inst) {
+			float env_amb_lum = dot(max(env_ambient_before_gi, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+			if (env_amb_lum > 1e-4) {
+				float gi_lum = dot(max(rt_gi.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+				float indoor_occ = 1.0 - clamp(gi_lum / env_amb_lum, 0.0, 1.0);
+				rt_gi_spec_blend = max(rt_gi_spec_blend, indoor_occ);
+			}
+		}
+		indirect_specular_light = mix(indirect_specular_light, rt_gi.rgb, rt_gi.a * rt_gi_spec_blend);
 	}
 #endif // !USE_LIGHTMAP
 

@@ -49,7 +49,7 @@ void main() {
 
 			vec4 nc = texelFetch(resolved_color_tex, np, 0);
 			float spatial_w = 1.0 / (1.0 + float(dx * dx + dy * dy));
-			float depth_w = c_is_sky ? 1.0 : exp(-abs(c_scene_dist - n_scene_dist) / max(c_scene_dist * 0.08, 5.0));
+			float depth_w = c_is_sky ? 1.0 : exp(-abs(c_scene_dist - n_scene_dist) / max(c_scene_dist * 0.08, 0.5));
 			float trans_w = exp(-abs(nc.a - center.a) * 3.0);
 			float n_luma = dot(max(nc.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
 			float luma_w = exp(-abs(n_luma - c_luma) / (c_luma * 0.65 + 0.08));

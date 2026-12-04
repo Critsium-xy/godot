@@ -67,7 +67,7 @@ bool vc_depth_same_side(float ref_dist, bool ref_is_sky, float other_dist, float
 	if (ref_is_sky) {
 		return true;
 	}
-	float rel_d = abs(ref_dist - other_dist) / max(min(ref_dist, other_dist), 10.0);
+	float rel_d = abs(ref_dist - other_dist) / max(min(ref_dist, other_dist), 0.5);
 	return rel_d <= rel_thresh;
 }
 
@@ -204,9 +204,9 @@ void main() {
 	float inv_cnt = 1.0 / max(m_count, 1.0);
 	vec4 mean = m1 * inv_cnt;
 	vec4 sigma = sqrt(max(m2 * inv_cnt - mean * mean, vec4(0.0)));
-	const float GAMMA = 1.5;
-	vec4 box_min = max(mean - GAMMA * sigma, vec4(0.0));
-	vec4 box_max = min(mean + GAMMA * sigma, vec4(0.9999, 0.9999, 0.9999, 1.0));
+	float gamma = (vc.local_volume_quality.w > 0u) ? clamp(float(vc.local_volume_quality.w) * 0.001, 0.5, 3.0) : 1.5;
+	vec4 box_min = max(mean - gamma * sigma, vec4(0.0));
+	vec4 box_max = min(mean + gamma * sigma, vec4(0.9999, 0.9999, 0.9999, 1.0));
 
 	// Reproject world-space cloud anchor point using EXACT prev_view_proj (no double translation!).
 	vec2 uv = (vec2(px) + 0.5) / vec2(vc.render_size);

@@ -109,9 +109,9 @@ void main() {
 	vec3 cur_comp = rt_compress(cur.rgb);
 	float cur_lum = rt_luma(cur_comp);
 
-	// Mirror fast-path: exact mirror rays have zero Monte Carlo variance.
-	// Bypass temporal blending & spatial blur for razor-sharp zero-ghosting mirrors.
-	if (cur_roughness < 0.04) {
+	// Mirror fast-path: full-res exact mirror rays have zero Monte Carlo variance.
+	// In half-res mode, keep light temporal stabilization to prevent 2x2 normal-map shimmering.
+	if (cur_roughness < 0.02 && params.half_res == 0u) {
 		imageStore(output_history, pixel_pos, vec4(cur.rgb, 1.0));
 		imageStore(output_moments, pixel_pos, vec4(cur_lum, cur_lum * cur_lum, 0.0, 0.0));
 		imageStore(output_atrous_seed, pixel_pos, vec4(cur.rgb, 0.0));
@@ -147,11 +147,12 @@ void main() {
 			}
 			vec4 s_nr = texelFetch(normal_roughness_buffer, fp, 0);
 			float s_rough = decode_roughness(s_nr.w);
-			if (abs(cur_roughness - s_rough) > 0.15) {
+			if (abs(cur_roughness - s_rough) > 0.22) {
 				continue;
 			}
 			vec3 s_view_normal = decode_view_normal(s_nr.xyz);
-			if (dot(cur_view_normal, s_view_normal) < 0.85) {
+			float min_ndot = mix(0.85, 0.72, smoothstep(0.04, 0.35, cur_roughness));
+			if (dot(cur_view_normal, s_view_normal) < min_ndot) {
 				continue;
 			}
 			vec3 s_view_pos = reconstruct_view_pos((vec2(fp) + 0.5) * inv_full, s_depth);
@@ -294,12 +295,12 @@ void main() {
 	vec3 clamped_hist_comp = clamp(hist_comp, clamp_min, clamp_max);
 
 	float clamp_delta = length(hist_comp - clamped_hist_comp);
-	if (clamp_delta > 0.10) {
-		hist_len = min(hist_len, 3.0);
+	if (clamp_delta > 0.20) {
+		hist_len = min(hist_len, 6.0);
 	}
 
-	// Shorter max history on low-roughness glossy surfaces to keep moving highlights responsive.
-	float rough_cap = mix(8.0, params.max_history_weight, smoothstep(0.04, 0.35, cur_roughness));
+	// Adapt max history with roughness: smooth mirrors stay responsive while glossy/rough surfaces converge cleanly.
+	float rough_cap = mix(12.0, params.max_history_weight, smoothstep(0.02, 0.30, cur_roughness));
 	float accum_count = min(hist_len + 1.0, rough_cap);
 	float alpha_color = 1.0 / accum_count;
 	float alpha_moments = max(alpha_color, 0.14);
@@ -436,8 +437,8 @@ void main() {
 		return;
 	}
 
-	// Bypass spatial filter for sharp mirrors (zero blur). Output premultiplied RGB on final pass.
-	if (center_rough < 0.04) {
+	// Bypass spatial filter for true mirrors (zero blur). Output premultiplied RGB on final pass.
+	if (center_rough < 0.02) {
 		imageStore(output_refl, pixel_pos, vec4(is_final ? (center.rgb * coverage) : center.rgb, is_final ? coverage : 0.0));
 		return;
 	}
@@ -470,10 +471,10 @@ void main() {
 	vec3 center_comp = rt_compress(center.rgb);
 
 	float plane_eps = max(abs(center_pos.z) * 0.025, 0.012);
-	// Scale color stopping and normal tightness with roughness so normal-mapped rough/glossy walls denoise cleanly.
-	float rough_phi_scale = mix(0.6, 1.5, smoothstep(0.04, 0.5, center_rough));
-	float normal_pow = mix(48.0, 8.0, smoothstep(0.04, 0.5, center_rough));
-	float phi_c = pass_pc.phi_color * rough_phi_scale * sqrt(max(filtered_var, 0.0)) + 0.02;
+	// Scale color stopping and normal tightness with roughness so normal-mapped rough/glossy floors denoise cleanly.
+	float rough_phi_scale = mix(0.75, 1.6, smoothstep(0.02, 0.45, center_rough));
+	float normal_pow = mix(24.0, 6.0, smoothstep(0.02, 0.45, center_rough));
+	float phi_c = pass_pc.phi_color * rough_phi_scale * sqrt(max(filtered_var, 0.0)) + 0.025;
 
 	const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
 
@@ -514,7 +515,7 @@ void main() {
 			float plane_dist = abs(dot(sample_pos - center_pos, center_n));
 			float w_z = exp(-plane_dist / plane_eps);
 			float w_n = pow(max(dot(center_n, sample_n), 0.0), normal_pow);
-			float w_r = exp(-abs(center_rough - sample_rough) * 16.0);
+			float w_r = exp(-abs(center_rough - sample_rough) * 10.0);
 			float c_diff = length(center_comp - rt_compress(sample_c.rgb));
 			float w_c = exp(-c_diff / phi_c);
 

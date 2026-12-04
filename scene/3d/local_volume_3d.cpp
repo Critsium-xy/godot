@@ -301,6 +301,7 @@ LV_PROP_REF(Vector2, set_wind_direction, get_wind_direction, wind_direction)
 LV_PROP(float, set_wind_speed, get_wind_speed, wind_speed, MAX(p_val, 0.0f))
 LV_PROP(bool, set_cast_shadow, get_cast_shadow, cast_shadow, p_val)
 LV_PROP(bool, set_receive_shadow, get_receive_shadow, receive_shadow, p_val)
+LV_PROP(bool, set_receive_gi, get_receive_gi, receive_gi, p_val)
 LV_PROP(float, set_shadow_strength, get_shadow_strength, shadow_strength, CLAMP(p_val, 0.0f, 1.0f))
 LV_PROP(float, set_shadow_softness, get_shadow_softness, shadow_softness, CLAMP(p_val, 0.0f, 1.0f))
 
@@ -316,7 +317,7 @@ void LocalVolume3D::_validate_property(PropertyInfo &p_property) const {
 	}
 	if (params.blend_mode == BLEND_SUBTRACT) {
 		if (p_property.name == "albedo_color" || p_property.name == "absorption" || p_property.name == "anisotropy" ||
-				p_property.name == "receive_shadow" || p_property.name == "shadow_strength" || p_property.name == "shadow_softness" ||
+				p_property.name == "receive_shadow" || p_property.name == "receive_gi" || p_property.name == "shadow_strength" || p_property.name == "shadow_softness" ||
 				p_property.name.begins_with("emission_")) {
 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 		}
@@ -377,6 +378,8 @@ void LocalVolume3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_cast_shadow"), &LocalVolume3D::get_cast_shadow);
 	ClassDB::bind_method(D_METHOD("set_receive_shadow", "receive_shadow"), &LocalVolume3D::set_receive_shadow);
 	ClassDB::bind_method(D_METHOD("get_receive_shadow"), &LocalVolume3D::get_receive_shadow);
+	ClassDB::bind_method(D_METHOD("set_receive_gi", "receive_gi"), &LocalVolume3D::set_receive_gi);
+	ClassDB::bind_method(D_METHOD("get_receive_gi"), &LocalVolume3D::get_receive_gi);
 	ClassDB::bind_method(D_METHOD("set_shadow_strength", "shadow_strength"), &LocalVolume3D::set_shadow_strength);
 	ClassDB::bind_method(D_METHOD("get_shadow_strength"), &LocalVolume3D::get_shadow_strength);
 	ClassDB::bind_method(D_METHOD("set_shadow_softness", "shadow_softness"), &LocalVolume3D::set_shadow_softness);
@@ -407,6 +410,7 @@ void LocalVolume3D::_bind_methods() {
 	ADD_GROUP("Shadow", "");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "cast_shadow"), "set_cast_shadow", "get_cast_shadow");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "receive_shadow"), "set_receive_shadow", "get_receive_shadow");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "receive_gi"), "set_receive_gi", "get_receive_gi");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_strength", "get_shadow_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shadow_softness", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_shadow_softness", "get_shadow_softness");
 

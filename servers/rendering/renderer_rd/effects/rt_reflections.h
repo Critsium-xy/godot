@@ -95,6 +95,13 @@ public:
 		float max_roughness_lod = 7.0f;
 		float ibl_exposure_normalization = 1.0f;
 		float emissive_exposure_normalization = 1.0f;
+
+		// Optional SHaRC world-space irradiance cache from RTGI for indirect lighting on reflected hits.
+		bool use_rt_gi_sharc = false;
+		RID sharc_keys_buffer;
+		RID sharc_resolved_buffer;
+		float sharc_cell_size = 0.35f;
+		float rt_gi_energy = 1.0f;
 	};
 
 	struct Settings {
@@ -146,8 +153,8 @@ private:
 		uint32_t frame_index = 0;
 		uint32_t flags = 0;
 		uint32_t light_count = 0;
-		uint32_t pad0 = 0;
-		uint32_t pad1 = 0;
+		float sharc_cell_size = 0.35f;
+		float rt_gi_energy = 1.0f;
 		LightGPU lights[MAX_REFLECTION_LIGHTS];
 	};
 	static_assert(sizeof(TraceUBO) == 1312);
@@ -224,6 +231,7 @@ private:
 	RID guide_ubo;
 	RID atrous_ubo;
 	RID upsample_ubo;
+	RID dummy_sharc_buffer;
 
 	bool initialized = false;
 

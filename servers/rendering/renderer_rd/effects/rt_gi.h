@@ -262,7 +262,7 @@ private:
 		uint32_t frame_index = 0;
 		uint32_t history_valid = 0;
 		uint32_t half_res = 1;
-		uint32_t pad0 = 0;
+		uint32_t has_velocity = 0;
 		uint32_t pad1 = 0;
 	};
 	static_assert(sizeof(ReSTIRUBO) == 304);
@@ -277,9 +277,13 @@ private:
 		uint32_t history_valid = 0;
 		float max_history_weight = 24.0f;
 		uint32_t half_res = 1;
-		uint32_t pad0 = 0;
+		uint32_t flags = 0; // bit 0: has_velocity, bit 1: has_sharc
+		float sharc_cell_size = 0.35f;
+		float pad1 = 0.0f;
+		float pad2 = 0.0f;
+		float pad3 = 0.0f;
 	};
-	static_assert(sizeof(TemporalUBO) == 288);
+	static_assert(sizeof(TemporalUBO) == 304);
 
 	struct GuideUBO {
 		float inv_projection[16] = {};
@@ -314,7 +318,7 @@ private:
 		uint32_t history_valid = 0;
 		uint32_t half_res = 1;
 		float blend_factor = 0.14f;
-		uint32_t pad0 = 0;
+		uint32_t has_velocity = 0;
 	};
 	static_assert(sizeof(StabilizeUBO) == 288);
 

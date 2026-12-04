@@ -10,8 +10,16 @@
 #endif
 
 #include "../area_lights_inc.glsl"
+#include "../effects/rt_common_inc.glsl"
 #include "../light_data_inc.glsl"
 #include "volumetric_cloud_inc.glsl"
+
+#define VC_GI_FLAG_ENV_AMBIENT (1u << 0)
+#define VC_GI_FLAG_ENV_SKY_CUBEMAP (1u << 1)
+#define VC_GI_FLAG_VOXEL_GI (1u << 2)
+#define VC_GI_FLAG_HDDAGI (1u << 3)
+#define VC_GI_FLAG_RT_GI (1u << 4)
+#define VC_GI_FLAG_RT_SHADOWS (1u << 6)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -53,6 +61,202 @@ area_lights;
 layout(set = 0, binding = 21) uniform texture2D area_light_atlas;
 layout(set = 0, binding = 22) uniform sampler area_light_sampler;
 
+// Unified GI & Environment IBL bindings (23..30).
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 0, binding = 23) uniform texture2DArray env_radiance_octmap;
+#else
+layout(set = 0, binding = 23) uniform texture2D env_radiance_octmap;
+#endif
+
+#define VC_MAX_VOXEL_GI_INSTANCES 8
+struct VCVoxelGIData {
+	mat4 xform;
+	vec3 bounds;
+	float dynamic_range;
+	float bias;
+	float normal_bias;
+	bool blend_ambient;
+	uint mipmaps;
+	vec3 octree_size;
+	float exposure_normalization;
+};
+layout(set = 0, binding = 24, std140) uniform VCVoxelGIs {
+	VCVoxelGIData data[VC_MAX_VOXEL_GI_INSTANCES];
+}
+vc_voxel_gi_instances;
+layout(set = 0, binding = 25) uniform texture3D vc_voxel_gi_textures[VC_MAX_VOXEL_GI_INSTANCES];
+
+#define VC_HDDAGI_MAX_CASCADES 8
+#define VC_HDDAGI_PROBE_CELLS 8
+struct VCHDDAGIProbeCascadeData {
+	vec3 position;
+	float to_probe;
+	ivec3 region_world_offset;
+	float to_cell;
+	vec3 blend_position;
+	float exposure_normalization;
+	uvec4 pad2;
+};
+layout(set = 0, binding = 26, std140) uniform VCHDDAGI {
+	ivec3 grid_size;
+	int max_cascades;
+	float normal_bias;
+	float energy;
+	float y_mult;
+	float reflection_bias;
+	ivec3 probe_axis_size;
+	uint pad;
+	uvec4 pad3;
+	VCHDDAGIProbeCascadeData cascades[VC_HDDAGI_MAX_CASCADES];
+}
+vc_hddagi;
+layout(set = 0, binding = 27) uniform texture2DArray vc_hddagi_ambient_texture;
+layout(set = 0, binding = 28) uniform texture3D vc_hddagi_occlusion[2];
+
+layout(set = 0, binding = 29) uniform sampler3D vol_gi_atlas_3d;
+
+vec3 vc_sample_vol_gi_atlas(int slot, vec3 lp, vec3 half_size) {
+	vec3 uvw = clamp(lp / max(half_size * 2.0, vec3(0.01)) + 0.5, vec3(0.0), vec3(1.0));
+	float z_local = clamp(uvw.z, 0.5 / 12.0, 11.5 / 12.0);
+	vec3 atlas_uvw = vec3(uvw.x, uvw.y, (float(slot) + z_local) / 32.0);
+	return textureLod(vol_gi_atlas_3d, atlas_uvw, 0.0).rgb;
+}
+
+vec3 vc_sample_env_radiance_octmap(vec3 world_dir, float roughness_val) {
+	vec3 sky_dir = normalize((vc.env_sky_inv_orientation * vec4(world_dir, 0.0)).xyz);
+	vec2 oct_uv = rt_dir_to_oct_uv(sky_dir, vc.env_sky_params.x);
+	float max_lod = vc.env_sky_params.y;
+	float lod = clamp(sqrt(clamp(roughness_val, 0.0, 1.0)) * max_lod, 0.0, max_lod);
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+	float layer_lo = floor(lod);
+	float layer_hi = min(layer_lo + 1.0, max_lod);
+	float frac = lod - layer_lo;
+	vec3 a = textureLod(sampler2DArray(env_radiance_octmap, area_light_sampler), vec3(oct_uv, layer_lo), 0.0).rgb;
+	vec3 b = textureLod(sampler2DArray(env_radiance_octmap, area_light_sampler), vec3(oct_uv, layer_hi), 0.0).rgb;
+	return mix(a, b, frac);
+#else
+	return textureLod(sampler2D(env_radiance_octmap, area_light_sampler), oct_uv, lod).rgb;
+#endif
+}
+
+vec3 vc_eval_env_ambient_fallback(vec3 rd) {
+	if (!bool(vc.gi_flags & VC_GI_FLAG_ENV_AMBIENT)) {
+		return vec3(0.0);
+	}
+	vec3 amb = vc.env_ambient_color_energy.rgb;
+	if (bool(vc.gi_flags & VC_GI_FLAG_ENV_SKY_CUBEMAP)) {
+		vec3 s_up = vc_sample_env_radiance_octmap(vec3(0.0, 1.0, 0.0), 0.95);
+		vec3 s_hor = vc_sample_env_radiance_octmap(normalize(vec3(rd.x, 0.15, rd.z)), 0.95);
+		vec3 s_dn = vc_sample_env_radiance_octmap(vec3(0.0, -1.0, 0.0), 0.95);
+		vec3 sky_rad = (s_up * 0.50 + s_hor * 0.35 + s_dn * 0.15) * vc.env_sky_params.z * vc.env_ambient_color_energy.a;
+		amb = mix(amb, sky_rad, vc.env_sky_params.w);
+	}
+	return max(amb, vec3(0.0));
+}
+
+vec4 vc_sample_voxel_gi_tex(uint idx, vec3 uvw, float lod) {
+	switch (idx) {
+		case 0u: return textureLod(sampler3D(vc_voxel_gi_textures[0], area_light_sampler), uvw, lod);
+		case 1u: return textureLod(sampler3D(vc_voxel_gi_textures[1], area_light_sampler), uvw, lod);
+		case 2u: return textureLod(sampler3D(vc_voxel_gi_textures[2], area_light_sampler), uvw, lod);
+		case 3u: return textureLod(sampler3D(vc_voxel_gi_textures[3], area_light_sampler), uvw, lod);
+		case 4u: return textureLod(sampler3D(vc_voxel_gi_textures[4], area_light_sampler), uvw, lod);
+		case 5u: return textureLod(sampler3D(vc_voxel_gi_textures[5], area_light_sampler), uvw, lod);
+		case 6u: return textureLod(sampler3D(vc_voxel_gi_textures[6], area_light_sampler), uvw, lod);
+		default: return textureLod(sampler3D(vc_voxel_gi_textures[7], area_light_sampler), uvw, lod);
+	}
+}
+
+vec3 vc_sample_voxel_gi(vec3 cam_rel_pos, out float out_occ, out bool out_suppress_ambient) {
+	out_occ = 0.0;
+	out_suppress_ambient = false;
+	vec3 total_vgi = vec3(0.0);
+	uint vcount = min(vc.voxel_gi_count, uint(VC_MAX_VOXEL_GI_INSTANCES));
+	for (uint i = 0u; i < vcount; ++i) {
+		vec3 p = (vc_voxel_gi_instances.data[i].xform * vec4(cam_rel_pos, 1.0)).xyz;
+		if (all(greaterThanEqual(p, vec3(0.0))) && all(lessThan(p, vc_voxel_gi_instances.data[i].bounds))) {
+			p /= max(vc_voxel_gi_instances.data[i].octree_size, vec3(1.0));
+			vec4 light = vec4(0.0);
+			uint mips = min(vc_voxel_gi_instances.data[i].mipmaps, 8u);
+			for (uint j = 0u; j < mips; ++j) {
+				vec4 slight = vc_sample_voxel_gi_tex(i, p, float(j));
+				light += (1.0 - light.a) * slight;
+			}
+			total_vgi += light.rgb * vc_voxel_gi_instances.data[i].dynamic_range * vc_voxel_gi_instances.data[i].exposure_normalization;
+			out_occ = max(out_occ, clamp(light.a, 0.0, 1.0));
+			if (!vc_voxel_gi_instances.data[i].blend_ambient) {
+				out_suppress_ambient = true;
+			}
+		}
+	}
+	return total_vgi;
+}
+
+ivec3 vc_hddagi_modi(ivec3 value, ivec3 p_y) {
+	return mix(value % p_y, p_y - ((abs(value) - ivec3(1)) % p_y) - 1, lessThan(sign(value), ivec3(0)));
+}
+
+ivec2 vc_hddagi_probe_to_tex(ivec3 local_probe, int p_cascade) {
+	ivec3 cell = vc_hddagi_modi(vc_hddagi.cascades[p_cascade].region_world_offset + local_probe, vc_hddagi.probe_axis_size);
+	return cell.xy + ivec2(0, cell.z * int(vc_hddagi.probe_axis_size.y));
+}
+
+vec3 vc_sample_hddagi(vec3 cam_rel_pos, out bool out_hit_cascade) {
+	out_hit_cascade = false;
+	int max_c = min(vc_hddagi.max_cascades, VC_HDDAGI_MAX_CASCADES);
+	if (max_c <= 0) {
+		return vec3(0.0);
+	}
+	vec3 hpos = vec3(cam_rel_pos.x, cam_rel_pos.y * vc_hddagi.y_mult, cam_rel_pos.z);
+	int cascade = VC_HDDAGI_MAX_CASCADES;
+	vec3 cascade_pos = vec3(0.0);
+	for (int i = 0; i < max_c; ++i) {
+		cascade_pos = (hpos - vc_hddagi.cascades[i].position) * vc_hddagi.cascades[i].to_cell;
+		if (any(lessThan(cascade_pos, vec3(0.0))) || any(greaterThanEqual(cascade_pos, vec3(vc_hddagi.grid_size)))) {
+			continue;
+		}
+		cascade = i;
+		break;
+	}
+	if (cascade >= VC_HDDAGI_MAX_CASCADES) {
+		return vec3(0.0);
+	}
+	out_hit_cascade = true;
+
+	ivec3 occ_pos = ivec3(cascade_pos);
+	vec3 pos_fract = cascade_pos - vec3(occ_pos);
+	occ_pos = (occ_pos + vc_hddagi.cascades[cascade].region_world_offset * VC_HDDAGI_PROBE_CELLS) & (vc_hddagi.grid_size - ivec3(1));
+	occ_pos.y += (vc_hddagi.grid_size.y + 2) * cascade;
+	occ_pos += ivec3(1);
+	ivec3 occ_total_size = vc_hddagi.grid_size + ivec3(2);
+	occ_total_size.y *= max_c;
+	vec3 occ_posf = (vec3(occ_pos) + pos_fract) / vec3(occ_total_size);
+
+	vec4 occ_0 = textureLod(sampler3D(vc_hddagi_occlusion[0], area_light_sampler), occ_posf.yxz, 0.0);
+	vec4 occ_1 = textureLod(sampler3D(vc_hddagi_occlusion[1], area_light_sampler), occ_posf.yxz, 0.0);
+	float occ_weights[8] = float[](occ_0.x, occ_0.y, occ_0.z, occ_0.w, occ_1.x, occ_1.y, occ_1.z, occ_1.w);
+
+	ivec3 base_probe = ivec3(cascade_pos) / VC_HDDAGI_PROBE_CELLS;
+	vec4 ambient_accum = vec4(0.0);
+	for (int i = 0; i < 8; ++i) {
+		ivec3 probe = base_probe + ((ivec3(i) >> ivec3(0, 1, 2)) & ivec3(1, 1, 1));
+		vec3 probe_pos = vec3(probe * VC_HDDAGI_PROBE_CELLS);
+		vec3 probe_to_pos = cascade_pos - probe_pos;
+		ivec3 probe_occ = (vc_hddagi.cascades[cascade].region_world_offset + probe) & ivec3(1);
+		uint weight_index = uint(probe_occ.x) | (uint(probe_occ.y) << 1u) | (uint(probe_occ.z) << 2u);
+		vec3 trilinear = clamp(vec3(1.0) - abs(probe_to_pos / float(VC_HDDAGI_PROBE_CELLS)), vec3(0.0), vec3(1.0));
+		float weight = max(0.01, occ_weights[weight_index]) * trilinear.x * trilinear.y * trilinear.z;
+		ivec2 tex_pos = vc_hddagi_probe_to_tex(probe, cascade);
+		vec3 probe_light = texelFetch(sampler2DArray(vc_hddagi_ambient_texture, area_light_sampler), ivec3(tex_pos, cascade), 0).rgb;
+		ambient_accum.rgb += probe_light * weight;
+		ambient_accum.a += weight;
+	}
+	if (ambient_accum.a > 1e-5) {
+		ambient_accum.rgb /= ambient_accum.a;
+	}
+	return ambient_accum.rgb * vc_hddagi.cascades[cascade].exposure_normalization * vc_hddagi.energy;
+}
+
 vec4 vc_sample_custom_ad(int slot, vec3 uvw) {
 	switch (slot) {
 		case 0: return textureLod(custom_vol_albedo_density[0], uvw, 0.0);
@@ -86,6 +290,10 @@ struct VolSample {
 	float absorption;
 	float anisotropy;
 	float receive_shadow;
+	float receive_gi;
+	vec3 rt_gi;
+	bool has_rt_gi;
+	float light_step_base;
 };
 
 VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
@@ -97,6 +305,11 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 	float abs_sum = 0.0;
 	float aniso_sum = 0.0;
 	float recv_shadow_sum = 0.0;
+	float recv_gi_sum = 0.0;
+	float light_step_sum = 0.0;
+	vec3 rt_gi_sum = vec3(0.0);
+	float rt_gi_w_sum = 0.0;
+	bool sample_rt_gi_atlas = high_detail && bool(vc.gi_flags & VC_GI_FLAG_RT_GI);
 
 	for (int i = 0; i < count; ++i) {
 		CloudVolumeGPU v = cloud_volumes.data[i];
@@ -137,6 +350,14 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 			abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
 			aniso_sum += v.shadow_optical.z * contrib;
 			recv_shadow_sum += v.custom_params.y * contrib;
+			recv_gi_sum += v.custom_params.z * contrib;
+			light_step_sum += clamp(length(half_size) * 0.08, 0.12, 25.0) * contrib;
+			if (sample_rt_gi_atlas && v.custom_params.w >= 0.0) {
+				int gi_slot = int(round(v.custom_params.w));
+				float gw = contrib * v.custom_params.z;
+				rt_gi_sum += vc_sample_vol_gi_atlas(gi_slot, lp, half_size) * gw;
+				rt_gi_w_sum += gw;
+			}
 			if (high_detail) {
 				vec3 em = vc_sample_custom_em(mat_slot, uvw);
 				emit_sum += em * contrib;
@@ -180,6 +401,14 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		abs_sum += max(v.shadow_optical.y, 0.05) * contrib;
 		aniso_sum += v.shadow_optical.z * contrib;
 		recv_shadow_sum += v.custom_params.y * contrib;
+		recv_gi_sum += v.custom_params.z * contrib;
+		light_step_sum += clamp(length(half_size) * 0.08, 0.12, 25.0) * contrib;
+		if (sample_rt_gi_atlas && v.custom_params.w >= 0.0) {
+			int gi_slot = int(round(v.custom_params.w));
+			float gw = contrib * v.custom_params.z;
+			rt_gi_sum += vc_sample_vol_gi_atlas(gi_slot, lp, half_size) * gw;
+			rt_gi_w_sum += gw;
+		}
 
 		if (high_detail && v.emission_rgb_energy.w > 0.001) {
 			float e_thresh = v.shadow_optical.w;
@@ -197,12 +426,20 @@ VolSample vc_sample_cloud_volumes(vec3 world_pos, bool high_detail) {
 		res.anisotropy = aniso_sum * inv_add;
 		res.emission = emit_sum * (res.density * inv_add);
 		res.receive_shadow = recv_shadow_sum * inv_add;
+		res.receive_gi = recv_gi_sum * inv_add;
+		res.has_rt_gi = (rt_gi_w_sum > 1e-5);
+		res.rt_gi = res.has_rt_gi ? (rt_gi_sum / rt_gi_w_sum) : vec3(0.0);
+		res.light_step_base = light_step_sum * inv_add;
 	} else {
 		res.tint = vec3(1.0);
 		res.absorption = 1.0;
 		res.anisotropy = 0.6;
 		res.emission = vec3(0.0);
 		res.receive_shadow = 1.0;
+		res.receive_gi = 1.0;
+		res.has_rt_gi = false;
+		res.rt_gi = vec3(0.0);
+		res.light_step_base = 0.25;
 	}
 	return res;
 }
@@ -323,7 +560,7 @@ vec3 vc_eval_dir_geo_shadow(vec3 pos, vec3 view_pos, vec3 light_dir, int dl_idx,
 	}
 	vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
-	if (directional_lights.data[dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
+	if (bool(vc.gi_flags & VC_GI_FLAG_RT_SHADOWS) && directional_lights.data[dl_idx].rt_shadow_index != 0xFFFFFFFFu) {
 		bool rt_allow_colored = bool(vc.rt_shadow_flags & 1u);
 		uint rt_max_bounces = max((vc.rt_shadow_flags >> 8u) & 0xFFu, 1u);
 		float dl_op = vc_get_dir_shadow_opacity(directional_lights.data[dl_idx].shadow_opacity, directional_lights.data[dl_idx].rt_shadow_index);
@@ -337,13 +574,51 @@ vec3 vc_eval_dir_geo_shadow(vec3 pos, vec3 view_pos, vec3 light_dir, int dl_idx,
 	return mix(vec3(1.0), s_vis, recv_shadow);
 }
 
-// Shared local light self-shadowing + phase + optional HWRT shadow helper for Omni / Spot / Area lights.
-vec3 vc_eval_local_light_scatter(vec3 pos, vec3 rd, vec3 to_l_world, vec3 l_dir_world, float d_raw, float att, vec3 light_color, float anisotropy, vec3 geo_shadow) {
-	float mid_d = vc_sample_cloud_volumes_density_only(pos + to_l_world * 0.45);
-	float p_od = mid_d * d_raw * 0.63;
-	float p_trans = exp(-p_od) * 0.6 + exp(-p_od * 0.35) * 0.4;
-	float p_phase = mix(VC_INV_4PI, vc_hg_phase(dot(rd, l_dir_world), anisotropy), 0.65);
-	return max(light_color, vec3(0.0)) * geo_shadow * (att * p_trans * p_phase * 4.0 * VC_PI);
+// Shared local light self-shadowing + multi-scattering + powder + optional HWRT shadow helper for Omni / Spot / Area lights.
+vec3 vc_eval_local_light_scatter(vec3 pos, vec3 rd, vec3 l_dir_world, float d_raw, float light_ds_base, float att, vec3 light_color, float anisotropy, vec3 geo_shadow) {
+	vec3 eff_light = max(light_color, vec3(0.0)) * geo_shadow * att;
+	float eff_luma = max(eff_light.r, max(eff_light.g, eff_light.b));
+	if (eff_luma < 1e-4) {
+		return vec3(0.0);
+	}
+
+	float p_od = 0.0;
+	int local_shadow_steps = clamp(int(vc.local_volume_quality.z), 0, 6);
+	if (local_shadow_steps >= 2 && eff_luma > 0.02) {
+		// Near-to-far self-shadowing march toward the light (clamped to d_raw so lights outside
+		// the volume still capture local smoke billow occlusion instead of sampling empty air).
+		float t_start = 0.0;
+		float step_scale = 3.0 / float(local_shadow_steps);
+		float step_grow = mix(1.85, 1.38, clamp((float(local_shadow_steps) - 3.0) / 3.0, 0.0, 1.0));
+		float lstep = min(light_ds_base * step_scale, d_raw * 0.25);
+		for (int l = 0; l < local_shadow_steps; ++l) {
+			float t_end = min(t_start + lstep, d_raw);
+			float seg = t_end - t_start;
+			if (seg <= 1e-4) {
+				break;
+			}
+			float t_mid = (t_start + t_end) * 0.5;
+			p_od += vc_sample_cloud_volumes_density_only(pos + l_dir_world * t_mid) * seg;
+			t_start = t_end;
+			lstep *= step_grow;
+		}
+		p_od *= 1.15;
+	} else if (local_shadow_steps >= 1) {
+		// Single near-volume tap (when configured to 1 step or low-contribution distant light).
+		float tap_d = min(light_ds_base * 1.5, d_raw * 0.45);
+		p_od = vc_sample_cloud_volumes_density_only(pos + l_dir_world * tap_d) * min(light_ds_base * 3.0, d_raw * 0.63) * 1.15;
+	}
+
+	float cos_t = dot(rd, l_dir_world);
+	float phase0 = mix(vc_hg_phase(cos_t, anisotropy), vc_hg_phase(cos_t, -0.25), 0.22);
+	float phase1 = mix(vc_hg_phase(cos_t * 0.65, anisotropy), VC_INV_4PI, 0.35);
+	float ms = exp(-p_od) * phase0 * 0.62 + exp(-p_od * 0.45) * phase1 * 0.26 + exp(-p_od * 0.20) * VC_INV_4PI * 0.12;
+	float powder_mix = 1.0;
+	if (local_shadow_steps > 0) {
+		float powder = 1.0 - exp(-p_od * 2.2);
+		powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_t * 0.5 + 0.5, 0.0, 1.0)), 0.40);
+	}
+	return eff_light * (ms * powder_mix * 4.0 * VC_PI);
 }
 
 float vc_sample_dual_paraboloid_shadow(vec3 view_pos, mat4 shadow_mat, vec4 uv_rect, vec2 flip_offset, bool use_flip, float shadow_bias, float inv_range, float shadow_opacity) {
@@ -415,17 +690,11 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		}
 	}
 
-	float total_len = 0.0;
-	for (int i = 0; i < merged_count; ++i) {
-		total_len += spans[i].y - spans[i].x;
-	}
-	if (total_len <= 0.01) {
-		return vec4(0.0, 0.0, 0.0, 1.0);
-	}
-
-	int total_steps = clamp(int(ceil(total_len * 0.45)), 16, 32);
-	float ds = total_len / float(total_steps);
-	float light_ds_base = clamp(total_len * 0.055, 0.5, 25.0);
+	int max_lv_steps = clamp(int(vc.local_volume_quality.x), 8, 128);
+	int min_lv_steps = clamp(max_lv_steps / 2, 8, 32);
+	float step_density = 0.45 * (float(max_lv_steps) / 32.0);
+	int sun_shadow_steps = clamp(int(vc.local_volume_quality.y), 0, 8);
+	int total_budget = max_lv_steps * 2;
 
 	// Independent LocalVolume3D optical defaults (decoupled from sky VolumetricCloud parameters).
 	const float LV_BACK_ANISO = -0.25;
@@ -452,12 +721,11 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float sec_cos = has_sec_light ? dot(rd, sec_dir) : 0.0;
 	float sec_phase = has_sec_light ? mix(vc_hg_phase(sec_cos, 0.55), vc_hg_phase(sec_cos, LV_BACK_ANISO), 0.28) : 0.0;
 
-	vec3 sky_amb = vc.ambient_color;
-	if (vc.sky_lut_active > 0.5) {
-		vec3 sky_up = vc_sample_sky_lut(sky_lut, vec3(0.0, 1.0, 0.0));
-		vec3 sky_hor = vc_sample_sky_lut(sky_lut, normalize(vec3(rd.x, 0.15, rd.z)));
-		sky_amb = mix(sky_amb, (sky_up * 0.55 + sky_hor * 0.45) * 0.9, vc.ambient_sky_affect);
-	}
+	vec3 base_env_amb = vc_eval_env_ambient_fallback(rd);
+	bool use_rt_gi = bool(vc.gi_flags & VC_GI_FLAG_RT_GI);
+	bool use_hddagi = !use_rt_gi && bool(vc.gi_flags & VC_GI_FLAG_HDDAGI);
+	bool use_voxel_gi = !use_rt_gi && bool(vc.gi_flags & VC_GI_FLAG_VOXEL_GI) && vc.voxel_gi_count > 0u;
+	float gi_inject = vc.gi_params.x;
 
 	float cos_theta = dot(rd, sun_dir);
 	float silver_peak = pow(clamp(cos_theta, 0.0, 1.0), 8.0) * LV_SILVER_STR * 0.65;
@@ -488,43 +756,58 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 	float transmittance = 1.0;
 	float dist_sum = 0.0;
 	float weight_sum = 0.0;
+	int steps_used = 0;
 
-	for (int s = 0; s < total_steps; ++s) {
-		if (transmittance < 0.015) {
+	// March each disjoint volume span independently so background volumes never alter foreground ds or self-shadowing,
+	// and opaque foreground volumes early-out before ever touching background spans.
+	for (int span_idx = 0; span_idx < merged_count; ++span_idx) {
+		if (transmittance < 0.015 || steps_used >= total_budget) {
 			break;
 		}
-		float u_dist = (float(s) + jitter) * ds;
-		float t = spans[merged_count - 1].y;
-		float rem = u_dist;
-		for (int si = 0; si < merged_count; ++si) {
-			float slen = spans[si].y - spans[si].x;
-			if (rem <= slen || si == merged_count - 1) {
-				t = spans[si].x + min(rem, slen);
-				break;
-			}
-			rem -= slen;
-		}
-		vec3 pos = ro + rd * t;
-		VolSample vs = vc_sample_cloud_volumes(pos, true);
-		float dens = vs.density;
-		if (dens <= 1e-4) {
+		float span_t0 = spans[span_idx].x;
+		float span_len = spans[span_idx].y - span_t0;
+		if (span_len <= 0.01) {
 			continue;
 		}
+		int span_steps = clamp(int(ceil(span_len * step_density)), min_lv_steps, max_lv_steps);
+		span_steps = min(span_steps, total_budget - steps_used);
+		if (span_steps <= 0) {
+			break;
+		}
+		float ds = span_len / float(span_steps);
+
+		for (int s = 0; s < span_steps; ++s) {
+			if (transmittance < 0.015) {
+				break;
+			}
+			steps_used++;
+			float t = span_t0 + (float(s) + jitter) * ds;
+			vec3 pos = ro + rd * t;
+			VolSample vs = vc_sample_cloud_volumes(pos, true);
+			float dens = vs.density;
+			if (dens <= 1e-4) {
+				continue;
+			}
+			float light_ds_base = vs.light_step_base;
 
 		// Per-volume absorption (scaled by 1.15 baseline to preserve default optical thickness independently of sky clouds).
 		float local_abs = vs.absorption * 1.15;
 		float local_phase = mix(vc_hg_phase(cos_theta, vs.anisotropy), vc_hg_phase(cos_theta, LV_BACK_ANISO), 0.25);
 
 		float od_light = 0.0;
-		float lt = light_ds_base * 0.5;
-		float lstep = light_ds_base;
-		for (int l = 0; l < 4; ++l) {
-			float ld = vc_sample_cloud_volumes_density_only(pos + sun_dir * lt);
-			od_light += ld * lstep;
-			lt += lstep;
-			lstep *= 1.65;
+		if (sun_shadow_steps > 0) {
+			float sun_step_scale = (sun_shadow_steps > 4) ? (4.0 / float(sun_shadow_steps)) : 1.0;
+			float sun_step_grow = (sun_shadow_steps > 4) ? 1.38 : 1.65;
+			float lstep = light_ds_base * sun_step_scale;
+			float lt = lstep * 0.5;
+			for (int l = 0; l < sun_shadow_steps; ++l) {
+				float ld = vc_sample_cloud_volumes_density_only(pos + sun_dir * lt);
+				od_light += ld * lstep;
+				lt += lstep;
+				lstep *= sun_step_grow;
+			}
+			od_light *= 1.15;
 		}
-		od_light *= 1.15;
 
 		float ms_scatter = 0.0;
 		float a_att = 1.0;
@@ -539,8 +822,11 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 			b_att *= 0.48;
 			c_att *= 0.65;
 		}
-		float powder = 1.0 - exp(-od_light * 2.0);
-		float powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), LV_POWDER_STR);
+		float powder_mix = 1.0;
+		if (sun_shadow_steps > 0) {
+			float powder = 1.0 - exp(-od_light * 2.0);
+			powder_mix = mix(1.0, mix(powder, 1.0, clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0)), LV_POWDER_STR);
+		}
 
 		vec3 view_pos = (vc.inv_cam_transform * vec4(pos, 1.0)).xyz;
 		bool can_recv_shadow = vs.receive_shadow > 0.001 && bool(vc.local_light_counts.w & 2u);
@@ -574,7 +860,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 						if (l_op > 0.001) {
 							vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
-							if (omni_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+							if (bool(vc.gi_flags & VC_GI_FLAG_RT_SHADOWS) && omni_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, l_dir_w, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
 							} else
@@ -585,7 +871,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 						}
 					}
-					direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d, att, omni_lights.data[lidx].color, vs.anisotropy, l_shadow);
+					direct_lit += vc_eval_local_light_scatter(pos, rd, l_dir_w, d, light_ds_base, att, omni_lights.data[lidx].color, vs.anisotropy, l_shadow);
 				}
 			}
 		}
@@ -612,7 +898,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 						if (l_op > 0.001) {
 							vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
-							if (spot_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+							if (bool(vc.gi_flags & VC_GI_FLAG_RT_SHADOWS) && spot_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
 								vec3 rt_vis = (d > 0.007) ? vc_trace_rt_shadow(pos, l_dir_w, d - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 								s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
 							} else
@@ -633,7 +919,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 						}
 					}
-					direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d, att, spot_lights.data[lidx].color, vs.anisotropy, l_shadow);
+					direct_lit += vc_eval_local_light_scatter(pos, rd, l_dir_w, d, light_ds_base, att, spot_lights.data[lidx].color, vs.anisotropy, l_shadow);
 				}
 			}
 		}
@@ -683,7 +969,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 							if (l_op > 0.001) {
 								vec3 s_vis = vec3(1.0);
 #ifdef ENABLE_RT_SHADOWS
-								if (area_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
+								if (bool(vc.gi_flags & VC_GI_FLAG_RT_SHADOWS) && area_lights.data[lidx].rt_shadow_index != 0xFFFFFFFFu) {
 									vec3 rt_vis = (d_raw > 0.007) ? vc_trace_rt_shadow(pos, to_l_world / d_raw, d_raw - 0.005, rt_allow_colored, rt_max_bounces) : vec3(1.0);
 									s_vis = mix(vec3(1.0 - l_op), vec3(1.0), rt_vis);
 								} else
@@ -694,7 +980,7 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 								l_shadow = mix(vec3(1.0), s_vis, vs.receive_shadow);
 							}
 						}
-						direct_lit += vc_eval_local_light_scatter(pos, rd, to_l_world, l_dir_w, d_raw, att, area_lights.data[lidx].color * tex_col, vs.anisotropy, l_shadow);
+						direct_lit += vc_eval_local_light_scatter(pos, rd, l_dir_w, d_raw, light_ds_base, att, area_lights.data[lidx].color * tex_col, vs.anisotropy, l_shadow);
 					}
 				}
 			}
@@ -703,14 +989,43 @@ vec4 vc_march_cloud_volumes(vec3 ro, vec3 rd, float scene_dist, float jitter, ou
 		float sun_shadow_luma = max(sun_geo_shadow.r, max(sun_geo_shadow.g, sun_geo_shadow.b));
 		float amb_ao = mix(1.0, exp(-od_light * 0.30), 0.6) * mix(0.75, 1.0, sun_shadow_luma);
 		float sigma_t = dens * local_abs;
-		vec3 scatter_col = (direct_lit + sky_amb * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
-
 		float step_T = exp(-sigma_t * ds);
 		float w = transmittance * (1.0 - step_T);
+
+		vec3 indirect_gi = base_env_amb;
+		float gi_mask = clamp(vs.receive_gi, 0.0, 1.0);
+		if (gi_mask > 0.001) {
+			vec3 gi_col = base_env_amb;
+			if (use_rt_gi && vs.has_rt_gi) {
+				gi_col = vs.rt_gi;
+			} else if (use_hddagi || use_voxel_gi) {
+				vec3 cam_rel_pos = pos - vc.cam_pos;
+				if (use_hddagi) {
+					bool hit_cascade = false;
+					vec3 h_gi = vc_sample_hddagi(cam_rel_pos, hit_cascade);
+					if (hit_cascade) {
+						gi_col = h_gi * gi_inject;
+					}
+				}
+				if (use_voxel_gi) {
+					float v_occ = 0.0;
+					bool v_suppress = false;
+					vec3 v_gi = vc_sample_voxel_gi(cam_rel_pos, v_occ, v_suppress);
+					if (v_suppress) {
+						gi_col = v_gi * gi_inject;
+					} else if (v_occ > 0.001) {
+						gi_col = gi_col * (1.0 - v_occ) + v_gi * gi_inject;
+					}
+				}
+			}
+			indirect_gi = mix(base_env_amb, gi_col, gi_mask);
+		}
+		vec3 scatter_col = (direct_lit + indirect_gi * amb_ao * 0.85) * vs.tint + vs.emission / max(local_abs, 0.05);
 		accum += scatter_col * w;
 		dist_sum += t * w;
 		weight_sum += w;
 		transmittance *= step_T;
+		}
 	}
 
 	if (weight_sum > 1e-4) {

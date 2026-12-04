@@ -3963,7 +3963,15 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/shadow_slices", PROPERTY_HINT_ENUM, "8:8,16:16,32:32"), 16);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/shadow_max_distance", PROPERTY_HINT_RANGE, "50,10000,10,or_greater,suffix:m"), 500.0);
 	GLOBAL_DEF("rendering/environment/local_volume/receive_shadows", true);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/resolution_scale", PROPERTY_HINT_ENUM, "Half,Quarter"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/gi_inject", PROPERTY_HINT_RANGE, "0.0,4.0,0.05,or_greater"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/resolution_scale", PROPERTY_HINT_ENUM, "Full:3,Half:0,Quarter:1"), 0);
+	GLOBAL_DEF("rendering/environment/local_volume/checkerboard_rendering", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/raymarch_steps", PROPERTY_HINT_RANGE, "8,128,1"), 32);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/sun_shadow_steps", PROPERTY_HINT_RANGE, "0,8,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/local_volume/local_light_shadow_steps", PROPERTY_HINT_RANGE, "0,6,1"), 3);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/temporal_blend", PROPERTY_HINT_RANGE, "0.0,0.98,0.01"), 0.75);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/temporal_clip_gamma", PROPERTY_HINT_RANGE, "0.5,3.0,0.05"), 1.25);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/local_volume/spatial_denoise_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.05"), 0.45);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/spatial_indexer/update_iterations_per_frame", PROPERTY_HINT_RANGE, "0,1024,1"), 10);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/spatial_indexer/threaded_cull_minimum_instances", PROPERTY_HINT_RANGE, "32,65536,1"), 1000);

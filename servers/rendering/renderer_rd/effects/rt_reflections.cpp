@@ -79,6 +79,12 @@ RTReflectionsEffect::RTReflectionsEffect() {
 	guide_ubo = rd->uniform_buffer_create(sizeof(GuideUBO));
 	atrous_ubo = rd->uniform_buffer_create(sizeof(AtrousUBO));
 	upsample_ubo = rd->uniform_buffer_create(sizeof(UpsampleUBO));
+	{
+		Vector<uint8_t> zero_buf;
+		zero_buf.resize(16);
+		memset(zero_buf.ptrw(), 0, zero_buf.size());
+		dummy_sharc_buffer = rd->storage_buffer_create(16, zero_buf);
+	}
 
 	initialized = trace_pipelines[TRACE_MODE_OCTMAP_2D].is_valid() &&
 			trace_pipelines[TRACE_MODE_OCTMAP_ARRAY].is_valid() &&
@@ -126,6 +132,9 @@ RTReflectionsEffect::~RTReflectionsEffect() {
 	}
 	if (upsample_ubo.is_valid()) {
 		rd->free_rid(upsample_ubo);
+	}
+	if (dummy_sharc_buffer.is_valid()) {
+		rd->free_rid(dummy_sharc_buffer);
 	}
 }
 
@@ -357,8 +366,14 @@ void RTReflectionsEffect::render(
 			if (p_settings.skip_denoise) {
 				flags |= (1u << 11);
 			}
+			const bool has_sharc = p_env.use_rt_gi_sharc && p_env.sharc_keys_buffer.is_valid() && p_env.sharc_resolved_buffer.is_valid();
+			if (has_sharc) {
+				flags |= (1u << 12);
+			}
 			ubo.flags = flags;
 			ubo.light_count = light_count;
+			ubo.sharc_cell_size = MAX(p_env.sharc_cell_size, 0.05f);
+			ubo.rt_gi_energy = MAX(p_env.rt_gi_energy, 0.0f);
 
 			for (uint32_t i = 0; i < light_count; i++) {
 				const LightDesc &l = p_lights[i];
@@ -394,8 +409,10 @@ void RTReflectionsEffect::render(
 			RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, trace_ubo);
 			RD::Uniform u_occ_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_clamp, occluder_depth_tex.is_valid() ? occluder_depth_tex : default_black_2d }));
 			RD::Uniform u_ssr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp, ssr_tex.is_valid() ? ssr_tex : default_black_2d }));
+			RD::Uniform u_sharc_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, has_sharc ? p_env.sharc_keys_buffer : dummy_sharc_buffer);
+			RD::Uniform u_sharc_resolved(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, has_sharc ? p_env.sharc_resolved_buffer : dummy_sharc_buffer);
 
-			RID pass_uniform_set = uniform_set_cache->get_cache(trace_shader_rid, 1, u_depth, u_normal, u_radiance, u_out_refl, u_out_dist, u_params, u_occ_depth, u_ssr);
+			RID pass_uniform_set = uniform_set_cache->get_cache(trace_shader_rid, 1, u_depth, u_normal, u_radiance, u_out_refl, u_out_dist, u_params, u_occ_depth, u_ssr, u_sharc_keys, u_sharc_resolved);
 
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipelines[trace_mode]);
@@ -423,7 +440,7 @@ void RTReflectionsEffect::render(
 			tubo.full_size[0] = full_size.x;
 			tubo.full_size[1] = full_size.y;
 			tubo.history_valid = r_rt_buffers.history_valid ? 1u : 0u;
-			tubo.max_history_weight = 24.0f;
+			tubo.max_history_weight = 32.0f;
 			tubo.half_res = p_settings.half_resolution ? 1u : 0u;
 
 			rd->buffer_update(temporal_ubo, 0, sizeof(TemporalUBO), &tubo);
@@ -471,7 +488,7 @@ void RTReflectionsEffect::render(
 			RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_ATROUS);
 			RID atrous_out_slice = use_bilateral_upsample ? raw_slice : final_slice;
 			const int32_t steps[3] = { 4, 2, 1 };
-			const float phis[3] = { 4.5f, 3.5f, 2.5f };
+			const float phis[3] = { 5.5f, 4.0f, 3.0f };
 
 			for (int pass = 0; pass < 3; pass++) {
 				RID src_tex = (pass == 0) ? tmp_slice : ((pass == 1) ? atrous_out_slice : tmp_slice);

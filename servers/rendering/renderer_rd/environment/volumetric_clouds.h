@@ -39,6 +39,7 @@
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_gi_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_noise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_prepass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_raymarch.glsl.gen.h"
@@ -69,6 +70,7 @@ public:
 
 	static constexpr int MAX_LOCAL_VOLUMES = 32;
 	static constexpr int MAX_CUSTOM_MATERIAL_SLOTS = 8;
+	static constexpr int GI_PROBE_RES = 12;
 
 	struct LocalVolumeData : public RenderingServerTypes::LocalVolumeParams {
 		RID scenario;
@@ -85,7 +87,23 @@ public:
 		Transform3D baked_transform;
 		Vector3 baked_size;
 		int baked_shape = -1;
+
+		// Persistent per-volume 3D RTGI irradiance probe slot in probe_history_atlas_3d / probe_filtered_atlas_3d.
+		int rt_gi_slot = -1;
+		uint32_t rt_gi_frames = 0;
+		uint32_t rt_gi_last_frame = 0;
+		Transform3D rt_gi_last_transform;
+		Vector3 rt_gi_last_size;
 	};
+
+	struct ProbeJobGPU {
+		float l2w_row0[4];
+		float l2w_row1[4];
+		float l2w_row2[4];
+		float half_size_blend[4];
+		uint32_t slot_meta[4];
+	};
+	static_assert(sizeof(ProbeJobGPU) == 80);
 
 	// Must stay layout-identical to scene_forward_clustered_inc.glsl::LocalVolShadowGPU (160 bytes).
 	struct LocalVolumeGPU {
@@ -98,7 +116,7 @@ public:
 		float wind_detail_shadow[4]; // xy = wind_offset, z = detail_erosion, w = shadow_strength (0 = no shadow)
 		float shadow_optical[4]; // x = shadow_softness, y = absorption, z = anisotropy, w = emission_threshold
 		float emission_rgb_energy[4]; // rgb = linear emission * energy, w = emission_energy
-		float custom_params[4]; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), y = receive_shadow (0/1), zw = reserved
+		float custom_params[4]; // x = material_slot (-1 = procedural, 0..7 = baked FogMaterial), y = receive_shadow (0/1), z = receive_gi (0/1), w = rt_gi_slot (-1 = none, 0..31)
 	};
 	static_assert(sizeof(LocalVolumeGPU) == 160);
 
@@ -154,6 +172,41 @@ public:
 #ifdef RAYTRACING_ENABLED
 		HWRTScene *hwrt_scene = nullptr;
 #endif
+	};
+
+	struct GISettings {
+		// WorldEnvironment Ambient & Sky Radiance IBL.
+		bool use_ambient_light = false;
+		bool use_ambient_cubemap = false;
+		Color ambient_color_energy = Color(0.0f, 0.0f, 0.0f, 1.0f);
+		float bg_energy_multiplier = 1.0f;
+		float ambient_color_sky_mix = 1.0f;
+		float ibl_exposure_normalization = 1.0f;
+		float radiance_border_size = 0.0f;
+		float max_roughness_lod = 5.0f;
+		Basis sky_inv_orientation;
+		RID radiance_texture;
+
+		// VoxelGI (camera-relative 3D mipmap textures).
+		uint32_t voxel_gi_count = 0;
+		RID voxel_gi_ubo;
+		RID voxel_gi_textures[8];
+
+		// HDDAGI / SDFGI (camera-relative ambient probe 2DArray + occlusion 3D[2]).
+		bool use_hddagi = false;
+		RID hddagi_ubo;
+		RID hddagi_ambient_tex;
+		RID hddagi_occlusion_tex[2];
+
+		// RTGI (HWRT spherical rays + SHaRC world-space radiance cache).
+		bool use_rt_gi = false;
+		bool use_rt_gi_sharc = false;
+		float rt_gi_energy = 1.0f;
+		float rt_gi_bounce_energy = 0.85f;
+		float rt_gi_sharc_cell_size = 0.35f;
+		float rt_gi_max_distance = 40.0f;
+		RID sharc_keys_buffer;
+		RID sharc_resolved_buffer;
 	};
 
 	// Reusable triple-buffered tiled octahedral cache (used by both Sky-Baked mode and Sky IBL reflection cache).
@@ -341,6 +394,17 @@ private:
 		float shape_noise_scale;
 		float detail_noise_scale;
 		uint32_t checkerboard_mode; // 0 = off, 1 = even parity (x+y)&1==0, 2 = odd parity (x+y)&1==1
+
+		// Unified Environment Ambient / Sky IBL / VoxelGI / HDDAGI / RTGI (SHaRC) parameters for LocalVolume3D.
+		float env_sky_inv_orientation[16];
+		float env_ambient_color_energy[4]; // rgb = linear env ambient * energy, a = bg_energy_multiplier
+		float env_sky_params[4]; // x = radiance_border_size, y = max_roughness_lod, z = ibl_exposure_norm, w = ambient_color_sky_mix
+		float gi_params[4]; // x = gi_inject, y = rt_gi_bounce_energy, z = rt_gi_sharc_cell_size, w = rt_gi_max_distance
+		uint32_t gi_flags; // bit0=env_ambient, bit1=env_sky_cubemap, bit2=voxel_gi, bit3=hddagi, bit4=rt_gi, bit5=rt_gi_sharc, bit6=rt_shadows
+		uint32_t voxel_gi_count;
+		float rt_gi_energy;
+		float rt_gi_dir_inv_pi; // 1/PI in physical light units (lux -> diffuse radiance), 1.0 in non-physical (already pre-divided)
+		uint32_t local_volume_quality[4]; // x = max_raymarch_steps, y = sun_shadow_steps, z = local_light_shadow_steps, w = temporal_clip_gamma * 1000
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
@@ -373,6 +437,10 @@ private:
 	RID denoise_shader_version;
 	RID denoise_pipeline;
 
+	VolumetricCloudGiProbesShaderRD gi_probes_shader;
+	RID gi_probes_shader_version;
+	RID gi_probes_pipelines[2]; // 0 = MODE_TRACE_PROBES, 1 = MODE_SMOOTH_PROBES
+
 	VolumetricCloudCompositeShaderRD composite_shader;
 	RID composite_shader_version;
 	RID composite_pipelines[2]; // 0 = SKY_BAKED, 1 = VOLUMETRIC
@@ -388,9 +456,17 @@ private:
 	RID ubo;
 	RID volume_ssbo;
 	RID shadow_volume_ssbo;
+	RID dummy_voxel_gi_ubo;
+	RID dummy_hddagi_ubo;
+	RID probe_job_ssbo;
+	RID probe_history_atlas_3d;
+	RID probe_filtered_atlas_3d;
+	bool probe_slot_used[MAX_LOCAL_VOLUMES] = {};
+	uint32_t probe_frame_counter = 0;
 	RID linear_repeat_sampler;
 	RID linear_clamp_sampler;
 	RID linear_clamp_mip_sampler;
+	bool radiance_is_array = false;
 
 	// Lazy procedural noise textures (generated once on first cloud render).
 	static constexpr int SHAPE_3D_MIP_LEVELS = 4;
@@ -435,14 +511,17 @@ private:
 	static void _free_rd(RID &r_rid);
 	static const CloudData &_get_standalone_cloud_data();
 	void _ensure_default_noises();
+	void _ensure_probe_atlases();
+	int _alloc_probe_slot();
+	void _free_probe_slot(int p_slot);
 	void _free_volume_baked_textures(LocalVolumeData *p_vd);
 	ResolvedCloudTextures _resolve_cloud_textures(const CloudData *p_cd) const;
 	void _fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, double p_time) const;
 	void _dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height);
-	int _gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr);
+	int _gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr, bool p_use_hwrt_gi = false, LocalVector<ProbeJobGPU> *r_probe_jobs = nullptr);
 	void _gather_local_lights(const RenderDataRD *p_render_data, const LocalVector<AABB> &p_vol_aabbs, const Vector3 &p_cam_pos, VolumetricCloudUBO &r_u) const;
 	void _render_sky_baked(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, const Vector3 &p_sun_dir, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, VolumetricCloudUBO &r_u);
-	void _render_volumetric(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, bool p_has_sky_cloud, int p_volume_count, bool p_use_hwrt_shadows, const RTShadowSettings *p_rt_shadows, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, const Size2i &p_low_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, const RID *p_custom_ad, const RID *p_custom_em, RID p_dir_shadow_rd, RID p_dir_light_buf, RID p_shadow_atlas_rd, RID p_omni_light_buf, RID p_spot_light_buf, RID p_area_light_buf, RID p_area_atlas_rd, VolumetricCloudUBO &r_u);
+	void _render_volumetric(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, bool p_has_sky_cloud, int p_volume_count, bool p_use_hwrt_shadows, const LocalVector<ProbeJobGPU> &p_probe_jobs, const RTShadowSettings *p_rt_shadows, const GISettings &p_gi, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, const Size2i &p_low_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, const RID *p_custom_ad, const RID *p_custom_em, RID p_dir_shadow_rd, RID p_dir_light_buf, RID p_shadow_atlas_rd, RID p_omni_light_buf, RID p_spot_light_buf, RID p_area_light_buf, RID p_area_atlas_rd, VolumetricCloudUBO &r_u);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
 
@@ -515,7 +594,7 @@ public:
 			float p_cloud_affect = 1.0f,
 			float p_hdr_limit_ratio = 0.0f);
 
-	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows = nullptr);
+	void render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows = nullptr, const GISettings *p_gi = nullptr);
 
 	VolumetricCloudsRD();
 	~VolumetricCloudsRD();

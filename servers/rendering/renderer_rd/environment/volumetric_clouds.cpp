@@ -36,6 +36,7 @@
 #endif
 #include "servers/rendering/renderer_rd/environment/atmosphere.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
@@ -269,7 +270,11 @@ void VolumetricCloudsRD::init() {
 		rm_modes.push_back(ShaderRD::VariantDefine(1, "\n#define ENABLE_RT_SHADOWS\n", false));
 		LightStorage *ls = LightStorage::get_singleton();
 		uint32_t max_dir_lights = (ls != nullptr && ls->get_max_directional_lights() > 0) ? ls->get_max_directional_lights() : 8;
+		radiance_is_array = RendererSceneRenderRD::get_singleton() != nullptr && RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array();
 		String rm_defines = "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(max_dir_lights) + "\n";
+		if (radiance_is_array) {
+			rm_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
+		}
 		raymarch_shader.initialize(rm_modes, rm_defines);
 		raymarch_shader_version = raymarch_shader.version_create();
 		raymarch_pipelines[0] = rd->compute_pipeline_create(raymarch_shader.version_get_shader(raymarch_shader_version, 0));
@@ -280,6 +285,19 @@ void VolumetricCloudsRD::init() {
 			RID rt_sh = raymarch_shader.version_get_shader(raymarch_shader_version, 1);
 			if (rt_sh.is_valid()) {
 				raymarch_pipelines[1] = rd->compute_pipeline_create(rt_sh);
+			}
+
+			Vector<String> probe_modes = {
+				"\n#define MODE_TRACE_PROBES\n",
+				"\n#define MODE_SMOOTH_PROBES\n",
+			};
+			gi_probes_shader.initialize(probe_modes, rm_defines);
+			gi_probes_shader_version = gi_probes_shader.version_create();
+			for (int i = 0; i < 2; i++) {
+				RID ps = gi_probes_shader.version_get_shader(gi_probes_shader_version, i);
+				if (ps.is_valid()) {
+					gi_probes_pipelines[i] = rd->compute_pipeline_create(ps);
+				}
 			}
 		}
 #endif
@@ -318,6 +336,19 @@ void VolumetricCloudsRD::init() {
 	ubo = rd->uniform_buffer_create(sizeof(VolumetricCloudUBO));
 	volume_ssbo = rd->storage_buffer_create(sizeof(LocalVolumeGPU) * MAX_LOCAL_VOLUMES);
 	shadow_volume_ssbo = rd->storage_buffer_create(sizeof(LocalVolumeGPU) * MAX_LOCAL_VOLUMES);
+	{
+		Vector<uint8_t> zero_vgi;
+		zero_vgi.resize(sizeof(GI::VoxelGIData) * GI::MAX_VOXEL_GI_INSTANCES);
+		memset(zero_vgi.ptrw(), 0, zero_vgi.size());
+		dummy_voxel_gi_ubo = rd->uniform_buffer_create(zero_vgi.size(), zero_vgi);
+
+		Vector<uint8_t> zero_hddagi;
+		zero_hddagi.resize(sizeof(GI::HDDAGIData));
+		memset(zero_hddagi.ptrw(), 0, zero_hddagi.size());
+		dummy_hddagi_ubo = rd->uniform_buffer_create(zero_hddagi.size(), zero_hddagi);
+
+		probe_job_ssbo = rd->storage_buffer_create(sizeof(ProbeJobGPU) * MAX_LOCAL_VOLUMES);
+	}
 
 	RD::SamplerState ss_rep;
 	ss_rep.mag_filter = RD::SAMPLER_FILTER_LINEAR;
@@ -362,10 +393,21 @@ void VolumetricCloudsRD::cleanup() {
 	}
 	_free_rd(temporal_pipeline);
 	_free_rd(denoise_pipeline);
+	for (int i = 0; i < 2; i++) {
+		_free_rd(gi_probes_pipelines[i]);
+	}
 	_free_rd(sky_octmap_pipeline);
 	_free_rd(ubo);
 	_free_rd(volume_ssbo);
 	_free_rd(shadow_volume_ssbo);
+	_free_rd(dummy_voxel_gi_ubo);
+	_free_rd(dummy_hddagi_ubo);
+	_free_rd(probe_job_ssbo);
+	_free_rd(probe_history_atlas_3d);
+	_free_rd(probe_filtered_atlas_3d);
+	for (int i = 0; i < MAX_LOCAL_VOLUMES; i++) {
+		probe_slot_used[i] = false;
+	}
 	_free_rd(linear_repeat_sampler);
 	_free_rd(linear_clamp_sampler);
 	_free_rd(linear_clamp_mip_sampler);
@@ -398,6 +440,7 @@ void VolumetricCloudsRD::cleanup() {
 	free_shader(raymarch_shader, raymarch_shader_version);
 	free_shader(temporal_shader, temporal_shader_version);
 	free_shader(denoise_shader, denoise_shader_version);
+	free_shader(gi_probes_shader, gi_probes_shader_version);
 	free_shader(composite_shader, composite_shader_version);
 	free_shader(shadow_shader, shadow_shader_version);
 	free_shader(sky_octmap_shader, sky_octmap_shader_version);
@@ -560,9 +603,74 @@ void VolumetricCloudsRD::_free_volume_baked_textures(LocalVolumeData *p_vd) {
 	p_vd->baked_time = -1.0;
 }
 
+void VolumetricCloudsRD::_ensure_probe_atlases() {
+	if (probe_history_atlas_3d.is_valid() && probe_filtered_atlas_3d.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_NULL(rd);
+
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.width = GI_PROBE_RES;
+	tf.height = GI_PROBE_RES;
+	tf.depth = GI_PROBE_RES * MAX_LOCAL_VOLUMES;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+
+	probe_history_atlas_3d = rd->texture_create(tf, RD::TextureView());
+	probe_filtered_atlas_3d = rd->texture_create(tf, RD::TextureView());
+	rd->texture_clear(probe_history_atlas_3d, Color(0.0f, 0.0f, 0.0f, 0.0f), 0, 1, 0, 1);
+	rd->texture_clear(probe_filtered_atlas_3d, Color(0.0f, 0.0f, 0.0f, 0.0f), 0, 1, 0, 1);
+}
+
+int VolumetricCloudsRD::_alloc_probe_slot() {
+	for (int i = 0; i < MAX_LOCAL_VOLUMES; i++) {
+		if (!probe_slot_used[i]) {
+			probe_slot_used[i] = true;
+			return i;
+		}
+	}
+	// All 32 slots occupied: evict the least-recently-used off-screen volume's slot.
+	uint32_t cur_frame = probe_frame_counter + 1u;
+	LocalVolumeData *lru_victim = nullptr;
+	uint32_t oldest_age = 0;
+	LocalVector<RID> rids = volume_owner.get_owned_list();
+	for (const RID &r : rids) {
+		LocalVolumeData *vd = volume_owner.get_or_null(r);
+		if (!vd || vd->rt_gi_slot < 0 || vd->rt_gi_last_frame == cur_frame) {
+			continue;
+		}
+		uint32_t age = cur_frame - vd->rt_gi_last_frame;
+		if (!lru_victim || age > oldest_age) {
+			lru_victim = vd;
+			oldest_age = age;
+		}
+	}
+	if (lru_victim) {
+		int reused_slot = lru_victim->rt_gi_slot;
+		lru_victim->rt_gi_slot = -1;
+		lru_victim->rt_gi_frames = 0;
+		lru_victim->rt_gi_last_frame = 0;
+		return reused_slot;
+	}
+	return -1;
+}
+
+void VolumetricCloudsRD::_free_probe_slot(int p_slot) {
+	if (p_slot >= 0 && p_slot < MAX_LOCAL_VOLUMES) {
+		probe_slot_used[p_slot] = false;
+	}
+}
+
 void VolumetricCloudsRD::free_volume_rid(RID p_rid) {
 	if (volume_owner.owns(p_rid)) {
-		_free_volume_baked_textures(volume_owner.get_or_null(p_rid));
+		LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
+		if (vd) {
+			_free_probe_slot(vd->rt_gi_slot);
+			vd->rt_gi_slot = -1;
+			_free_volume_baked_textures(vd);
+		}
 		volume_owner.free(p_rid);
 	}
 }
@@ -578,6 +686,12 @@ void VolumetricCloudsRD::set_volume_visible(RID p_rid, bool p_visible) {
 	LocalVolumeData *vd = volume_owner.get_or_null(p_rid);
 	if (vd) {
 		vd->visible = p_visible;
+		if (!p_visible && vd->rt_gi_slot >= 0) {
+			_free_probe_slot(vd->rt_gi_slot);
+			vd->rt_gi_slot = -1;
+			vd->rt_gi_frames = 0;
+			vd->rt_gi_last_frame = 0;
+		}
 	}
 }
 
@@ -597,6 +711,12 @@ void VolumetricCloudsRD::set_volume_parameters(RID p_rid, const RenderingServerT
 	static_cast<RenderingServerTypes::LocalVolumeParams &>(*vd) = p_params;
 	if (old_mat != vd->material && !vd->material.is_valid()) {
 		_free_volume_baked_textures(vd);
+	}
+	if ((vd->blend_mode != 0 || !vd->receive_gi) && vd->rt_gi_slot >= 0) {
+		_free_probe_slot(vd->rt_gi_slot);
+		vd->rt_gi_slot = -1;
+		vd->rt_gi_frames = 0;
+		vd->rt_gi_last_frame = 0;
 	}
 }
 
@@ -739,7 +859,7 @@ int VolumetricCloudsRD::select_directional_lights(const RenderDataRD *p_render_d
 	return count;
 }
 
-int VolumetricCloudsRD::_gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance, RID *r_custom_ad, RID *r_custom_em) {
+int VolumetricCloudsRD::_gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs, float p_max_shadow_distance, RID *r_custom_ad, RID *r_custom_em, bool p_use_hwrt_gi, LocalVector<ProbeJobGPU> *r_probe_jobs) {
 	r_has_shadow_volumes = false;
 	if (r_out_aabbs) {
 		r_out_aabbs->clear();
@@ -932,8 +1052,66 @@ int VolumetricCloudsRD::_gather_local_volumes(const RenderDataRD *p_render_data,
 
 		gv.custom_params[0] = float(mat_slot);
 		gv.custom_params[1] = vd->receive_shadow ? 1.0f : 0.0f;
-		gv.custom_params[2] = 0.0f;
-		gv.custom_params[3] = 0.0f;
+		gv.custom_params[2] = vd->receive_gi ? 1.0f : 0.0f;
+		int gi_slot = -1;
+		if (!p_for_shadow && vd->blend_mode == 0) {
+			if (p_use_hwrt_gi && vd->receive_gi && r_probe_jobs != nullptr) {
+				uint32_t cur_probe_frame = probe_frame_counter + 1u;
+				if (vd->rt_gi_slot < 0) {
+					vd->rt_gi_slot = _alloc_probe_slot();
+					vd->rt_gi_frames = 0;
+				}
+				gi_slot = vd->rt_gi_slot;
+				if (gi_slot >= 0) {
+					bool stale = (vd->rt_gi_frames > 0) && (cur_probe_frame - vd->rt_gi_last_frame > 1u);
+					bool moved = (vd->rt_gi_frames > 0) && !stale &&
+							(vd->transform.origin.distance_squared_to(vd->rt_gi_last_transform.origin) > 0.0025f ||
+									!vd->transform.basis.is_equal_approx(vd->rt_gi_last_transform.basis) ||
+									!vd->size.is_equal_approx(vd->rt_gi_last_size));
+					if (stale) {
+						vd->rt_gi_frames = 0;
+					} else if (moved) {
+						vd->rt_gi_frames = MIN(vd->rt_gi_frames, 2u);
+					}
+					float history_blend = (vd->rt_gi_frames == 0) ? 0.0f : MIN(1.0f - 1.0f / float(vd->rt_gi_frames + 1u), 0.94f);
+					vd->rt_gi_frames = MIN(vd->rt_gi_frames + 1u, 24u);
+					vd->rt_gi_last_frame = cur_probe_frame;
+					vd->rt_gi_last_transform = vd->transform;
+					vd->rt_gi_last_size = vd->size;
+
+					ProbeJobGPU job = {};
+					job.l2w_row0[0] = vd->transform.basis.rows[0][0];
+					job.l2w_row0[1] = vd->transform.basis.rows[0][1];
+					job.l2w_row0[2] = vd->transform.basis.rows[0][2];
+					job.l2w_row0[3] = vd->transform.origin.x;
+					job.l2w_row1[0] = vd->transform.basis.rows[1][0];
+					job.l2w_row1[1] = vd->transform.basis.rows[1][1];
+					job.l2w_row1[2] = vd->transform.basis.rows[1][2];
+					job.l2w_row1[3] = vd->transform.origin.y;
+					job.l2w_row2[0] = vd->transform.basis.rows[2][0];
+					job.l2w_row2[1] = vd->transform.basis.rows[2][1];
+					job.l2w_row2[2] = vd->transform.basis.rows[2][2];
+					job.l2w_row2[3] = vd->transform.origin.z;
+					job.half_size_blend[0] = half_size.x;
+					job.half_size_blend[1] = half_size.y;
+					job.half_size_blend[2] = half_size.z;
+					job.half_size_blend[3] = history_blend;
+					job.slot_meta[0] = uint32_t(gi_slot);
+					job.slot_meta[1] = probe_frame_counter;
+					job.slot_meta[2] = 0u;
+					job.slot_meta[3] = 0u;
+					r_probe_jobs->push_back(job);
+				}
+			} else if (!vd->receive_gi && vd->rt_gi_slot >= 0) {
+				_free_probe_slot(vd->rt_gi_slot);
+				vd->rt_gi_slot = -1;
+				vd->rt_gi_frames = 0;
+				vd->rt_gi_last_frame = 0;
+			} else if (!p_use_hwrt_gi && vd->rt_gi_frames > 0) {
+				vd->rt_gi_frames = 0;
+			}
+		}
+		gv.custom_params[3] = float(gi_slot);
 
 		if (vd->blend_mode == 0) {
 			add_count++;
@@ -1800,7 +1978,9 @@ void VolumetricCloudsRD::_render_volumetric(
 		bool p_has_sky_cloud,
 		int p_volume_count,
 		bool p_use_hwrt_shadows,
+		const LocalVector<ProbeJobGPU> &p_probe_jobs,
 		const RTShadowSettings *p_rt_shadows,
+		const GISettings &p_gi,
 		RID p_full_color,
 		RID p_full_depth,
 		const Size2i &p_full_size,
@@ -1821,13 +2001,18 @@ void VolumetricCloudsRD::_render_volumetric(
 		VolumetricCloudUBO &r_u) {
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	TextureStorage *tex_storage = TextureStorage::get_singleton();
 
 	p_cb->ensure_volumetric_buffers(p_low_size);
-	const bool use_checkerboard = p_cd->checkerboard_rendering;
-	r_u.sky_cloud_active = (p_cd->render_mode != 0 && p_has_sky_cloud) ? 1.0f : 0.0f;
+	const bool has_vol_sky_cloud = p_has_sky_cloud && p_cd->render_mode != 0;
+	const bool use_checkerboard = has_vol_sky_cloud ? p_cd->checkerboard_rendering : GLOBAL_GET_CACHED(bool, "rendering/environment/local_volume/checkerboard_rendering");
+	r_u.sky_cloud_active = has_vol_sky_cloud ? 1.0f : 0.0f;
 	r_u.checkerboard_mode = use_checkerboard ? (1u + (p_cb->frame_index & 1u)) : 0u;
 	r_u.history_valid = (p_cb->history_valid && p_cb->last_render_mode == p_cd->render_mode && p_cb->last_cloud_rid == p_cloud_rid && p_cb->last_checkerboard == use_checkerboard) ? 1.0f : 0.0f;
 	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+
+	RID default_rad = tex_storage->texture_rd_get_default(radiance_is_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	RID rad_tex = (p_gi.radiance_texture.is_valid() && rd->texture_is_valid(p_gi.radiance_texture)) ? p_gi.radiance_texture : default_rad;
 
 	// Pass 0: Conservative Furthest-Depth Prepass (full_depth -> low_depth linear scene_dist).
 	{
@@ -1842,6 +2027,69 @@ void VolumetricCloudsRD::_render_volumetric(
 		rd->compute_list_dispatch(cl, (p_low_size.x + 7) / 8, (p_low_size.y + 7) / 8, 1);
 		rd->compute_list_end();
 	}
+
+	// Pass 0.5: Per-Volume World-Space 12x12x12 RTGI Probe Trace + 3x3x3 Gaussian Spatial Smooth.
+#ifdef RAYTRACING_ENABLED
+	if (!p_probe_jobs.is_empty() && gi_probes_pipelines[0].is_valid() && gi_probes_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->hwrt_scene != nullptr) {
+		RID probe_sh = gi_probes_shader.version_get_shader(gi_probes_shader_version, 0);
+		RID probe_rt_scene = p_rt_shadows->hwrt_scene->get_scene_uniform_set(probe_sh, 1);
+		RID probe_rt_tex = p_rt_shadows->hwrt_scene->get_texture_uniform_set(probe_sh, 2);
+		if (probe_rt_scene.is_valid() && probe_rt_tex.is_valid()) {
+			_ensure_probe_atlases();
+			uint32_t job_count = p_probe_jobs.size();
+			LocalVector<ProbeJobGPU> jobs(p_probe_jobs);
+			for (uint32_t i = 0; i < job_count; i++) {
+				jobs[i].slot_meta[2] = job_count;
+			}
+			rd->buffer_update(probe_job_ssbo, 0, sizeof(ProbeJobGPU) * job_count, jobs.ptr());
+
+			uint32_t gx = (GI_PROBE_RES + 3) / 4;
+			uint32_t gy = (GI_PROBE_RES + 3) / 4;
+			uint32_t gz = ((GI_PROBE_RES * job_count) + 3) / 4;
+
+			// 0.5a: Trace 4 stratified spherical rays per probe + in-place temporal EMA.
+			{
+				LocalVector<RD::Uniform> pu;
+				pu.reserve(12);
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, probe_history_atlas_3d));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, probe_job_ssbo));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd })));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, p_dir_light_buf.is_valid() ? p_dir_light_buf : ubo));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_omni_light_buf));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_spot_light_buf));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_area_light_buf));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, rad_tex));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, linear_clamp_mip_sampler));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_gi.sharc_keys_buffer.is_valid() ? p_gi.sharc_keys_buffer : volume_ssbo));
+				pu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_gi.sharc_resolved_buffer.is_valid() ? p_gi.sharc_resolved_buffer : volume_ssbo));
+
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, gi_probes_pipelines[0]);
+				rd->compute_list_bind_uniform_set(cl, usc->get_cache_vec(probe_sh, 0, pu), 0);
+				rd->compute_list_bind_uniform_set(cl, probe_rt_scene, 1);
+				rd->compute_list_bind_uniform_set(cl, probe_rt_tex, 2);
+				rd->compute_list_dispatch(cl, gx, gy, gz);
+				rd->compute_list_end();
+			}
+
+			// 0.5b: 3x3x3 Gaussian spatial filter within each volume's 12x12x12 slot (history -> filtered).
+			{
+				RID smooth_sh = gi_probes_shader.version_get_shader(gi_probes_shader_version, 1);
+				RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+				RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_clamp_sampler, probe_history_atlas_3d }));
+				RD::Uniform u2(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, probe_job_ssbo);
+				RD::Uniform u3(RD::UNIFORM_TYPE_IMAGE, 3, probe_filtered_atlas_3d);
+
+				RD::ComputeListID cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(cl, gi_probes_pipelines[1]);
+				rd->compute_list_bind_uniform_set(cl, usc->get_cache(smooth_sh, 0, u0, u1, u2, u3), 0);
+				rd->compute_list_dispatch(cl, gx, gy, gz);
+				rd->compute_list_end();
+			}
+		}
+	}
+#endif
 
 	// Pass 1: Physical Beer-Lambert Raymarch (low-res, optional 2x checkerboard half-width dispatch).
 	{
@@ -1863,20 +2111,27 @@ void VolumetricCloudsRD::_render_volumetric(
 			}
 		}
 #endif
+
 		RID sh = raymarch_shader.version_get_shader(raymarch_shader_version, rm_variant);
-		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_cb->raw_color);
-		RD::Uniform u2(RD::UNIFORM_TYPE_IMAGE, 2, p_cb->raw_depth);
-		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_cb->low_depth }));
-		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_sky_lut_rd }));
-		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ p_cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, p_tex.weather_rd }));
-		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, p_tex.shape_rd }));
-		RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, p_tex.detail_rd }));
-		RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, p_tex.hp1_rd }));
-		RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, p_tex.hp2_rd }));
-		RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd }));
-		RD::Uniform u11(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd }));
-		RD::Uniform u12(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, volume_ssbo);
+		RID default_3d_white = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+		RID default_3d_black = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
+		RID default_2d_array_black = tex_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.reserve(30);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, p_cb->raw_color));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_cb->raw_depth));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_cb->low_depth })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_sky_lut_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ p_cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, p_tex.weather_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_repeat_sampler, p_tex.shape_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_repeat_sampler, p_tex.detail_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, p_tex.hp1_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, p_tex.hp2_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, volume_ssbo));
 		Vector<RID> ad_ids;
 		Vector<RID> em_ids;
 		for (int s = 0; s < MAX_CUSTOM_MATERIAL_SLOTS; s++) {
@@ -1885,22 +2140,51 @@ void VolumetricCloudsRD::_render_volumetric(
 			em_ids.push_back(linear_clamp_sampler);
 			em_ids.push_back(p_custom_em[s]);
 		}
-		RD::Uniform u13(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, ad_ids);
-		RD::Uniform u14(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids);
-		RD::Uniform u15(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, p_dir_shadow_rd }));
-		RD::Uniform u16(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, p_dir_light_buf.is_valid() ? p_dir_light_buf : ubo);
-		RD::Uniform u17(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ linear_clamp_sampler, p_shadow_atlas_rd }));
-		RD::Uniform u18(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_omni_light_buf);
-		RD::Uniform u19(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_spot_light_buf);
-		RD::Uniform u20(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_area_light_buf);
-		RD::Uniform u21(RD::UNIFORM_TYPE_TEXTURE, 21, p_area_atlas_rd);
-		RD::Uniform u22(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_mip_sampler);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, ad_ids));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, em_ids));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ linear_clamp_sampler, p_dir_shadow_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, p_dir_light_buf.is_valid() ? p_dir_light_buf : ubo));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ linear_clamp_sampler, p_shadow_atlas_rd })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_omni_light_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_spot_light_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_area_light_buf));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, p_area_atlas_rd));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 22, linear_clamp_mip_sampler));
+
+		// Unified GI & Environment IBL bindings (23..29).
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 23, rad_tex));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 24, p_gi.voxel_gi_ubo.is_valid() ? p_gi.voxel_gi_ubo : dummy_voxel_gi_ubo));
+		{
+			RD::Uniform u_vgi;
+			u_vgi.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u_vgi.binding = 25;
+			for (int i = 0; i < 8; i++) {
+				RID t = (p_gi.voxel_gi_textures[i].is_valid() && rd->texture_is_valid(p_gi.voxel_gi_textures[i])) ? p_gi.voxel_gi_textures[i] : default_3d_white;
+				u_vgi.append_id(t);
+			}
+			uniforms.push_back(u_vgi);
+		}
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 26, p_gi.hddagi_ubo.is_valid() ? p_gi.hddagi_ubo : dummy_hddagi_ubo));
+		RID hddagi_amb = (p_gi.hddagi_ambient_tex.is_valid() && rd->texture_is_valid(p_gi.hddagi_ambient_tex)) ? p_gi.hddagi_ambient_tex : default_2d_array_black;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 27, hddagi_amb));
+		{
+			RD::Uniform u_occ;
+			u_occ.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u_occ.binding = 28;
+			for (int i = 0; i < 2; i++) {
+				RID t = (p_gi.hddagi_occlusion_tex[i].is_valid() && rd->texture_is_valid(p_gi.hddagi_occlusion_tex[i])) ? p_gi.hddagi_occlusion_tex[i] : default_3d_white;
+				u_occ.append_id(t);
+			}
+			uniforms.push_back(u_occ);
+		}
+		RID gi_atlas_rd = probe_filtered_atlas_3d.is_valid() ? probe_filtered_atlas_3d : default_3d_black;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 29, Vector<RID>({ linear_clamp_sampler, gi_atlas_rd })));
 
 		int dispatch_x = use_checkerboard ? (((p_low_size.x + 1) / 2 + 7) / 8) : ((p_low_size.x + 7) / 8);
 
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, raymarch_pipelines[rm_variant]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, u20, u21, u22), 0);
+		rd->compute_list_bind_uniform_set(cl, usc->get_cache_vec(sh, 0, uniforms), 0);
 		if (rm_variant == 1 && rt_scene_set.is_valid() && rt_texture_set.is_valid()) {
 			rd->compute_list_bind_uniform_set(cl, rt_scene_set, 1);
 			rd->compute_list_bind_uniform_set(cl, rt_texture_set, 2);
@@ -1969,7 +2253,7 @@ void VolumetricCloudsRD::_render_volumetric(
 	p_cb->last_checkerboard = use_checkerboard;
 }
 
-void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows) {
+void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_rid, bool p_flip_y, double p_time, const RTShadowSettings *p_rt_shadows, const GISettings *p_gi) {
 	if (!is_cloud_active(p_cloud_rid) || !p_render_data || p_render_data->render_buffers.is_null() || p_render_data->reflection_probe.is_valid()) {
 		if (p_render_data && p_render_data->render_buffers.is_valid()) {
 			mark_inactive(p_render_data->render_buffers);
@@ -1996,12 +2280,25 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 		rb->set_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD, cb);
 	}
 
+	const GISettings gi_cfg = (p_gi != nullptr) ? *p_gi : GISettings();
+	float gi_inject_global = MAX(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/gi_inject"), 0.0f);
+	bool use_hwrt_gi = false;
+#ifdef RAYTRACING_ENABLED
+	if (rt_shadows_supported && gi_probes_pipelines[0].is_valid() && gi_probes_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && gi_cfg.use_rt_gi && gi_inject_global > 0.001f) {
+		use_hwrt_gi = true;
+	}
+#endif
+
 	bool has_sky_cloud = is_sky_cloud_active(p_cloud_rid);
 	bool dummy_shadow = false;
 	LocalVector<AABB> vol_aabbs;
+	LocalVector<ProbeJobGPU> probe_jobs;
 	RID custom_ad[MAX_CUSTOM_MATERIAL_SLOTS];
 	RID custom_em[MAX_CUSTOM_MATERIAL_SLOTS];
-	int volume_count = _gather_local_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs, 0.0f, custom_ad, custom_em);
+	int volume_count = _gather_local_volumes(p_render_data, p_time, false, dummy_shadow, &vol_aabbs, 0.0f, custom_ad, custom_em, use_hwrt_gi, &probe_jobs);
+	if (!probe_jobs.is_empty()) {
+		probe_frame_counter++;
+	}
 	if (!has_sky_cloud && volume_count == 0) {
 		cb->history_valid = false;
 		return;
@@ -2113,8 +2410,9 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	RID trans_lut_rd = use_transmittance_lut ? atmos->get_transmittance_lut_rd() : tex.default_white_rd;
 
 	Size2i full_size = rb->get_internal_size();
-	int res_scale = has_sky_cloud ? cd->resolution_scale : GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/resolution_scale");
-	int scale_div = (res_scale >= 2) ? 8 : ((res_scale == 1) ? 4 : 2);
+	const bool has_vol_sky_cloud = has_sky_cloud && cd->render_mode != 0;
+	int res_scale = has_vol_sky_cloud ? cd->resolution_scale : GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/resolution_scale");
+	int scale_div = (res_scale == 3) ? 1 : ((res_scale >= 2) ? 8 : ((res_scale == 1) ? 4 : 2));
 	Size2i low_size(MAX(full_size.x / scale_div, 1), MAX(full_size.y / scale_div, 1));
 
 	Projection correction;
@@ -2150,7 +2448,9 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.sun_color[1] = sun_col.g;
 	u.sun_color[2] = sun_col.b;
 
-	u.temporal_blend = CLAMP(cd->temporal_blend, 0.0f, 0.98f);
+	float lv_temporal_blend = CLAMP(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/temporal_blend"), 0.0f, 0.98f);
+	float lv_spatial_denoise = CLAMP(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/spatial_denoise_strength"), 0.0f, 1.0f);
+	u.temporal_blend = has_vol_sky_cloud ? CLAMP(cd->temporal_blend, 0.0f, 0.98f) : lv_temporal_blend;
 	u.render_size[0] = low_size.x;
 	u.render_size[1] = low_size.y;
 	u.full_size[0] = full_size.x;
@@ -2159,7 +2459,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	u.max_steps = CLAMP(cd->max_steps, 16, 256);
 	u.light_steps = CLAMP(cd->light_steps, 2, 16);
 	u.frame_index = cb->frame_index;
-	u.spatial_denoise_strength = CLAMP(cd->spatial_denoise_strength, 0.0f, 1.0f);
+	u.spatial_denoise_strength = has_vol_sky_cloud ? CLAMP(cd->spatial_denoise_strength, 0.0f, 1.0f) : lv_spatial_denoise;
 
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 	u.sky_baked_size[0] = cd->sky_baked_resolution;
@@ -2213,7 +2513,8 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	RID dir_light_buf = light_storage ? light_storage->get_directional_light_buffer() : RID();
 	bool use_hwrt_shadows = false;
 #ifdef RAYTRACING_ENABLED
-	if (receive_shadows_global && rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->enabled && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid() && light_storage != nullptr && dir_light_buf.is_valid()) {
+	bool hwrt_ready = rt_shadows_supported && raymarch_pipelines[1].is_valid() && p_rt_shadows != nullptr && p_rt_shadows->hwrt_scene != nullptr && p_rt_shadows->hwrt_scene->is_valid();
+	if (hwrt_ready && receive_shadows_global && p_rt_shadows->enabled && light_storage != nullptr && dir_light_buf.is_valid()) {
 		use_hwrt_shadows = true;
 	}
 #endif
@@ -2224,6 +2525,56 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	if (use_hwrt_shadows) {
 		u.rt_shadow_flags = (p_rt_shadows->colored_translucent ? 1u : 0u) | (CLAMP(p_rt_shadows->max_translucent_bounces, 1u, 32u) << 8u);
 	}
+
+	// Populate unified Environment Ambient / Sky IBL / VoxelGI / HDDAGI / RTGI (SHaRC) parameters for LocalVolume3D.
+	// Note: ambient_color_energy is scene-referred (unscaled by exposure_norm), matching RenderSceneDataRD & RTGI.
+	_store_transform(Transform3D(gi_cfg.sky_inv_orientation, Vector3()), u.env_sky_inv_orientation);
+	u.env_ambient_color_energy[0] = gi_cfg.ambient_color_energy.r;
+	u.env_ambient_color_energy[1] = gi_cfg.ambient_color_energy.g;
+	u.env_ambient_color_energy[2] = gi_cfg.ambient_color_energy.b;
+	u.env_ambient_color_energy[3] = gi_cfg.bg_energy_multiplier;
+	u.env_sky_params[0] = gi_cfg.radiance_border_size;
+	u.env_sky_params[1] = gi_cfg.max_roughness_lod;
+	u.env_sky_params[2] = gi_cfg.ibl_exposure_normalization;
+	u.env_sky_params[3] = gi_cfg.ambient_color_sky_mix;
+	u.gi_params[0] = gi_inject_global;
+	u.gi_params[1] = gi_cfg.rt_gi_bounce_energy;
+	u.gi_params[2] = MAX(gi_cfg.rt_gi_sharc_cell_size, 0.05f);
+	u.gi_params[3] = MAX(gi_cfg.rt_gi_max_distance, 1.0f);
+	uint32_t gi_flags = 0u;
+	if (gi_cfg.use_ambient_light) {
+		gi_flags |= (1u << 0);
+	}
+	if (gi_cfg.use_ambient_cubemap && gi_cfg.radiance_texture.is_valid()) {
+		gi_flags |= (1u << 1);
+	}
+	if (gi_inject_global > 0.001f) {
+		if (gi_cfg.voxel_gi_count > 0 && gi_cfg.voxel_gi_ubo.is_valid()) {
+			gi_flags |= (1u << 2);
+		}
+		if (gi_cfg.use_hddagi && gi_cfg.hddagi_ubo.is_valid() && gi_cfg.hddagi_ambient_tex.is_valid()) {
+			gi_flags |= (1u << 3);
+		}
+		if (use_hwrt_gi) {
+			gi_flags |= (1u << 4);
+			if (gi_cfg.use_rt_gi_sharc && gi_cfg.sharc_keys_buffer.is_valid() && gi_cfg.sharc_resolved_buffer.is_valid()) {
+				gi_flags |= (1u << 5);
+			}
+		}
+	}
+	if (use_hwrt_shadows) {
+		gi_flags |= (1u << 6);
+	}
+	u.gi_flags = gi_flags;
+	u.voxel_gi_count = (gi_flags & (1u << 2)) ? MIN(gi_cfg.voxel_gi_count, 8u) : 0u;
+	u.rt_gi_energy = MAX(gi_cfg.rt_gi_energy, 0.0f);
+	u.rt_gi_dir_inv_pi = physical_units ? (1.0f / float(Math::PI)) : 1.0f;
+	u.local_volume_quality[0] = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/raymarch_steps"), 8, 128));
+	u.local_volume_quality[1] = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/sun_shadow_steps"), 0, 8));
+	u.local_volume_quality[2] = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/local_light_shadow_steps"), 0, 6));
+	float lv_clip_gamma = CLAMP(GLOBAL_GET_CACHED(float, "rendering/environment/local_volume/temporal_clip_gamma"), 0.5f, 3.0f);
+	float effective_gamma = has_vol_sky_cloud ? ((volume_count > 0) ? MIN(1.5f, lv_clip_gamma) : 1.5f) : lv_clip_gamma;
+	u.local_volume_quality[3] = uint32_t(Math::round(effective_gamma * 1000.0f));
 
 	_gather_local_lights(p_render_data, vol_aabbs, light_cam_pos, u);
 
@@ -2259,7 +2610,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	}
 
 	if (run_volumetric) {
-		_render_volumetric(cb, cd, tex, p_cloud_rid, has_sky_cloud, volume_count, use_hwrt_shadows, p_rt_shadows, full_color, full_depth, full_size, low_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, custom_ad, custom_em, dir_shadow_rd, dir_light_buf, shadow_atlas_rd, omni_light_buf, spot_light_buf, area_light_buf, area_atlas_rd, u);
+		_render_volumetric(cb, cd, tex, p_cloud_rid, has_sky_cloud, volume_count, use_hwrt_shadows, probe_jobs, p_rt_shadows, gi_cfg, full_color, full_depth, full_size, low_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, custom_ad, custom_em, dir_shadow_rd, dir_light_buf, shadow_atlas_rd, omni_light_buf, spot_light_buf, area_light_buf, area_atlas_rd, u);
 	} else if (cb->raw_color.is_valid() || cb->history_valid) {
 		// Free unused volumetric buffers and clear stale history_valid so transparents never sample frozen clouds.
 		cb->free_volumetric_buffers();

@@ -4,6 +4,8 @@
 
 #VERSION_DEFINES
 
+#include "rt_common_inc.glsl"
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 vec3 safe_normalize(vec3 v, vec3 fallback) {
@@ -49,6 +51,15 @@ layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D output_
 layout(rg16f, set = 0, binding = 10) uniform restrict writeonly image2D output_moments;
 layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D output_atrous_irrad;
 layout(rgba16f, set = 0, binding = 12) uniform restrict writeonly image2D output_atrous_sh_dir;
+layout(set = 0, binding = 14) uniform sampler2D velocity_buffer;
+layout(set = 0, binding = 15, std430) restrict readonly buffer SharcKeysBuffer {
+	uint keys[];
+}
+sharc_keys;
+layout(set = 0, binding = 16, std430) restrict readonly buffer SharcResolvedBuffer {
+	vec4 resolved[];
+}
+sharc_resolved;
 
 layout(set = 0, binding = 13, std140) uniform TemporalParams {
 	mat4 inv_projection;
@@ -60,9 +71,52 @@ layout(set = 0, binding = 13, std140) uniform TemporalParams {
 	uint history_valid;
 	float max_history_weight;
 	uint half_res;
-	uint pad0;
+	uint flags; // bit 0: has_velocity, bit 1: has_sharc
+	float sharc_cell_size;
+	float pad1;
+	float pad2;
+	float pad3;
 }
 params;
+
+bool denoise_sharc_query_level(vec3 world_pos, uint nface, uint level, float cell_size, out vec3 out_irrad) {
+	uint base_slot, checksum;
+	sharc_compute_level_hash(world_pos, nface, level, cell_size, base_slot, checksum);
+	for (uint p = 0u; p < SHARC_MAX_PROBES; ++p) {
+		uint slot = (base_slot + p) & SHARC_MASK;
+		if (sharc_keys.keys[slot] == checksum) {
+			vec4 val = sharc_resolved.resolved[slot];
+			if (val.a > 0.5) {
+				out_irrad = val.rgb;
+				return true;
+			}
+			out_irrad = vec3(0.0);
+			return false;
+		}
+	}
+	out_irrad = vec3(0.0);
+	return false;
+}
+
+bool denoise_sharc_query(vec3 world_pos, vec3 world_normal, out vec3 out_irrad) {
+	if (!bool(params.flags & 2u)) {
+		out_irrad = vec3(0.0);
+		return false;
+	}
+	uint level = sharc_compute_level(world_pos, params.cam_transform[3].xyz, params.sharc_cell_size);
+	uint nface = sharc_quantize_normal(world_normal);
+	if (denoise_sharc_query_level(world_pos, nface, level, params.sharc_cell_size, out_irrad)) {
+		return true;
+	}
+	if (level < SHARC_MAX_LEVEL && denoise_sharc_query_level(world_pos, nface, level + 1u, params.sharc_cell_size, out_irrad)) {
+		return true;
+	}
+	if (level + 2u <= SHARC_MAX_LEVEL && denoise_sharc_query_level(world_pos, nface, level + 2u, params.sharc_cell_size, out_irrad)) {
+		return true;
+	}
+	out_irrad = vec3(0.0);
+	return false;
+}
 
 ivec2 to_full_pixel(ivec2 p) {
 	ivec2 fp = (params.half_res != 0u) ? (p * 2) : p;
@@ -106,6 +160,7 @@ void main() {
 	vec3 cur_view_pos = reconstruct_view_pos(uv, depth);
 	vec3 cur_view_normal = decode_view_normal(texelFetch(normal_roughness_buffer, full_pixel, 0).xyz);
 	vec3 cur_world_normal = safe_normalize(mat3(params.cam_transform) * cur_view_normal, vec3(0.0, 1.0, 0.0));
+	vec3 cur_world_pos = (params.cam_transform * vec4(cur_view_pos, 1.0)).xyz;
 
 	// 5x5 geometry-aware bilateral neighborhood statistics in Reinhard-compressed space.
 	vec3 m1 = cur_comp;
@@ -163,54 +218,82 @@ void main() {
 	if (params.history_valid != 0u) {
 		vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 		vec4 prev_clip = params.reprojection * cur_clip;
-		if (prev_clip.w > 1e-5) {
-			vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-			vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
-			if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0) {
-				float expected_prev_lin_z = linearize_prev_depth(prev_ndc.z);
+		bool static_valid = (prev_clip.w > 1e-5);
+		vec3 prev_ndc = static_valid ? (prev_clip.xyz / prev_clip.w) : vec3(-2.0);
+		bool static_in_z = static_valid && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0;
+		vec2 static_surf_uv = prev_ndc.xy * 0.5 + 0.5;
+		vec2 surf_uv = static_surf_uv;
+		bool is_moving = false;
+		bool has_vel_uv = false;
+		if (bool(params.flags & 1u)) {
+			vec2 vel = texelFetch(velocity_buffer, full_pixel, 0).xy;
+			if (!any(isnan(vel)) && !any(isinf(vel))) {
+				surf_uv = uv + vel;
+				has_vel_uv = true;
+				is_moving = !static_in_z || length(surf_uv - static_surf_uv) > 0.0005;
+			}
+		}
+		if (all(greaterThanEqual(surf_uv, vec2(0.0))) && all(lessThanEqual(surf_uv, vec2(1.0))) && (is_moving ? has_vel_uv : static_in_z)) {
+			float cur_lin_z = abs(cur_view_pos.z);
+			float expected_prev_lin_z = static_in_z ? linearize_prev_depth(prev_ndc.z) : cur_lin_z;
+			float max_depth_diff = is_moving ? 0.16 : 0.06;
+			float min_n_dot = is_moving ? 0.45 : 0.72;
 
-				// Explicit 2x2 bilateral bilinear fetch: never mixes foreground & background texels across silhouettes!
-				vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
-				ivec2 base_p = ivec2(floor(fc));
-				vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
+			// Explicit 2x2 bilateral bilinear fetch: never mixes foreground & background texels across silhouettes!
+			vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
+			ivec2 base_p = ivec2(floor(fc));
+			vec2 f = clamp(fc - vec2(base_p), vec2(0.0), vec2(1.0));
 
-				float hw_sum = 0.0;
-				for (int dy = 0; dy <= 1; dy++) {
-					for (int dx = 0; dx <= 1; dx++) {
-						ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
-						vec4 prev_nd = texelFetch(prev_guides_buffer, tp, 0);
-						float prev_lin_z = prev_nd.w;
-						if (prev_lin_z <= 0.0) {
-							continue;
-						}
-						float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
-						if (depth_diff <= 0.06 && dot(cur_world_normal, prev_nd.xyz) >= 0.72) {
-							float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-							hist_irrad += texelFetch(history_irrad, tp, 0) * bw;
-							hist_sh += texelFetch(history_sh_dir, tp, 0) * bw;
-							prev_m += texelFetch(prev_moments_buffer, tp, 0).rg * bw;
-							hw_sum += bw;
-						}
+			float hw_sum = 0.0;
+			for (int dy = 0; dy <= 1; dy++) {
+				for (int dx = 0; dx <= 1; dx++) {
+					ivec2 tp = clamp(base_p + ivec2(dx, dy), ivec2(0), params.trace_size - ivec2(1));
+					vec4 prev_nd = texelFetch(prev_guides_buffer, tp, 0);
+					float prev_lin_z = prev_nd.w;
+					if (prev_lin_z <= 0.0) {
+						continue;
+					}
+					float depth_diff = abs(expected_prev_lin_z - prev_lin_z) / max(expected_prev_lin_z, 0.05);
+					if (is_moving) {
+						float depth_diff_view = abs(cur_lin_z - prev_lin_z) / max(cur_lin_z, 0.05);
+						depth_diff = min(depth_diff, depth_diff_view);
+					}
+					if (depth_diff <= max_depth_diff && dot(cur_world_normal, prev_nd.xyz) >= min_n_dot) {
+						float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+						hist_irrad += texelFetch(history_irrad, tp, 0) * bw;
+						hist_sh += texelFetch(history_sh_dir, tp, 0) * bw;
+						prev_m += texelFetch(prev_moments_buffer, tp, 0).rg * bw;
+						hw_sum += bw;
 					}
 				}
-				if (hw_sum > 1e-4) {
-					float inv_hw = 1.0 / hw_sum;
-					hist_irrad *= inv_hw;
-					hist_sh *= inv_hw;
-					prev_m *= inv_hw;
-					valid_hist = true;
-				}
+			}
+			if (hw_sum > 1e-4) {
+				float inv_hw = 1.0 / hw_sum;
+				hist_irrad *= inv_hw;
+				hist_sh *= inv_hw;
+				prev_m *= inv_hw;
+				valid_hist = true;
 			}
 		}
 	}
 
 	if (!valid_hist) {
 		vec3 seed_rgb = rt_decompress(spatial_mean_comp);
-		float seed_lum = rt_luma(spatial_mean_comp);
-		imageStore(output_history_irrad, pixel_pos, vec4(seed_rgb, 1.0));
+		float seed_cnt = 1.0;
+		float seed_var = max(spatial_var, 0.08);
+		vec3 sharc_irrad;
+		if (denoise_sharc_query(cur_world_pos, cur_world_normal, sharc_irrad)) {
+			// Seed disoccluded pixels from converged world-space SHaRC cache so newly uncovered
+			// indoor regions never flash black before ReSTIR temporal reservoirs lock on.
+			seed_rgb = mix(seed_rgb, sharc_irrad, 0.75);
+			seed_cnt = 2.0;
+			seed_var = max(spatial_var * 0.5, 0.04);
+		}
+		float seed_lum = rt_luma(rt_compress(seed_rgb));
+		imageStore(output_history_irrad, pixel_pos, vec4(seed_rgb, seed_cnt));
 		imageStore(output_history_sh_dir, pixel_pos, spatial_sh_mean);
-		imageStore(output_moments, pixel_pos, vec4(seed_lum, seed_lum * seed_lum + spatial_var, 0.0, 0.0));
-		imageStore(output_atrous_irrad, pixel_pos, vec4(seed_rgb, max(spatial_var, 0.08)));
+		imageStore(output_moments, pixel_pos, vec4(seed_lum, seed_lum * seed_lum + seed_var, 0.0, 0.0));
+		imageStore(output_atrous_irrad, pixel_pos, vec4(seed_rgb, seed_var));
 		imageStore(output_atrous_sh_dir, pixel_pos, spatial_sh_mean);
 		return;
 	}
@@ -221,6 +304,17 @@ void main() {
 	// Firefly suppression on incoming ReSTIR sample + wide anti-lag history guard.
 	vec3 cur_upper = max(spatial_mean_comp + spatial_sigma * 2.8 + vec3(0.15), hist_comp + vec3(0.28));
 	vec3 safe_cur_comp = min(cur_comp, min(cur_upper, vec3(0.999)));
+
+	// During the first few frames after disocclusion, guard against 1-spp dark misses flashing black.
+	if (hist_len < 4.0) {
+		vec3 sharc_irrad;
+		if (denoise_sharc_query(cur_world_pos, cur_world_normal, sharc_irrad)) {
+			vec3 sharc_comp = rt_compress(sharc_irrad);
+			if (rt_luma(safe_cur_comp) < rt_luma(sharc_comp) * 0.25) {
+				safe_cur_comp = mix(safe_cur_comp, sharc_comp, 0.35);
+			}
+		}
+	}
 
 	vec3 wide_pad = spatial_sigma * 3.5 + vec3(0.18);
 	vec3 clamped_hist_comp = clamp(hist_comp, max(spatial_mean_comp - wide_pad, vec3(0.0)), min(spatial_mean_comp + wide_pad, vec3(0.999)));
@@ -454,6 +548,7 @@ layout(set = 0, binding = 5) uniform sampler2D normal_roughness_buffer;
 layout(set = 0, binding = 6) uniform sampler2D prev_guides_buffer;
 layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D out_stab_irrad;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D out_stab_sh;
+layout(set = 0, binding = 10) uniform sampler2D velocity_buffer;
 
 layout(set = 0, binding = 9, std140) uniform StabilizeParams {
 	mat4 inv_projection;
@@ -465,7 +560,7 @@ layout(set = 0, binding = 9, std140) uniform StabilizeParams {
 	uint history_valid;
 	uint half_res;
 	float blend_factor;
-	uint pad0;
+	uint has_velocity;
 }
 params;
 
@@ -516,20 +611,31 @@ void main() {
 
 	vec4 cur_clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec4 prev_clip = params.reprojection * cur_clip;
-	if (prev_clip.w <= 1e-5) {
-		imageStore(out_stab_irrad, pixel_pos, vec4(cur_rgb, 1.0));
-		imageStore(out_stab_sh, pixel_pos, cur_sh);
-		return;
+	bool static_valid = (prev_clip.w > 1e-5);
+	vec3 prev_ndc = static_valid ? (prev_clip.xyz / prev_clip.w) : vec3(-2.0);
+	bool static_in_z = static_valid && prev_ndc.z > 0.0 && prev_ndc.z <= 1.0;
+	vec2 static_surf_uv = prev_ndc.xy * 0.5 + 0.5;
+	vec2 surf_uv = static_surf_uv;
+	bool is_moving = false;
+	bool has_vel_uv = false;
+	if (params.has_velocity != 0u) {
+		vec2 vel = texelFetch(velocity_buffer, full_pixel, 0).xy;
+		if (!any(isnan(vel)) && !any(isinf(vel))) {
+			surf_uv = uv + vel;
+			has_vel_uv = true;
+			is_moving = !static_in_z || length(surf_uv - static_surf_uv) > 0.0005;
+		}
 	}
-	vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-	vec2 surf_uv = prev_ndc.xy * 0.5 + 0.5;
-	if (any(lessThan(surf_uv, vec2(0.0))) || any(greaterThan(surf_uv, vec2(1.0))) || prev_ndc.z <= 0.0 || prev_ndc.z > 1.0) {
+	if (any(lessThan(surf_uv, vec2(0.0))) || any(greaterThan(surf_uv, vec2(1.0))) || !(is_moving ? has_vel_uv : static_in_z)) {
 		imageStore(out_stab_irrad, pixel_pos, vec4(cur_rgb, 1.0));
 		imageStore(out_stab_sh, pixel_pos, cur_sh);
 		return;
 	}
 
-	float expected_z = linearize_prev_depth(prev_ndc.z);
+	float cur_lin_z = abs(cur_view_pos.z);
+	float expected_z = static_in_z ? linearize_prev_depth(prev_ndc.z) : cur_lin_z;
+	float max_z_diff = is_moving ? 0.16 : 0.06;
+	float min_n_dot = is_moving ? 0.45 : 0.72;
 
 	// Explicit 2x2 bilateral bilinear history fetch eliminates moving-camera silhouette halos!
 	vec2 fc = (params.half_res != 0u) ? ((surf_uv * vec2(params.full_size) - 0.5) * 0.5) : (surf_uv * vec2(params.full_size) - 0.5);
@@ -547,7 +653,11 @@ void main() {
 				continue;
 			}
 			float z_diff = abs(expected_z - prev_nd.w) / max(expected_z, 0.05);
-			if (z_diff <= 0.06 && dot(cur_world_n, prev_nd.xyz) >= 0.72) {
+			if (is_moving) {
+				float z_diff_view = abs(cur_lin_z - prev_nd.w) / max(cur_lin_z, 0.05);
+				z_diff = min(z_diff, z_diff_view);
+			}
+			if (z_diff <= max_z_diff && dot(cur_world_n, prev_nd.xyz) >= min_n_dot) {
 				float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
 				prev_rgb += max(texelFetch(prev_stab_irrad, tp, 0).rgb, vec3(0.0)) * bw;
 				prev_sh += texelFetch(prev_stab_sh, tp, 0) * bw;
