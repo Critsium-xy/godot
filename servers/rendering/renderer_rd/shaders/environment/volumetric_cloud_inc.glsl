@@ -881,15 +881,19 @@ vec4 vc_march_god_rays(
 		float t_plane = (vc.cloud_floor - pos.y) / dy;
 		vec2 hit_xz = pos.xz + vc.sun_direction.xz * t_plane;
 		vec2 uv = (hit_xz - vc.shadow_map_bounds.xy) * vc.shadow_map_bounds.z + 0.5;
-		if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+		// Keep samples inside the inscribed circle (r <= 0.42) so god rays never sample the 8%
+		// border fade-to-1.0 in volumetric_cloud_shadow.glsl and never produce rectangular step rings.
+		float uv_r = length(uv - vec2(0.5));
+		if (uv_r >= 0.42) {
 			continue;
 		}
+		float radial_w = smoothstep(0.42, 0.30, uv_r);
 
 		float raw_s = textureLod(cloud_shadow_tex, uv, 0.0).r;
 		float lit = smoothstep(thr_lo, thr_hi, raw_s);
 		float h_atten = exp(-max(pos.y, 0.0) / h_scale) * smoothstep(shaft_top, vc.cloud_floor * 0.90, pos.y);
 		float dist_atten = exp(-t * 0.000055);
-		float w = h_atten * dist_atten * ds;
+		float w = h_atten * dist_atten * ds * radial_w;
 		lit_accum += lit * w;
 		shadow_accum += (1.0 - lit) * w;
 	}

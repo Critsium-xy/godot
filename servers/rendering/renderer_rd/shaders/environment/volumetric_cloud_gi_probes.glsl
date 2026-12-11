@@ -313,7 +313,7 @@ void main() {
 		vec3 ray_dir = normalize(vec3(sin_theta * cos(phi), cos_theta, sin_theta * sin(phi)));
 
 		rayQueryEXT rq;
-		rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, HWRT_MASK_OPAQUE_REFLECTION, world_pos, 0.01, ray_dir, max_d);
+		rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, HWRT_MASK_OPAQUE_GI, world_pos, 0.01, ray_dir, max_d);
 		while (rayQueryProceedEXT(rq)) {
 			if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 				uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);

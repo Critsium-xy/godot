@@ -61,6 +61,7 @@ public:
 		MASK_TRANSLUCENT_REFLECTION = (1 << 3),
 		MASK_ALL_REFLECTION = MASK_OPAQUE_REFLECTION | MASK_TRANSLUCENT_REFLECTION,
 		MASK_OPAQUE_AO = (1 << 4),
+		MASK_OPAQUE_GI = (1 << 5),
 	};
 
 	enum GeometryFlags : uint32_t {
@@ -252,7 +253,7 @@ public:
 	void set_bindless_block(BindlessBlock *p_bindless_block) { bindless_block = p_bindless_block; }
 	BindlessBlock *get_bindless_block() const { return bindless_block; }
 
-	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false, bool p_include_ao = false);
+	void update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible = true, bool p_include_reflections = false, bool p_include_ao = false, bool p_include_gi = false);
 	bool is_valid() const { return tlas_valid && ring_slots[current_ring_slot].tlas.is_valid(); }
 
 	RID get_tlas() const { return ring_slots[current_ring_slot].tlas; }

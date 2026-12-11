@@ -2252,6 +2252,9 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceForwardMobile *inst = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
+		if (inst->data && inst->data->raytracing_only) {
+			continue;
+		}
 
 		Vector3 center = inst->transform.origin;
 		if (p_render_data->scene_data->cam_orthogonal) {

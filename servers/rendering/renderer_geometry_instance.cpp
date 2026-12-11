@@ -142,6 +142,10 @@ void RenderGeometryInstanceBase::set_raytraced_reflection_mode(RSE::InstanceRayT
 	data->raytraced_reflection_mode = p_mode;
 }
 
+void RenderGeometryInstanceBase::set_raytracing_only(bool p_enable) {
+	data->raytracing_only = p_enable;
+}
+
 void RenderGeometryInstanceBase::reset_motion_vectors() {
 }
 

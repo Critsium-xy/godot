@@ -443,6 +443,7 @@ public:
 		bool baked_light : 1; // This flag is only to know if it actually did use baked light.
 		bool dynamic_gi : 1; // Same as above for dynamic objects.
 		bool hddagi_rigid : 1;
+		bool raytracing_only : 1;
 		bool redraw_if_visible : 1;
 
 		Instance *lightmap = nullptr;
@@ -586,6 +587,7 @@ public:
 			baked_light = true;
 			dynamic_gi = false;
 			hddagi_rigid = false;
+			raytracing_only = false;
 			redraw_if_visible = false;
 
 			lightmap_slice_index = 0;

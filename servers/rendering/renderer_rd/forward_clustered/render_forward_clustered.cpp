@@ -1262,6 +1262,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
+		if (inst->data && inst->data->raytracing_only) {
+			continue;
+		}
 
 		Vector3 center = inst->transform.origin;
 		if (p_render_data->scene_data->cam_orthogonal) {
@@ -2463,7 +2466,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 
 		// Build shared HWRTScene TLAS once per frame for RT Shadows, RT Reflections, RTAO, RTGI, DLSS-RR Guides, and RT Scene Debug Views.
-		hwrt_scene->update(p_render_data, run_rt_shadows ? rt_settings.colored_translucent_shadows : false, run_rt_reflections || run_rt_gi || run_rt_scene_debug || p_dlss_rr_skip_svgf, run_rt_ao);
+		hwrt_scene->update(p_render_data, run_rt_shadows ? rt_settings.colored_translucent_shadows : false, run_rt_reflections || run_rt_scene_debug || p_dlss_rr_skip_svgf, run_rt_ao, run_rt_gi);
 
 		if (hwrt_scene->is_valid()) {
 			if (run_rt_ao) {

@@ -1340,6 +1340,9 @@ void RasterizerSceneGLES3::_fill_render_list(RenderListType p_render_list, const
 
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceGLES3 *inst = static_cast<GeometryInstanceGLES3 *>((*p_render_data->instances)[i]);
+		if (inst->data && inst->data->raytracing_only) {
+			continue;
+		}
 
 		Vector3 center = inst->transform.origin;
 		if (p_render_data->cam_orthogonal) {

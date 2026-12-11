@@ -413,7 +413,7 @@ void HWRTScene::_ensure_material_buffer_capacity(FrameRingSlot &r_slot, uint32_t
 	r_slot.material_buffer_capacity = r_slot.material_buffer.is_valid() ? new_cap : 0;
 }
 
-void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections, bool p_include_ao) {
+void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translucent_from_visible, bool p_include_reflections, bool p_include_ao, bool p_include_gi) {
 	tlas_valid = false;
 	if (!is_supported() || !p_render_data) {
 		return;
@@ -606,7 +606,10 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			return;
 		}
 		const bool instance_casts_shadows = ginst->data->cast_shadows;
-		if (!instance_casts_shadows && !p_include_reflections && !p_include_ao) {
+		const bool instance_gi_enabled = ginst->data->use_baked_light || ginst->data->use_dynamic_gi;
+		const bool want_gi = p_include_gi && instance_gi_enabled;
+		const bool want_ao = p_include_ao && instance_gi_enabled;
+		if (!instance_casts_shadows && !p_include_reflections && !want_ao && !want_gi) {
 			return;
 		}
 
@@ -633,10 +636,15 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			// vertices on a flat y=0 plane; exclude them from AO/reflections/GI too so they never inject
 			// a ghost plane into secondary rays.
 			if (!mat_rt.uses_skip_vertex_transform) {
-				if (p_include_reflections && p_allow_refl_proxy) {
-					r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
+				if (p_allow_refl_proxy) {
+					if (p_include_reflections) {
+						r_refl_mask |= mat_rt.is_transparent ? MASK_TRANSLUCENT_REFLECTION : MASK_OPAQUE_REFLECTION;
+					}
+					if (want_gi && !mat_rt.is_transparent) {
+						r_refl_mask |= MASK_OPAQUE_GI;
+					}
 				}
-				if (p_include_ao && !mat_rt.is_transparent) {
+				if (want_ao && !mat_rt.is_transparent) {
 					r_ao_mask |= MASK_OPAQUE_AO;
 				}
 			}
@@ -651,11 +659,12 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 			const float inst_dist = dist_to_aabb(ginst->transformed_aabb);
 			const float aabb_diag = ginst->transformed_aabb.size.length();
 			const bool allow_refl_proxy = (min_proxy_size <= 0.0f) || (aabb_diag >= min_proxy_size);
-			if (!instance_casts_shadows && !p_include_ao && !allow_refl_proxy) {
+			const bool want_refl_or_gi = p_include_reflections || want_gi;
+			if (!instance_casts_shadows && !want_ao && !allow_refl_proxy) {
 				last_stats.culled_small_instances++;
 				return;
 			}
-			if (!instance_casts_shadows && !p_include_ao && p_include_reflections && inst_dist > refl_max_distance) {
+			if (!instance_casts_shadows && !want_ao && want_refl_or_gi && inst_dist > refl_max_distance) {
 				last_stats.culled_distance_instances++;
 				return;
 			}
@@ -693,7 +702,7 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 				const uint8_t lod0_mask = shadow_mask | ao_mask;
 				const uint8_t full_mask = lod0_mask | refl_mask;
 				if (full_mask == 0) {
-					if (p_include_reflections && !allow_refl_proxy) {
+					if (want_refl_or_gi && !allow_refl_proxy) {
 						last_stats.culled_small_instances++;
 					}
 					continue;
@@ -942,8 +951,8 @@ void HWRTScene::update(const RenderDataRD *p_render_data, bool p_include_translu
 		}
 	}
 
-	// 4. Collect off-screen/behind-camera nearby instances for ray-traced reflections and RTAO.
-	if ((p_include_reflections || p_include_ao) && p_render_data->rt_extra_reflection_instances) {
+	// 4. Collect off-screen/behind-camera nearby instances for ray-traced reflections, RTGI, and RTAO.
+	if ((p_include_reflections || p_include_ao || p_include_gi) && p_render_data->rt_extra_reflection_instances) {
 		const LocalVector<RenderGeometryInstance *> &extra_refl = *p_render_data->rt_extra_reflection_instances;
 		for (uint32_t i = 0; i < extra_refl.size(); i++) {
 			const RenderGeometryInstance *gi = extra_refl[i];

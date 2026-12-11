@@ -369,7 +369,7 @@ bool check_sample_visibility(vec3 origin, GIReservoir s) {
 			vis_rq,
 			hwrt_tlas,
 			gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-			HWRT_MASK_OPAQUE_REFLECTION,
+			HWRT_MASK_OPAQUE_GI,
 			origin,
 			0.015,
 			dir,
@@ -924,7 +924,7 @@ GIHitInfo trace_gi_ray(vec3 origin, vec3 dir, float t_min, float t_max) {
 	info.metallic = 0.0;
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, HWRT_MASK_OPAQUE_REFLECTION, origin, t_min, dir, t_max);
+	rayQueryInitializeEXT(rq, hwrt_tlas, gl_RayFlagsNoneEXT, HWRT_MASK_OPAQUE_GI, origin, t_min, dir, t_max);
 
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
