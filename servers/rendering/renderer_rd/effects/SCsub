@@ -92,3 +92,25 @@ env.servers_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.
 env.Depends(module_obj, thirdparty_obj)
+
+# NekoSR embeds its validated SPIR-V and DXIL. Do not run its shaders through RD.
+if env["vulkan"] or env["d3d12"]:
+    ns = env.Clone()
+    ns.disable_warnings()
+    ns_src = ["#thirdparty/nekosr/native.cpp"]
+    if env.msvc:
+        ns.Append(CXXFLAGS=["/EHsc"], CPPDEFINES=["NOMINMAX"])
+    else:
+        ns.Append(CXXFLAGS=["-fexceptions"])
+    if env["vulkan"]:
+        ns_src.append("#thirdparty/nekosr/phaselab.cpp")
+        ns.Prepend(CPPPATH=["#thirdparty/vulkan/include"])
+        if env["use_volk"]:
+            ns.AppendUnique(CPPDEFINES=["USE_VOLK"])
+            ns.Prepend(CPPPATH=["#thirdparty/volk"])
+    if env["d3d12"]:
+        ns_src.append("#thirdparty/nekosr/d3d12/phaselab12.cpp")
+        ns.Prepend(CPPPATH=["#thirdparty/directx_headers/include/directx"])
+    ns_obj = []
+    ns.add_source_files(ns_obj, ns_src)
+    env.servers_sources += ns_obj

@@ -104,10 +104,15 @@ public:
 class RenderSceneBuffers : public RefCounted {
 	GDCLASS(RenderSceneBuffers, RefCounted);
 
+	uint64_t temporal_generation = 0;
+
 protected:
 	static void _bind_methods();
 
 public:
+	void invalidate_temporal_history() { temporal_generation++; }
+	uint64_t get_temporal_generation() const { return temporal_generation; }
+
 	RenderSceneBuffers() {}
 	virtual ~RenderSceneBuffers() {}
 

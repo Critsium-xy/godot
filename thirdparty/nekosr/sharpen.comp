@@ -1,0 +1,27 @@
+// Five-tap, range-limited sharpening. Read an immutable pre-sharpen surface
+// so neighboring workgroups never read each other's writes.
+vec3 fetchLinear(ivec2 p){
+    p=clamp(p,ivec2(0),dim-1);
+    int j=scratchStart()+2*(p.y*dim.x+p.x);
+    return vec3(unpackHalf2x16(jobs[j]),unpackHalf2x16(jobs[j+1]).x);
+}
+void main(){
+    ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(id,dim)))return;
+    vec3 c=fetchLinear(id);
+    vec3 a=fetchLinear(id+ivec2(1,0)),b=fetchLinear(id-ivec2(1,0));
+    vec3 d=fetchLinear(id+ivec2(0,1)),e=fetchLinear(id-ivec2(0,1));
+    vec3 lo=min(c,min(min(a,b),min(d,e))),hi=max(c,max(max(a,b),max(d,e)));
+    vec3 diff=c-.25*(a+b+d+e);
+    vec3 range=hi-lo;
+    float strength=intBitsToFloat(pc.flags.w);
+    // Limit boost near high contrast boundaries. Preserve constant patches.
+    float rel=dot(range,vec3(.2126,.7152,.0722))/max(.00001,dot(hi+lo,vec3(.2126,.7152,.0722)));
+    vec3 outc=c+diff*(strength*(1.-.75*rel));
+    outc=clamp(outc,lo-.06*range,hi+.06*range);
+#if HDR
+    imageStore(colorOut,id,vec4(clamp(outc,0.,65504.),1.));
+#else
+    imageStore(colorOut,id,vec4(clamp(outc,0.,1.),1.));
+#endif
+}

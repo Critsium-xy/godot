@@ -3839,9 +3839,7 @@ bool GI::is_using_half_resolution(const Ref<RenderSceneBuffersRD> &p_render_buff
 	if (p_render_buffers.is_valid() && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/gi/full_resolution_with_temporal_upscaling")) {
 		const RSE::ViewportScaling3DMode scale_mode = p_render_buffers->get_scaling_3d_mode();
 		const bool is_temporal_upscaler =
-				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS ||
-				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 ||
-				scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+				RSE::scaling_3d_mode_type(scale_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL;
 		if (is_temporal_upscaler) {
 			const Size2i internal_size = p_render_buffers->get_internal_size();
 			const Size2i target_size = p_render_buffers->get_target_size();

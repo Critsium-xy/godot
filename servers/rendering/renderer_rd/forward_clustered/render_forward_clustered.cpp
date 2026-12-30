@@ -214,6 +214,12 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		cluster_builder = nullptr;
 	}
 
+	nekosr.unref();
+	last_fallback_frame = 0;
+	last_fallback_generation = 0;
+	if (render_buffers) {
+		render_buffers->clear_context(SNAME("NekoSR"));
+	}
 	if (fsr2_context) {
 		memdelete(fsr2_context);
 		fsr2_context = nullptr;
@@ -2854,6 +2860,8 @@ void RenderForwardClustered::_free_rt_viewport_state(RenderSceneBuffersRD *p_ren
 
 RenderForwardClustered::Scale3DMode RenderForwardClustered::_resolve_scale_3d_mode(Ref<RenderSceneBuffersRD> p_render_buffers) const {
 	switch (p_render_buffers->get_scaling_3d_mode()) {
+		case RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR:
+			return SCALE_3D_NEKOSR;
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
 			return SCALE_3D_FSR2;
 		case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
@@ -2900,8 +2908,46 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 #endif
 	}
 
+	if (p_scale_type == SCALE_3D_NEKOSR) {
+		if (rb_data->nekosr.is_valid() && rb_data->nekosr->is_prepared()) {
+			RD::get_singleton()->draw_command_begin_label("NekoSR");
+			RENDER_TIMESTAMP("NekoSR");
+			const bool path_traced = p_dlss_rr.skip_mvec_decode;
+			RID velocity = rb->get_velocity_buffer(false, 0);
+			if (!path_traced) {
+				velocity = rb->create_texture(SNAME("NekoSR"), SNAME("motion"), RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+				if (velocity.is_valid() && !motion_vectors_store->process(rb,
+							p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
+							p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, velocity)) {
+					velocity = RID();
+				}
+			}
+			bool queued = rb_data->nekosr->enqueue(p_render_data, velocity, path_traced, p_time_step);
+			RD::get_singleton()->draw_command_end_label();
+			if (queued) {
+				rb->set_upscaler_ready(true);
+				return;
+			}
+		}
+		WARN_PRINT_ONCE("NekoSR unavailable for this view. Falling back to FSR2.");
+		p_scale_type = SCALE_3D_FSR2;
+	}
+
 	if (p_scale_type == SCALE_3D_FSR2) {
 		rb_data->ensure_fsr2(fsr2_effect);
+
+		bool reset_fallback = false;
+		if (rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR) {
+			// A retained FSR2 context may still contain an earlier fallback's history.
+			const uint64_t frame = RSG::rasterizer->get_frame_number();
+			reset_fallback = rb_data->last_fallback_frame == 0 || rb_data->last_fallback_frame + 1 != frame ||
+					rb_data->last_fallback_generation != rb->get_temporal_generation();
+			rb_data->last_fallback_frame = frame;
+			rb_data->last_fallback_generation = rb->get_temporal_generation();
+			if (reset_fallback) {
+				print_verbose("NekoSR: reset FSR2 fallback");
+			}
+		}
 
 		RID exposure;
 		if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
@@ -2931,7 +2977,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			params.fovy = fovy;
 			params.jitter = jitter;
 			params.delta_time = float(p_time_step);
-			params.reset_accumulation = false; // FIXME: The engine does not provide a way to reset the accumulation.
+			params.reset_accumulation = reset_fallback;
 
 			Projection correction;
 			correction.set_depth_correction(true, true, false);
@@ -4079,6 +4125,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
+	if (scale_type == SCALE_3D_NEKOSR && !is_reflection_probe && rb_data.is_valid()) {
+		if (rb_data->nekosr.is_null()) {
+			rb_data->nekosr.instantiate();
+		}
+		rb_data->nekosr->prepare(p_render_data, copy_effects);
+	}
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");

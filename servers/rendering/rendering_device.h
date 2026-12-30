@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/object/ref_counted.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
@@ -1919,6 +1920,8 @@ private:
 
 		RDD::QueryPoolID timestamp_pool;
 
+		// Keep native callback state alive until this frame has retired on the GPU.
+		LocalVector<Ref<RefCounted>> callback_refs;
 		TightLocalVector<String> timestamp_names;
 		TightLocalVector<uint64_t> timestamp_cpu_values;
 		uint32_t timestamp_count = 0;
@@ -2006,6 +2009,12 @@ public:
 	void swap_buffers(bool p_present);
 
 	uint32_t get_frame_delay() const;
+	uint32_t get_recording_frame_slot() const { return frame; }
+	void retain_for_frame(const Ref<RefCounted> &p_ref) {
+		// Holding a reference until slot reuse does not require a flush.
+		// Requesting one here would keep an idle render loop drawing.
+		frames[frame].callback_refs.push_back(p_ref);
+	}
 
 	void submit();
 	void sync();

@@ -2943,6 +2943,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_NEAREST);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_MAX);
 
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_UPDATE_DISABLED);
@@ -3863,7 +3864,7 @@ void RenderingServer::init() {
 		String mode_hints_metal;
 		String mode_hints_dlss;
 		{
-			Vector<String> mode_hints_arr = { "Nearest (Fastest):5", "Bilinear (Fastest):0", "FSR 1.0 (Fast):1", "FSR 2.2 (Slow):2" };
+			Vector<String> mode_hints_arr = { "Nearest (Fastest):5", "Bilinear (Fastest):0", "FSR 1.0 (Fast):1", "FSR 2.2 (Slow):2", "NekoSR (Temporal):7" };
 			mode_hints = String(",").join(mode_hints_arr);
 
 			Vector<String> mode_hints_arr_dlss = mode_hints_arr;
@@ -3881,6 +3882,7 @@ void RenderingServer::init() {
 		// DLSS is only available through NVIDIA Streamline, which is Windows-only.
 		GLOBAL_DEF_NOVAL(PropertyInfo(Variant::INT, "rendering/scaling_3d/mode.windows", PROPERTY_HINT_ENUM, mode_hints_dlss), 0);
 	}
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/scaling_3d/nekosr_mode", PROPERTY_HINT_ENUM, "Pair6,Layer6,Guard6,Fast6"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/scale", PROPERTY_HINT_RANGE, "0.1,2.0,0.0001"), 1.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), 0.2f);
 

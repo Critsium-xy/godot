@@ -1,0 +1,34 @@
+// A single workgroup meters a stratified 64 x 64 grid in scene-linear units.
+// Keep exposure out of the encoded radiance history and the returned image.
+shared float groupLog[64];
+void main(){
+    int lane=int(gl_LocalInvocationIndex);
+    if((pc.flags.x&1024)!=0){
+        if(lane==0){
+            float a=texelFetch(exposureMap,ivec2(0),0).x;
+            jobs[0]=floatBitsToUint((isnan(a)||isinf(a)||a<=0.)?1.:clamp(a,1./4096.,4096.));
+        }
+        return;
+    }
+    float total=0.;
+    for(int j=0;j<64;j++){
+        ivec2 pos=min(ivec2((vec2(lane,j)+.5)*vec2(low)/64.),low-1);
+        vec3 rgbScene=((pc.flags.x&4096)!=0?texelFetch(opaqueMap,pos,0).rgb:texelFetch(inColor,pos,0).rgb)/pc.optics.z;
+        float y=dot(rgbScene,vec3(.2126,.7152,.0722));
+        total+=log2((isnan(y)||isinf(y))?.18:clamp(y,1./65536.,65504.));
+    }
+    groupLog[lane]=total;
+    for(int k=32;k>0;k>>=1){
+        barrier();
+        if(lane<k)groupLog[lane]+=groupLog[lane+k];
+    }
+    if(lane==0){
+        float tgt=clamp(.18*exp2(-groupLog[0]/4096.),1./4096.,4096.);
+        float current=tgt;
+        if(frame>0&&pc.timeParams.y>0.){
+            float a=1.-exp2(-pc.timeParams.x/pc.timeParams.y);
+            current=exp2(mix(log2(uintBitsToFloat(jobs[0])),log2(tgt),a));
+        }
+        jobs[0]=floatBitsToUint(current);
+    }
+}

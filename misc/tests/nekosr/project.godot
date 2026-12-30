@@ -1,0 +1,20 @@
+config_version=5
+
+[application]
+config/name="NekoSR Check"
+run/main_scene="res://main.tscn"
+
+[display]
+window/size/viewport_width=960
+window/size/viewport_height=540
+window/vsync/vsync_mode=0
+
+[rendering]
+renderer/rendering_method="forward_plus"
+scaling_3d/mode=7
+scaling_3d/mode.windows=7
+raytracing/enabled=false
+rendering_device/pipeline_cache/enable=false
+scaling_3d/scale=0.5
+scaling_3d/nekosr_mode=1
+environment/defaults/default_clear_color=Color(0.03,0.045,0.075,1)

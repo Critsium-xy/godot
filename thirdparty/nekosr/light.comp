@@ -1,0 +1,87 @@
+vec3 tap(vec2 q,int k){
+    ivec2 b=ivec2(floor(q));vec2 f=fract(q);
+    vec4 v;float z0=1.e8,z1=0.;
+    for(int j=0;j<4;j++){
+        uvec2 a=records[indexOf(b+ivec2(j&1,j>>1),k)];
+        v[j]=lumin(rgb(a.x));
+        float z=unpackZ(a.y);z0=min(z0,z);z1=max(z1,z);
+    }
+    float span=max(max(v.x,v.y),max(v.z,v.w))-min(min(v.x,v.y),min(v.z,v.w));
+    return vec3(mix(mix(v.x,v.y,f.x),mix(v.z,v.w,f.x),f.y),span,z1>z0*1.03?-1.:z0);
+}
+// Estimate the first velocity difference on the input grid. The current
+// sample is at p+jitter, not the cell center. Fit two historical velocities
+// with a common origin and retain that origin for subpixel reconstruction.
+vec2 fitAcceleration(ivec2 p,int index){
+    vec2 v0=flowAt(index);
+    if(frame==0||dot(v0,v0)<.000004)return vec2(0.);
+    float z=unpackZ(records[index].y);
+    vec2 point=vec2(p)+positions[0].xy+v0;
+    vec2 acc=vec2(0.);
+    for(int k=1;k<=min(2,frame);k++){
+        vec2 h=locate(point,k);
+        float best=1.e8;int ix=-1;
+        ivec2 b=ivec2(floor(h));
+        for(int t=0;t<4;t++){
+            ivec2 u=b+ivec2(t&1,t>>1);int j=indexOf(u,k);
+            float dz=abs(unpackZ(records[j].y)-z)/z;
+            vec2 r=vec2(u)-h;float cost=dot(r,r)+50.*dz*dz;
+            if(validAt(u,k)&&dz<.045&&cost<best){best=cost;ix=j;}
+        }
+        if(ix<0)break;
+        vec2 v=flowAt(ix)/scaleAt(k);
+        vec2 slope=(v-v0)/float(k);
+        float weight=1.-smoothstep(.16,.55,length(slope));
+        acc=mix(acc,slope,(k==1?1.:.8)*weight);
+        point+=v;
+    }
+    return acc;
+}
+shared vec4 votes[64];
+shared vec2 smoothVote[64];
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    uint j=gl_LocalInvocationIndex;
+    if(path==5&&inside(p)){
+        int ix=indexOf(p,0);
+        jobs[fitIndex(ix)]=packHalf2x16(fitAcceleration(p,ix));
+    }
+    vec4 vote=vec4(0.);vec2 drift=vec2(0.);
+    if(frame>0&&all(lessThan(p,low))){
+        vec2 mv=flowAt(indexOf(p,0));
+        int k=dot(mv,mv)<.000004 ? min(4,min(frame,depthCount-1)):1;
+        vec2 q=locate(vec2(p)+mv*float(k),k);
+        vec3 a=tap(vec2(p)-positions[0].xy,0),b=tap(q,k);
+        if(a.z>0.&&abs(a.z-b.z)<.035*a.z&&all(greaterThanEqual(q,vec2(0.)))&&all(lessThan(q,vec2(extentAt(k)-1)))){
+            float diff=a.x-b.x;
+            float spread=max(a.y,b.y);
+            if(k>1){
+                // Bound the influence of isolated specular texels. Normalize
+                // the signed vote by texture contrast and the RGB8 noise floor.
+                float y=diff/(.005+.27*spread);
+                drift=vec2(clamp(y,-1.,1.),min(1.,abs(y)));
+            }
+            float adjusted=sign(diff)*max(0.,abs(diff)-.20*spread-.002);
+            float score=clamp(adjusted,-.055,.055);
+            vote=vec4(score,abs(score),smoothstep(.008,.033,abs(adjusted)),1.);
+        }
+    }
+    votes[j]=vote;smoothVote[j]=drift;
+    for(uint s=32u;s>0u;s>>=1u){
+        barrier();
+        if(j<s){votes[j]+=votes[j+s];smoothVote[j]+=smoothVote[j+s];}
+    }
+    if(j==0u){
+        vec4 s=votes[0];
+        float support=max(16.,s.w);
+        float signal=abs(s.x)/support;
+        float coverage=s.z/support;
+        float trust=max(smoothstep(.002,.009,signal)*smoothstep(.045,.24,coverage),smoothstep(.21,.50,coverage));
+        vec2 evidence=smoothVote[0];
+        float agreement=abs(evidence.x)/(evidence.y+3.);
+        float slow=smoothstep(.09,.32,abs(evidence.x)/support)*smoothstep(.33,.73,agreement);
+        trust=max(slow,trust);
+        int off=1;
+        jobs[off+int(gl_WorkGroupID.y*uint((low.x+7)/8)+gl_WorkGroupID.x)]=floatBitsToUint(trust);
+    }
+}

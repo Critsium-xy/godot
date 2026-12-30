@@ -1,0 +1,40 @@
+// Quantize magnitude before packing so half conversion modes cannot
+// send the two APIs to different pixels on a long trajectory.
+vec2 snapMotion(vec2 v){
+    uvec2 bits=floatBitsToUint(abs(v));
+    uvec2 rounded=(bits+4095u+((bits>>13u)&1u))&0xffffe000u;
+    vec2 m=uintBitsToFloat(rounded);
+    m=mix(m,roundEven(abs(v)*16777216.)*(1./16777216.),lessThan(bits,uvec2(0x38800000u)));
+    return sign(v)*m;
+}
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);if(!inside(p))return;
+    vec3 c=((pc.flags.x&4096)!=0?texelFetch(opaqueMap,p,0).rgb:texelFetch(inColor,p,0).rgb)/pc.optics.z;
+    float d=texelFetch(inDepth,p,0).x;
+    // Match the FSR2 convention for a display-resolution, unjittered MV grid.
+    ivec2 mp=p;
+    if((pc.flags.x&128)!=0){
+        vec2 uv=(vec2(p)+.5+positions[0].xy)/vec2(low);
+        mp=clamp(ivec2(floor(uv*vec2(dim))),ivec2(0),dim-1);
+    }
+    vec2 mv=texelFetch(inMotion,mp,0).xy*pc.motion.xy+pc.motion.zw;
+    if(any(isnan(c))||any(isinf(c)))c=vec3(0);
+    if(any(isnan(mv))||any(isinf(mv)))mv=vec2(0);
+    if((pc.flags.x&1)==0){
+        float reversed=(pc.flags.x&2)!=0?d:1.-d;
+        d=pc.optics.x/max(1.e-9,mix(pc.optics.y,1.,clamp(reversed,0.,1.)));
+    }
+    if(isnan(d)||isinf(d))d=1.e9;
+    uint z=floatBitsToUint(clamp(d,1.e-6,1.e12));
+    uint v=packHalf2x16(snapMotion(clamp(mv,-32768.,32768.)));
+    int i=indexOf(p,0);
+#if COMPACT
+    // Round each half to 12 bits. The two 12-bit components share
+    // the spare bits of RGB8 and rounded BF16 depth. No velocity allocation.
+    uint f=(((v&65535u)+8u)>>4u)|((((v>>16u)+8u)>>4u)<<12u);
+    records[i]=uvec2(encode(c)|((f>>16u)<<24u),((z+32768u)&0xffff0000u)|(f&65535u));
+#else
+    records[i]=uvec2(encode(c),z);
+    velocity[i]=v;
+#endif
+}

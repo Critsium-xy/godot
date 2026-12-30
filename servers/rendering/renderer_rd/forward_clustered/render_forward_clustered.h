@@ -38,6 +38,7 @@
 #endif
 #include "servers/rendering/renderer_rd/effects/dlss_rr_guides.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/nekosr.h"
 #ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #endif
@@ -137,6 +138,9 @@ public:
 
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
+		Ref<RendererRD::NekoSR> nekosr;
+		uint64_t last_fallback_frame = 0;
+		uint64_t last_fallback_generation = 0;
 
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -982,6 +986,7 @@ protected:
 	enum Scale3DMode {
 		SCALE_3D_NONE,
 		SCALE_3D_FSR2,
+		SCALE_3D_NEKOSR,
 		SCALE_3D_MFX,
 		SCALE_3D_DLSS,
 	};

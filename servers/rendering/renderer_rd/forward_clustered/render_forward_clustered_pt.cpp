@@ -466,6 +466,12 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
+	if (scale_type == SCALE_3D_NEKOSR) {
+		if (rb_data->nekosr.is_null()) {
+			rb_data->nekosr.instantiate();
+		}
+		rb_data->nekosr->prepare(p_render_data, copy_effects);
+	}
 	const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
 	if (has_alpha) {
 		RENDER_TIMESTAMP("Render 3D Transparent Pass");
