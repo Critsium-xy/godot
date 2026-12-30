@@ -214,12 +214,25 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		cluster_builder = nullptr;
 	}
 
-	nekosr.unref();
-	last_fallback_frame = 0;
-	last_fallback_generation = 0;
+	// RenderSceneBuffersRD installs the new configuration before cleanup.
+	// Keep the history owner across internal resizes, never the RD textures.
 	if (render_buffers) {
+		auto &stats = render_buffers->nekosr;
+		stats.active = false;
+		stats.effective_mode = -1;
+		stats.texture_bytes = 0;
+		stats.snapshot_ms = 0;
+		stats.resolve_ms = 0;
+		if (render_buffers->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR ||
+				(nekosr.is_valid() && !nekosr->matches_output(render_buffers->get_target_size()))) {
+			nekosr.unref();
+			stats.native_bytes = 0;
+			stats.capacity = Size2i();
+		}
 		render_buffers->clear_context(SNAME("NekoSR"));
 	}
+	last_fallback_frame = 0;
+	last_fallback_generation = 0;
 	if (fsr2_context) {
 		memdelete(fsr2_context);
 		fsr2_context = nullptr;
@@ -2912,6 +2925,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 		if (rb_data->nekosr.is_valid() && rb_data->nekosr->is_prepared()) {
 			RD::get_singleton()->draw_command_begin_label("NekoSR");
 			RENDER_TIMESTAMP("NekoSR");
+			rb_data->nekosr->timestamp(true);
 			const bool path_traced = p_dlss_rr.skip_mvec_decode;
 			RID velocity = rb->get_velocity_buffer(false, 0);
 			if (!path_traced) {
@@ -2922,7 +2936,19 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 					velocity = RID();
 				}
 			}
-			bool queued = rb_data->nekosr->enqueue(p_render_data, velocity, path_traced, p_time_step);
+			RID exposure;
+			float exposure_scale = 1.0f;
+			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+				// Tonemapping updates this texture later in the frame. Use the last
+				// completed reduction without reading it back to the CPU.
+				exposure = luminance->get_current_luminance_buffer(rb);
+				exposure_scale = RSG::camera_attributes->camera_attributes_get_auto_exposure_scale(p_render_data->camera_attributes);
+				if (is_environment(p_render_data->environment)) {
+					exposure_scale *= environment_get_exposure(p_render_data->environment);
+				}
+			}
+			const bool queued = rb_data->nekosr->enqueue(p_render_data, velocity, exposure, exposure_scale, path_traced, p_time_step);
+			rb_data->nekosr->timestamp(false);
 			RD::get_singleton()->draw_command_end_label();
 			if (queued) {
 				rb->set_upscaler_ready(true);
@@ -3807,7 +3833,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
-	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
+	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true,
+			using_motion_pass && !(scale_type == SCALE_3D_NEKOSR && p_render_data->transparent_bg));
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
@@ -4126,10 +4153,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	if (scale_type == SCALE_3D_NEKOSR && !is_reflection_probe && rb_data.is_valid()) {
-		if (rb_data->nekosr.is_null()) {
-			rb_data->nekosr.instantiate();
-		}
-		rb_data->nekosr->prepare(p_render_data, copy_effects);
+		RendererRD::NekoSR::prepare(rb_data->nekosr, p_render_data, copy_effects, false);
 	}
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 

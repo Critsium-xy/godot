@@ -23,6 +23,123 @@ var clean := 0
 var before := false
 var failed := false
 
+func verify(ok: bool, message: String):
+	if not ok:
+		push_error(message)
+		failed = true
+
+func check_features():
+	var vp := get_viewport()
+	vp.nekosr_mode = 1
+	vp.nekosr_max_scale = 0.75
+	vp.scaling_3d_scale = 0.5
+	vp.fsr_sharpness = 2.0
+	RenderingServer.viewport_set_measure_render_time(vp.get_viewport_rid(), true)
+	for i in range(8):
+		await RenderingServer.frame_post_draw
+	var initial := vp.get_nekosr_stats()
+	print("RESERVED ", initial)
+	verify(initial.active and initial.mode == 1 and initial.capacity == Vector2i(720, 405), "Reservation failed")
+	verify(initial.sharpness == 0 and initial.native_bytes > 0 and initial.texture_bytes > 0, "Unexpected buffer or sharpness state")
+	verify(initial.resolve_ms > 0 and initial.snapshot_ms > 0, "Missing GPU timestamps")
+	for scale in [0.6, 0.7, 0.75, 0.667, 0.5, 0.625, 0.5]:
+		vp.scaling_3d_scale = scale
+		await RenderingServer.frame_post_draw
+		var stats := vp.get_nekosr_stats()
+		print("DRS ", scale, " active=", stats.active, " resets=", stats.resets, " allocations=", stats.allocations)
+		verify(stats.active and stats.allocations == initial.allocations and stats.resets == initial.resets, "Dynamic resize lost history")
+		var sample := vp.get_texture().get_image().get_pixel(480, 430)
+		verify(sample.b > 0.35, "Invalid output after dynamic resize")
+	vp.reset_nekosr_history()
+	vp.fsr_sharpness = 0.0
+	await RenderingServer.frame_post_draw
+	var reset := vp.get_nekosr_stats()
+	verify(reset.resets == initial.resets + 1 and reset.sharpness > 0 and reset.allocations == initial.allocations, "Explicit reset failed")
+	var attrs := CameraAttributesPractical.new()
+	attrs.auto_exposure_enabled = true
+	camera.attributes = attrs
+	for i in range(8):
+		await RenderingServer.frame_post_draw
+	var exposed := vp.get_nekosr_stats()
+	print("EXPOSURE ", exposed)
+	verify(exposed.active and exposed.external_exposure, "Missing camera luminance")
+	var original := vp.get_texture().get_image().get_pixel(480, 430).b
+	for scale in [0.6, 0.7, 0.5, 0.75, 0.5]:
+		vp.scaling_3d_scale = scale
+		await RenderingServer.frame_post_draw
+		var after := vp.get_nekosr_stats()
+		var brightness := vp.get_texture().get_image().get_pixel(480, 430).b
+		print("METER resize=", scale, " brightness=", brightness, " reference=", original)
+		verify(after.active and after.external_exposure and after.resets == exposed.resets, "Lost exposure during resize")
+		verify(original > 0.1 and abs(brightness - original) < 0.06, "Exposure flashed during resize")
+	camera.attributes = null
+	RenderingServer.viewport_set_measure_render_time(vp.get_viewport_rid(), false)
+
+	# A second viewport uses real coverage, not reactive alpha. Isolate the
+	# test objects from both the main scene and one another by cull mask.
+	var overlay := SubViewport.new()
+	overlay.size = Vector2i(320, 180)
+	overlay.transparent_bg = true
+	overlay.scaling_3d_mode = Viewport.SCALING_3D_MODE_NEKOSR
+	overlay.scaling_3d_scale = 0.5
+	overlay.nekosr_mode = 2
+	overlay.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	add_child(overlay)
+	var cam := Camera3D.new()
+	cam.cull_mask = 4
+	cam.position = Vector3(0, 0, 5)
+	overlay.add_child(cam)
+	var panel := box(Vector3.ZERO, Vector3(2, 2, 0.1), Color(0.1, 0.6, 1.0, 0.5))
+	panel.layers = 4
+	var solid := box(Vector3(-3, 0, 0), Vector3(1.5, 2, 0.1), Color(1, 0.3, 0.1))
+	solid.layers = 4
+	for mode in [2, 0, 3, 1]:
+		overlay.nekosr_mode = mode
+		if mode == 1:
+			overlay.msaa_3d = Viewport.MSAA_2X
+		for i in range(6):
+			await RenderingServer.frame_post_draw
+		var stats := overlay.get_nekosr_stats()
+		verify(stats.active and stats.transparent and stats.mode == mode and vp.get_nekosr_stats().mode == 1, "Viewport override failed")
+		verify(stats.pipeline_builds == 0, "A concurrent view rebuilt shared pipelines")
+		var img := overlay.get_texture().get_image()
+		var a := img.get_pixel(160, 90).a
+		var b := img.get_pixel(90, 90).a
+		var c := img.get_pixel(10, 10).a
+		print("ALPHA mode=", mode, " translucent=", a, " solid=", b, " clear=", c)
+		verify(abs(a - 0.5) < 0.06 and b > 0.95 and c < 0.02, "Incorrect coverage")
+	# Combine a moving orthographic camera with translucent edges and MSAA.
+	cam.projection = Camera3D.PROJECTION_ORTHOGONAL
+	cam.size = 7.5
+	overlay.msaa_3d = Viewport.MSAA_4X
+	for i in range(8):
+		cam.position.x += 0.012
+		await RenderingServer.frame_post_draw
+		var current := overlay.get_nekosr_stats()
+		var image := overlay.get_texture().get_image()
+		verify(current.active and current.orthogonal and current.transparent and current.mode == 1, "Combined Layer6 view fell back")
+		verify(abs(image.get_pixel(160, 90).a - 0.5) < 0.06 and image.get_pixel(86, 90).a > 0.95, "Orthographic coverage mismatch")
+	panel.visible = false
+	await RenderingServer.frame_post_draw
+	verify(overlay.get_texture().get_image().get_pixel(160, 90).a < 0.02, "Coverage ghost after removal")
+	print("COMBINED orthographic + alpha + MSAA checked")
+	# Test a growth past the existing reservation and recovery at a smaller input.
+	var baseline := vp.get_nekosr_stats()
+	vp.scaling_3d_scale = 0.8
+	await RenderingServer.frame_post_draw
+	var grown := vp.get_nekosr_stats()
+	verify(grown.active and grown.allocations == baseline.allocations + 1 and grown.native_bytes > baseline.native_bytes, "Missing capacity growth")
+	verify(grown.pipeline_builds == baseline.pipeline_builds, "Input growth rebuilt the pipelines")
+	vp.scaling_3d_scale = 0.5
+	await RenderingServer.frame_post_draw
+	verify(vp.get_nekosr_stats().resets == grown.resets, "Shrinking inside high-water capacity lost history")
+	overlay.queue_free()
+	solid.queue_free()
+	panel.queue_free()
+	vp.nekosr_mode = -1
+	await RenderingServer.frame_post_draw
+	verify(vp.get_nekosr_stats().mode == 3, "Project default not restored")
+
 func _ready():
 	add_child(camera)
 	camera.position = Vector3(0,1,5)
@@ -113,9 +230,16 @@ func _ready():
 			# The floor is edge-on in orthographic projection. Probe the upright post instead.
 			var loc := Vector2i(372, 270) if frame in [68, 119, 131] else Vector2i(480, 430)
 			var sample = get_viewport().get_texture().get_image().get_pixelv(loc)
+			var stats := get_viewport().get_nekosr_stats()
+			verify(stats.active == (frame != 78), "Unexpected upscaler at frame " + str(frame))
+			if frame in [68, 119, 131]:
+				verify(stats.orthogonal, "Orthographic view did not use NekoSR")
+			if frame == 57:
+				verify(stats.mode == 1, "MSAA did not keep Layer6")
 			print("STATE frame=",frame," pixel=",sample)
 			if sample.b < .2 or (frame in [68, 119, 131] and sample.g < .6):
 				failed = true
+	await check_features()
 	# Callback references must not keep an explicitly disabled render loop alive.
 	RenderingServer.render_loop_enabled = false
 	for i in range(12):

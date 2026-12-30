@@ -1389,6 +1389,9 @@ Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void 
 					if (!texture) {
 						ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, vformat("Argument %d is not a valid texture.", i));
 					}
+					// A native callback bypasses uniform-set preparation. On D3D12
+					// the first-use clear must precede its writes, not the next read.
+					_texture_check_pending_clear(cr.rid, texture);
 					if (_texture_make_mutable(texture, cr.rid)) {
 						draw_graph.add_synchronization();
 					}
@@ -8643,13 +8646,13 @@ uint32_t RenderingDevice::get_frame_delay() const {
 uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 	switch (p_type) {
 		case MEMORY_BUFFERS: {
-			return buffer_memory.get();
+			return buffer_memory.get() + external_buffer_memory.get();
 		}
 		case MEMORY_TEXTURES: {
 			return texture_memory.get();
 		}
 		case MEMORY_TOTAL: {
-			return driver->get_total_memory_used();
+			return driver->get_total_memory_used() + external_buffer_memory.get();
 		}
 		default: {
 			DEV_ASSERT(false);

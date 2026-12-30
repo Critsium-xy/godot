@@ -48,6 +48,8 @@ struct Dispatch {
     View opaqueOnly{},exposure{};
     Reactive automatic=Reactive::Off;
     bool autoExposure=false;
+    bool orthogonal=false,coverage=false,sceneReactive=false;
+    float cameraScale=0; // Positive when exposure contains Godot adapted luminance.
     float frameTimeMs=16.667f,halfLifeMs=250.f;
     float autoTcThreshold=.05f,autoTcScale=1.f,autoReactiveScale=.9f,autoReactiveMax=.95f;
     // Optional transfer destination for the 4-byte internal exposure (test tooling).
@@ -63,5 +65,6 @@ VkResult create(const CreateInfo&,Context**) noexcept;
 VkResult dispatch(Context*,const Dispatch&,bool validateOnly=false) noexcept;
 VkDeviceSize allocatedBytes(const Context*) noexcept;
 // Caller must retire all referencing command buffers before destroying the context.
+bool builtPipelines(const Context*) noexcept;
 void destroy(Context*) noexcept;
 }

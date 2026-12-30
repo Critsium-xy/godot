@@ -316,6 +316,9 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_use_frame_generation(p_viewport->frame_generation);
 			rb_config.set_use_debanding(p_viewport->use_debanding);
 
+			p_viewport->render_buffers->nekosr.mode = p_viewport->nekosr_mode;
+			p_viewport->render_buffers->nekosr.max_scale = p_viewport->nekosr_max_scale;
+			p_viewport->render_buffers->nekosr.measure = p_viewport->measure_render_time;
 			p_viewport->render_buffers->configure(&rb_config);
 		}
 	}
@@ -1138,12 +1141,70 @@ void RendererViewport::viewport_set_frame_generation(RID p_viewport, bool p_fram
 	_configure_3d_render_buffers(viewport);
 }
 
+void RendererViewport::viewport_set_nekosr_mode(RID p_viewport, int p_mode) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND(p_mode < -1 || p_mode > 3);
+	viewport->nekosr_mode = p_mode;
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->nekosr.mode = p_mode;
+	}
+}
+
+void RendererViewport::viewport_set_nekosr_max_scale(RID p_viewport, float p_scale) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND(!Math::is_finite(p_scale) || p_scale < 0.0f || p_scale > 1.0f);
+	viewport->nekosr_max_scale = p_scale;
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->nekosr.max_scale = p_scale;
+	}
+}
+
+void RendererViewport::viewport_reset_nekosr_history(RID p_viewport) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->invalidate_temporal_history();
+	}
+}
+
+Dictionary RendererViewport::viewport_get_nekosr_stats(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	Dictionary result;
+	if (viewport->render_buffers.is_valid()) {
+		const auto &ns = viewport->render_buffers->nekosr;
+		result["active"] = ns.active;
+		result["mode"] = ns.effective_mode;
+		result["capacity"] = ns.capacity;
+		result["native_bytes"] = ns.native_bytes;
+		result["texture_bytes"] = ns.texture_bytes;
+		result["resets"] = ns.resets;
+		result["allocations"] = ns.allocations;
+		result["dispatches"] = ns.dispatches;
+		result["pipeline_builds"] = ns.pipeline_builds;
+		result["external_exposure"] = ns.external_exposure;
+		result["transparent"] = ns.transparent;
+		result["orthogonal"] = ns.orthogonal;
+		result["sharpness"] = ns.sharpness;
+		result["snapshot_ms"] = ns.snapshot_ms;
+		result["resolve_ms"] = ns.resolve_ms;
+		result["gpu_ms"] = ns.snapshot_ms + ns.resolve_ms;
+	}
+	return result;
+}
+
 void RendererViewport::viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
 	viewport->fsr_sharpness = p_sharpness;
-	_configure_3d_render_buffers(viewport);
+	if (viewport->scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR && viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->set_fsr_sharpness(p_sharpness);
+	} else {
+		_configure_3d_render_buffers(viewport);
+	}
 }
 
 void RendererViewport::viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias) {
@@ -1677,6 +1738,9 @@ void RendererViewport::viewport_set_measure_render_time(RID p_viewport, bool p_e
 	ERR_FAIL_NULL(viewport);
 
 	viewport->measure_render_time = p_enable;
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->nekosr.measure = p_enable;
+	}
 }
 
 float RendererViewport::viewport_get_measured_render_time_cpu(RID p_viewport) const {

@@ -32,6 +32,7 @@
 #include "render_scene_buffers_rd.compat.inc"
 
 #include "core/object/class_db.h"
+#include "servers/rendering/renderer_rd/effects/luminance.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
@@ -155,6 +156,8 @@ void RenderSceneBuffersRD::cleanup() {
 void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_config) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
+	const bool keep_luminance = render_target == p_config->get_render_target() && target_size == p_config->get_target_size() &&
+			scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR && p_config->get_scaling_3d_mode() == scaling_3d_mode;
 	render_target = p_config->get_render_target();
 	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
 
@@ -180,8 +183,20 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	update_samplers();
 
-	// cleanout any old buffers we had.
+	// Resizing the reduction pyramid should not restart adaptation. Keep
+	// only the latest 1x1 luminance for this viewport and output.
+	Ref<RendererRD::Luminance::LuminanceBuffers> metering;
+	RID adapted_luminance;
+	if (keep_luminance && has_custom_data(RB_LUMINANCE_BUFFERS)) {
+		metering = get_custom_data(RB_LUMINANCE_BUFFERS);
+		if (metering.is_valid()) {
+			SWAP(adapted_luminance, metering->current);
+		}
+	}
 	cleanup();
+	if (metering.is_valid()) {
+		metering->current = adapted_luminance;
+	}
 
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;

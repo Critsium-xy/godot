@@ -10,15 +10,19 @@ struct Config {
 	bool dx;
 };
 struct Frame {
-	uint64_t color, depth, motion, opaque, output;
+	uint64_t color, depth, motion, opaque, output, exposure;
+	uint32_t width, height;
 	uint32_t slot;
 	Mode mode;
 	float jitter_x, jitter_y, near_z, far_z, delta_ms;
-	bool reset;
+	float sharpness, exposure_scale;
+	bool reset, orthogonal, transparent, reactive;
 };
 struct Context;
 Context *create(const Config &cfg) noexcept;
 bool validate(Context *ctx, const Frame &frame) noexcept;
 bool record(Context *ctx, const Frame &frame, void *cmd) noexcept;
+uint64_t allocated_bytes(const Context *ctx) noexcept;
+bool built_pipelines(const Context *ctx) noexcept;
 void destroy(Context *ctx) noexcept;
 } // namespace nekosr

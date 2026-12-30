@@ -22,7 +22,8 @@
 #define RT_PARAM_VOLUMETRIC_FOG_SKY_AFFECT 6 // rt_params[1].z - volumetric_fog_sky_affect
 #define RT_PARAM_VOLUMETRIC_FOG_LEGACY_BLEND 7 // rt_params[1].w - 1.0 if fog_use_legacy_blending else 0.0
 #define RT_PARAM_AREA_LIGHT_COUNT 8 // rt_params[2].x - Number of active RT_LIGHT_TYPE_AREA lights
-// Indices 9-13 reserved for future use
+#define RT_PARAM_SCENE_ALPHA 9 // 0 = opaque, 1 = reactive, 2 = coverage
+// Indices 10-13 reserved for future use
 #define RT_PARAM_LIGHT_COUNT 14 // rt_params[3].z - Number of active lights in light buffer
 #define RT_PARAM_FRAME_INDEX 15 // rt_params[3].w - Frame counter for temporal variation
 

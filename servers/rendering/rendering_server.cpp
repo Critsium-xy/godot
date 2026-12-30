@@ -2883,6 +2883,10 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_mode", "viewport", "scaling_3d_mode"), &RenderingServer::viewport_set_scaling_3d_mode);
 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_scale", "viewport", "scale"), &RenderingServer::viewport_set_scaling_3d_scale);
 	ClassDB::bind_method(D_METHOD("viewport_set_frame_generation", "viewport", "frame_generation"), &RenderingServer::viewport_set_frame_generation);
+	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_mode", "viewport", "mode"), &RenderingServer::viewport_set_nekosr_mode);
+	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_max_scale", "viewport", "scale"), &RenderingServer::viewport_set_nekosr_max_scale);
+	ClassDB::bind_method(D_METHOD("viewport_reset_nekosr_history", "viewport"), &RenderingServer::viewport_reset_nekosr_history);
+	ClassDB::bind_method(D_METHOD("viewport_get_nekosr_stats", "viewport"), &RenderingServer::viewport_get_nekosr_stats);
 	ClassDB::bind_method(D_METHOD("viewport_set_fsr_sharpness", "viewport", "sharpness"), &RenderingServer::viewport_set_fsr_sharpness);
 	ClassDB::bind_method(D_METHOD("viewport_set_texture_mipmap_bias", "viewport", "mipmap_bias"), &RenderingServer::viewport_set_texture_mipmap_bias);
 	ClassDB::bind_method(D_METHOD("viewport_set_anisotropic_filtering_level", "viewport", "anisotropic_filtering_level"), &RenderingServer::viewport_set_anisotropic_filtering_level);

@@ -57,6 +57,8 @@ public:
 
 		RSE::ViewportScaling3DMode scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 		float scaling_3d_scale = 1.0;
+		int nekosr_mode = -1;
+		float nekosr_max_scale = 0.0f;
 		float fsr_sharpness = 0.2f;
 		float texture_mipmap_bias = 0.0f;
 		RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::VIEWPORT_ANISOTROPY_4X;
@@ -239,6 +241,10 @@ public:
 	void viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode);
 	void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale);
 	void viewport_set_frame_generation(RID p_viewport, bool p_frame_generation);
+	void viewport_set_nekosr_mode(RID p_viewport, int p_mode);
+	void viewport_set_nekosr_max_scale(RID p_viewport, float p_scale);
+	void viewport_reset_nekosr_history(RID p_viewport);
+	Dictionary viewport_get_nekosr_stats(RID p_viewport) const;
 	void viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness);
 	void viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias);
 	void viewport_set_anisotropic_filtering_level(RID p_viewport, RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level);

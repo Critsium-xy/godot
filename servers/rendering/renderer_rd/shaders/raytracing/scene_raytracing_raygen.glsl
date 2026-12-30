@@ -66,6 +66,8 @@ void main() {
 
 	// Accumulate multiple samples per pixel
 	vec3 total_radiance = vec3(0.0);
+	int scene_alpha = int(get_rt_param(RT_PARAM_SCENE_ALPHA));
+	float coverage = 0.0;
 
 	const uint max_bounces = RT_GET_MAX_BOUNCES();
 	const uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
@@ -120,6 +122,14 @@ void main() {
 #endif
 
 			ps = path_unpack(payload);
+			if (bounce == 0u && scene_alpha == 2) {
+				if (ps.hit_t < 0.0) {
+					// Discard only primary misses. Reflections still see the sky.
+					ps.radiance = vec3(0.0);
+					break;
+				}
+				coverage += 1.0;
+			}
 
 			// Analytic ray-rectangle intersection for bounce rays against Area Lights with
 			// Balance Heuristic MIS (makes smooth/mirror surfaces reflect sharp rectangular
@@ -175,7 +185,8 @@ void main() {
 
 	vec3 final_radiance = total_radiance / float(samples_per_pixel);
 
-	imageStore(image, ivec2(pixel), vec4(final_radiance, 1.0));
+	float alpha = scene_alpha == 2 ? coverage / float(samples_per_pixel) : (scene_alpha == 1 ? 0.0 : 1.0);
+	imageStore(image, ivec2(pixel), vec4(final_radiance, alpha));
 }
 
 #[miss]
@@ -210,9 +221,10 @@ void main() {
 	}
 #endif
 
-	// Miss always ends the path; mark hit_t = 10000.0 so raygen knows no geometry occluded area lights.
+	// Secondary misses keep the long visibility distance for area-light sampling.
 	ps.packed_bounces_flags = set_path_terminated(ps.packed_bounces_flags);
-	ps.hit_t = 10000.0;
+	// A negative distance marks only a transparent primary miss.
+	ps.hit_t = get_total_bounces(ps.packed_bounces_flags) == 0u && get_rt_param(RT_PARAM_SCENE_ALPHA) == 2.0 ? -1.0 : 10000.0;
 
 #ifdef RT_DEBUG_ENABLED
 	{

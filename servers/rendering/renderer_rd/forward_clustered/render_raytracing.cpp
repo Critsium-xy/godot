@@ -3317,6 +3317,9 @@ RID RenderRaytracing::update_uniform_set(RTViewportState *p_state, const RenderD
 		} rt_ubo = {};
 		static_assert(sizeof(rt_ubo) == 48 * sizeof(float));
 
+		if (p_render_data && rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR) {
+			rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SCENE_ALPHA] = p_render_data->transparent_bg ? 2.0f : 1.0f;
+		}
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_SAMPLE_COUNT] = 1.0f;
 		rt_ubo.params[SceneShaderRaytracing::RT_PARAM_MAX_BOUNCES] = 3.0f;
 		if (p_render_data && p_render_data->environment.is_valid()) {

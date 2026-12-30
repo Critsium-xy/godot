@@ -6,7 +6,7 @@ layout(push_constant) uniform Config {
     vec4 optics;     // near, near / far, pre-exposure, reactive gain
     vec4 motion;     // input scale, compensation for baked projection jitter
     vec4 response;   // composition threshold, scale, reactive scale and cap
-    vec4 timeParams; // frame time and metering half-life in ms
+    vec4 timeParams; // frame time, metering half-life or camera scale, input/output ratio
     ivec4 flags;     // input flags, number of prior frames, variable sizes, reserved
 } pc;
 #define dim pc.extents.xy
@@ -79,7 +79,8 @@ float unpackZ(uint a){
 #if COMPACT
     return uintBitsToFloat(a&0xffff0000u);
 #else
-    return uintBitsToFloat(a);
+    // Transparent views store 8-bit coverage in the low depth mantissa.
+    return uintBitsToFloat((pc.flags.x&16384)!=0?a&0xffffff00u:a);
 #endif
 }
 vec2 flowAt(int i){

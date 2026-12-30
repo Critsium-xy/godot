@@ -110,6 +110,28 @@ protected:
 	static void _bind_methods();
 
 public:
+	// Per-viewport settings and counters live across internal-size changes.
+	struct NekoSRState {
+		int mode = -1;
+		float max_scale = 0.0f;
+		bool measure = false;
+		bool active = false;
+		int effective_mode = -1;
+		Size2i capacity;
+		uint64_t native_bytes = 0;
+		uint64_t texture_bytes = 0;
+		uint64_t resets = 0;
+		uint64_t allocations = 0;
+		uint64_t dispatches = 0;
+		uint64_t pipeline_builds = 0;
+		bool external_exposure = false;
+		bool transparent = false;
+		bool orthogonal = false;
+		float sharpness = 0.0f;
+		double snapshot_ms = 0.0;
+		double resolve_ms = 0.0;
+	} nekosr;
+
 	void invalidate_temporal_history() { temporal_generation++; }
 	uint64_t get_temporal_generation() const { return temporal_generation; }
 

@@ -9,6 +9,7 @@ void main(){
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(id,dim)))return;
     vec3 c=fetchLinear(id);
+    float coverage=unpackHalf2x16(jobs[scratchStart()+2*(id.y*dim.x+id.x)+1]).y;
     vec3 a=fetchLinear(id+ivec2(1,0)),b=fetchLinear(id-ivec2(1,0));
     vec3 d=fetchLinear(id+ivec2(0,1)),e=fetchLinear(id-ivec2(0,1));
     vec3 lo=min(c,min(min(a,b),min(d,e))),hi=max(c,max(max(a,b),max(d,e)));
@@ -18,10 +19,10 @@ void main(){
     // Limit boost near high contrast boundaries. Preserve constant patches.
     float rel=dot(range,vec3(.2126,.7152,.0722))/max(.00001,dot(hi+lo,vec3(.2126,.7152,.0722)));
     vec3 outc=c+diff*(strength*(1.-.75*rel));
-    outc=clamp(outc,lo-.06*range,hi+.06*range);
+    outc=coverage>0.?clamp(outc,lo-.06*range,hi+.06*range):vec3(0.);
 #if HDR
-    imageStore(colorOut,id,vec4(clamp(outc,0.,65504.),1.));
+    imageStore(colorOut,id,vec4(clamp(outc,0.,65504.),coverage));
 #else
-    imageStore(colorOut,id,vec4(clamp(outc,0.,1.),1.));
+    imageStore(colorOut,id,vec4(clamp(outc,0.,1.),coverage));
 #endif
 }

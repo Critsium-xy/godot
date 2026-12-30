@@ -344,6 +344,8 @@ private:
 	Scaling3DMode scaling_3d_mode = SCALING_3D_MODE_BILINEAR;
 	float scaling_3d_scale = 1.0;
 	bool frame_generation = false;
+	int nekosr_mode = -1;
+	float nekosr_max_scale = 0.0f;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
 	AnisotropicFiltering anisotropic_filtering_level = ANISOTROPY_4X;
@@ -632,6 +634,13 @@ public:
 
 	void set_frame_generation(bool p_frame_generation);
 	bool get_frame_generation() const;
+
+	void set_nekosr_mode(int p_mode);
+	int get_nekosr_mode() const;
+	void set_nekosr_max_scale(float p_scale);
+	float get_nekosr_max_scale() const;
+	void reset_nekosr_history();
+	Dictionary get_nekosr_stats() const;
 
 	void set_fsr_sharpness(float p_fsr_sharpness);
 	float get_fsr_sharpness() const;

@@ -6,7 +6,7 @@ tmp=Path(sys.argv[1]).resolve()
 dxc=shutil.which('dxc.exe') or str(sorted(Path('C:/Program Files (x86)/Windows Kits/10/bin').glob('*/x64/dxc.exe'))[-1])
 env=dict(os.environ,PL_SPV=str(tmp))
 subprocess.run(['node',str(out.parent/'compile.cjs')],env=env,check=True)
-with (out/'dxil.inl').open('w') as f:
+with (out/'dxil.inl').open('w', newline='\n') as f:
  for e in [0,2]:
   for stage in ['input','light','resolve','sharpen','meter','lightFixed','resolveFixed','fastFullFixed','guard','guardFixed','plainFixed','fastFixed','pairMaskFixed','fastMaskFixed']:
    if stage=='plainFixed':f.write('#ifdef PL_DX12_AUDIT\n')

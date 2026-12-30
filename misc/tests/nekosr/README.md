@@ -1,8 +1,10 @@
-# NekoSR two-view regression
+# NekoSR regression
 
-Run from the repository root with a graphical Forward+ device. The test compares two independent, identical views. Only one sees the translucent object. Frames 30 through 35 must match after its removal. The test also changes camera, projection, viewport lifetime, MSAA, resolution, NekoSR mode and FSR2 selection. Finally, it disables the render loop and checks for zero draws over 24 idle process frames after pending work drains. Keep the test window at 960 by 540.
+Run from the repository root with a graphical Forward+ device. Keep the window at 960 by 540. The test project disables ray tracing and the pipeline cache for Intel Vulkan startup compatibility.
 
     godot --path misc/tests/nekosr --rendering-driver vulkan --verbose
     godot --path misc/tests/nekosr --rendering-driver d3d12 --verbose
 
-Require exit code zero, SUMMARY effect=true clean=6 failed=false and NekoSR reset messages for modes 0 through 3. A driver fallback for the entire run invalidates the result. Expect three "NekoSR: reset FSR2 fallback" messages for the three orthographic intervals, including re-entry with the same render buffers, and no resets between "ZOOM begin" and "ZOOM end". The supplied Check.cmd in the Windows bundle performs these checks.
+Require exit code zero and SUMMARY effect=true clean=6 failed=false. Verify the requested API appears in the NekoSR HDR message, all four reset mode messages appear, and there are no errors or resets between ZOOM begin and ZOOM end. A fallback to another API invalidates the run.
+
+The scene compares two independent views before and after removing a translucent object. Frames 30 through 35 must match byte for byte in RGB8. It exercises camera cuts, continuous zoom, orthographic projection, MSAA, FSR2 switching and viewport destruction. The additional checks cover per-view mode selection, explicit reset, sharpening, pipeline reuse, delayed GPU timestamps, memory, dynamic resolution, camera exposure and allocation growth. A transparent SubViewport checks clear, translucent and solid coverage, including a moving orthographic camera with Layer6 and MSAA. Finally the test disables rendering and requires zero draws during 24 idle process frames after pending work drains.

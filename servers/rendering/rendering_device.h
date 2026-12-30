@@ -1953,6 +1953,7 @@ private:
 
 	SafeNumeric<uint64_t> texture_memory;
 	SafeNumeric<uint64_t> buffer_memory;
+	SafeNumeric<uint64_t> external_buffer_memory;
 
 protected:
 	void execute_chained_cmds(bool p_present_swap_chain,
@@ -2009,6 +2010,9 @@ public:
 	void swap_buffers(bool p_present);
 
 	uint32_t get_frame_delay() const;
+	// For native callback buffers allocated outside the RD driver's allocator.
+	void add_external_buffer_memory(uint64_t p_bytes) { external_buffer_memory.add(p_bytes); }
+	void remove_external_buffer_memory(uint64_t p_bytes) { external_buffer_memory.sub(p_bytes); }
 	uint32_t get_recording_frame_slot() const { return frame; }
 	void retain_for_frame(const Ref<RefCounted> &p_ref) {
 		// Holding a reference until slot reuse does not require a flush.

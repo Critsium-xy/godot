@@ -6,6 +6,8 @@ void main(){
     if((pc.flags.x&1024)!=0){
         if(lane==0){
             float a=texelFetch(exposureMap,ivec2(0),0).x;
+            // CameraAttributes supplies adapted luminance, not its reciprocal.
+            if((pc.flags.x&65536)!=0&&a>0.)a=pc.timeParams.y/a;
             jobs[0]=floatBitsToUint((isnan(a)||isinf(a)||a<=0.)?1.:clamp(a,1./4096.,4096.));
         }
         return;

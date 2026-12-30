@@ -4,6 +4,7 @@
 #include <cstring>
 #include <algorithm>
 #include <new>
+#include <memory>
 using Microsoft::WRL::ComPtr;
 namespace phaselab12 {
 namespace {
@@ -47,10 +48,17 @@ void sync(ID3D12GraphicsCommandList* list){
  list->ResourceBarrier(1,&b);
 }
 }
+struct Pipelines {
+ Config key;
+ ComPtr<ID3D12RootSignature> root;
+ ComPtr<ID3D12PipelineState> states[14];
+};
 struct Context {
  Config cfg;
  ComPtr<ID3D12Device> device;
- ComPtr<ID3D12RootSignature> root;
+ std::shared_ptr<Pipelines> shared;
+ bool built=false;
+ uint64_t total=0;
 #ifdef PL_DX12_AUDIT
  static constexpr unsigned pipelineCount=14;
  unsigned diagnostic=3;
@@ -58,7 +66,6 @@ struct Context {
 #else
  static constexpr unsigned pipelineCount=12;
 #endif
- ComPtr<ID3D12PipelineState> pipelines[pipelineCount];
  ComPtr<ID3D12Resource> buffers[5];
  ComPtr<ID3D12DescriptorHeap> heap,clear;
  unsigned step=0;unsigned char* upload=nullptr;
@@ -71,6 +78,8 @@ struct Context {
  }
  ~Context(){if(upload)buffers[4]->Unmap(0,nullptr);}
 };
+uint64_t allocatedBytes(const Context* c) noexcept{return c?c->total:0;}
+bool builtPipelines(const Context* c) noexcept{return c&&c->built;}
 void destroy(Context* c) noexcept {delete c;}
 #ifdef PL_DX12_AUDIT
 void setAudit(Context* c,unsigned variant,ID3D12QueryHeap* heap) noexcept {
@@ -85,46 +94,54 @@ HRESULT create(const Config& d,Context** out) noexcept {
  c->cfg=d;c->device=d.device;
  try{
   auto dev=d.device;
-  D3D12_ROOT_PARAMETER p[7]{};
-  p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[0].Constants={0,0,28};
-  for(int j=0;j<5;j++){
-   p[j+1].ParameterType=j==4?D3D12_ROOT_PARAMETER_TYPE_SRV:D3D12_ROOT_PARAMETER_TYPE_UAV;
-   p[j+1].Descriptor={UINT(j),0};
-  }
-  D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,4,5,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,0,4},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,10,0,5}};
-  p[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[6].DescriptorTable={3,ranges};
-  D3D12_ROOT_SIGNATURE_DESC sig{7,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
-  ComPtr<ID3DBlob> blob,errors;
-  // Godot loads the D3D12 runtime dynamically. Do not add an import to Vulkan-only launches.
-  const HMODULE runtime=GetModuleHandleW(L"d3d12.dll");
-  const auto serialize=runtime?reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(runtime,"D3D12SerializeRootSignature")):nullptr;
-  if(!serialize)return destroy(c),E_NOINTERFACE;
-  check(serialize(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&errors));
-  check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&c->root)));
+  static thread_local std::weak_ptr<Pipelines> cache;
+  c->shared=cache.lock();
+  if(!c->shared||c->shared->key.device!=dev||c->shared->key.hdr!=d.hdr||
+     c->shared->key.allowSharpening!=d.allowSharpening||c->shared->key.history!=d.history){
+   c->shared=std::make_shared<Pipelines>();
+   c->shared->key=d;
+   D3D12_ROOT_PARAMETER p[7]{};
+   p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[0].Constants={0,0,28};
+   for(int j=0;j<5;j++){
+    p[j+1].ParameterType=j==4?D3D12_ROOT_PARAMETER_TYPE_SRV:D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[j+1].Descriptor={UINT(j),0};
+   }
+   D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,4,5,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,0,4},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,10,0,5}};
+   p[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[6].DescriptorTable={3,ranges};
+   D3D12_ROOT_SIGNATURE_DESC sig{7,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+   ComPtr<ID3DBlob> blob,errors;
+   // Godot loads the D3D12 runtime dynamically. Do not add an import to Vulkan-only launches.
+   const HMODULE runtime=GetModuleHandleW(L"d3d12.dll");
+   const auto serialize=runtime?reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(runtime,"D3D12SerializeRootSignature")):nullptr;
+   if(!serialize)return destroy(c),E_NOINTERFACE;
+   check(serialize(&sig,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&errors));
+   check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&c->shared->root)));
   #define BC(C) {C,sizeof(C)}
-  // Keep the 7.0 specialized DXIL only in the profiling executable. The
-  // shipping fixed-size Pair shader is identical to 6.9 resolveFixed.
-  const D3D12_SHADER_BYTECODE programs[2][Context::pipelineCount]={
-   {BC(input0),BC(light0),BC(resolve0),BC(sharpen0),BC(meter0),BC(lightFixed0),BC(resolveFixed0),BC(fastFullFixed0),BC(guard0),BC(guardFixed0),
-    BC(pairMaskFixed0),BC(fastMaskFixed0),
+   // Keep the 7.0 specialized DXIL only in the profiling executable. The
+   // shipping fixed-size Pair shader is identical to 6.9 resolveFixed.
+   const D3D12_SHADER_BYTECODE programs[2][Context::pipelineCount]={
+    {BC(input0),BC(light0),BC(resolve0),BC(sharpen0),BC(meter0),BC(lightFixed0),BC(resolveFixed0),BC(fastFullFixed0),BC(guard0),BC(guardFixed0),
+     BC(pairMaskFixed0),BC(fastMaskFixed0),
 #ifdef PL_DX12_AUDIT
-    BC(plainFixed0),BC(fastFixed0),
+     BC(plainFixed0),BC(fastFixed0),
 #endif
-   },
-   {BC(input2),BC(light2),BC(resolve2),BC(sharpen2),BC(meter2),BC(lightFixed2),BC(resolveFixed2),BC(fastFullFixed2),BC(guard2),BC(guardFixed2),
+    },
+    {BC(input2),BC(light2),BC(resolve2),BC(sharpen2),BC(meter2),BC(lightFixed2),BC(resolveFixed2),BC(fastFullFixed2),BC(guard2),BC(guardFixed2),
 #ifdef PL_DX12_AUDIT
-    BC(pairMaskFixed2),BC(fastMaskFixed2),BC(plainFixed2),BC(fastFixed2),
+     BC(pairMaskFixed2),BC(fastMaskFixed2),BC(plainFixed2),BC(fastFixed2),
 #endif
-   },
-  };
+    },
+   };
   #undef BC
-  for(unsigned j=0;j<Context::pipelineCount;j++){
+   for(unsigned j=0;j<Context::pipelineCount;j++){
    #ifndef PL_DX12_AUDIT
-   if((d.hdr&&j>=10)||(!d.hdr&&j==7))continue;
+    if((d.hdr&&j>=10)||(!d.hdr&&j==7))continue;
 #endif
-   if((j==3&&!d.allowSharpening)||((j==7||j==11||j==13)&&d.history>6))continue;
-   D3D12_COMPUTE_PIPELINE_STATE_DESC state{};state.pRootSignature=c->root.Get();state.CS=programs[d.hdr?1:0][j];
-   check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->pipelines[j])));
+    if((j==3&&!d.allowSharpening)||((j==7||j==11||j==13)&&d.history>6))continue;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC state{};state.pRootSignature=c->shared->root.Get();state.CS=programs[d.hdr?1:0][j];
+    check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->shared->states[j])));
+   }
+   cache=c->shared;c->built=true;
   }
   auto type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
   c->step=dev->GetDescriptorHandleIncrementSize(type);
@@ -140,6 +157,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
    D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=sizes[i];
    rd.Height=rd.DepthOrArraySize=rd.MipLevels=rd.SampleDesc.Count=1;rd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
    if(i!=4)rd.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+   c->total+=dev->GetResourceAllocationInfo(0,1,&rd).SizeInBytes;
    check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,i==4?D3D12_RESOURCE_STATE_GENERIC_READ:D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&c->buffers[i])));
   }
   D3D12_RANGE empty{0,0};check(c->buffers[4]->Map(0,&empty,reinterpret_cast<void**>(&c->upload)));
@@ -195,7 +213,8 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
   if(src[j].format==DXGI_FORMAT_UNKNOWN)src[j].format=a.Format;
   if(!sampleable(a.Format,src[j].format))return E_INVALIDARG;
  }
- if(validateOnly)return S_OK;
+ if(!std::isfinite(f.cameraScale)||f.cameraScale<0)return E_INVALIDARG;
+    if(validateOnly)return S_OK;
  auto dev=c->device.Get();auto cmd=f.cmd;
  for(unsigned j=0;j<8;j++){
   if(j==4){
@@ -219,20 +238,21 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  s.p[0]={-f.jitterX,-f.jitterY,float(w),float(h)};
  Push pc={{int(d.width),int(d.height),int(w),int(h)},{++c->sequence,int(d.history),int(d.maxWidth*d.maxHeight),4},
   {f.nearZ,f.farZ?f.nearZ/f.farZ:0.f,f.preExposure,f.reactiveGain},{f.scaleX*(f.displayMotion?float(w)/d.width:1.f),f.scaleY*(f.displayMotion?float(h)/d.height:1.f),jx,jy},
-  {f.threshold,f.tcScale,f.reactScale,f.reactMax},{f.frameTimeMs,f.halfLifeMs,float(w)/d.width,float(h)/d.height},
+  {f.threshold,f.tcScale,f.reactScale,f.reactMax},{f.frameTimeMs,f.cameraScale>0?f.cameraScale:f.halfLifeMs,float(w)/d.width,float(h)/d.height},
   {(f.linearZ?1:f.reversedZ?2:0)|(f.reactive.image?8:0)|(f.displayMotion?128:0)|(f.composition.image?256:0)|
    (f.autoExposure?512:0)|(f.exposure.image?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,1,0}};
+    pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
  if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
  for(int k=0;k<=c->count;k++)s.offset[k]=((c->sequence-k)%pc.meta[1])*pc.meta[2];
  bool varying=false;for(int k=1;k<=c->count;k++)varying|=s.p[k].w!=w||s.p[k].h!=h;
  c->count=std::min(c->count+1,int(d.history)-1);
  std::memcpy(c->upload+256*f.slot,&s,sizeof(s));
- cmd->SetComputeRootSignature(c->root.Get());cmd->SetComputeRoot32BitConstants(0,28,&pc,0);
+ cmd->SetComputeRootSignature(c->shared->root.Get());cmd->SetComputeRoot32BitConstants(0,28,&pc,0);
  for(unsigned i=0;i<4;i++)cmd->SetComputeRootUnorderedAccessView(1+i,c->buffers[i]->GetGPUVirtualAddress());
  cmd->SetComputeRootShaderResourceView(5,c->buffers[4]->GetGPUVirtualAddress()+256*f.slot);
  cmd->SetComputeRootDescriptorTable(6,c->gpu(base));
  auto run=[&](int p,unsigned x,unsigned y){
-  cmd->SetPipelineState(c->pipelines[p].Get());cmd->Dispatch((x+7)/8,(y+7)/8,1);sync(cmd);
+  cmd->SetPipelineState(c->shared->states[p].Get());cmd->Dispatch((x+7)/8,(y+7)/8,1);sync(cmd);
  };
  auto mark=[&](unsigned index){
 #ifdef PL_DX12_AUDIT

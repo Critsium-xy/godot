@@ -9,7 +9,6 @@
 
 namespace nekosr {
 struct Context {
-	Config cfg;
 #ifdef VULKAN_ENABLED
 	phaselab::Context *vk = nullptr;
 #endif
@@ -19,7 +18,7 @@ struct Context {
 };
 
 Context *create(const Config &cfg) noexcept {
-	Context *ctx = new (std::nothrow) Context{cfg};
+	Context *ctx = new (std::nothrow) Context{};
 	if (!ctx) {
 		return nullptr;
 	}
@@ -32,6 +31,7 @@ Context *create(const Config &cfg) noexcept {
 		info.output = {cfg.out_w, cfg.out_h};
 		info.encoding = phaselab::Encoding::Hdr9e5;
 		info.framesInFlight = cfg.slots;
+		info.allowSharpening = true;
 		if (phaselab::create(info, &ctx->vk) == VK_SUCCESS) {
 			return ctx;
 		}
@@ -39,7 +39,7 @@ Context *create(const Config &cfg) noexcept {
 #endif
 #ifdef D3D12_ENABLED
 	if (cfg.dx) {
-		phaselab12::Config info{(ID3D12Device *)cfg.device, cfg.w, cfg.h, cfg.out_w, cfg.out_h, true, false, 6, cfg.slots};
+		phaselab12::Config info{(ID3D12Device *)cfg.device, cfg.w, cfg.h, cfg.out_w, cfg.out_h, true, true, 6, cfg.slots};
 		// Legacy D3D12 transitions are emitted by RD uniform sets. A native
 		// callback only gets the render graph's enhanced barriers.
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
@@ -51,6 +51,34 @@ Context *create(const Config &cfg) noexcept {
 #endif
 	delete ctx;
 	return nullptr;
+}
+
+uint64_t allocated_bytes(const Context *ctx) noexcept {
+#ifdef VULKAN_ENABLED
+	if (ctx->vk) {
+		return phaselab::allocatedBytes(ctx->vk);
+	}
+#endif
+#ifdef D3D12_ENABLED
+	if (ctx->dx) {
+		return phaselab12::allocatedBytes(ctx->dx);
+	}
+#endif
+	return 0;
+}
+
+bool built_pipelines(const Context *ctx) noexcept {
+#ifdef VULKAN_ENABLED
+	if (ctx->vk) {
+		return phaselab::builtPipelines(ctx->vk);
+	}
+#endif
+#ifdef D3D12_ENABLED
+	if (ctx->dx) {
+		return phaselab12::builtPipelines(ctx->dx);
+	}
+#endif
+	return false;
 }
 
 void destroy(Context *ctx) noexcept {
@@ -67,14 +95,14 @@ void destroy(Context *ctx) noexcept {
 }
 
 static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only) noexcept {
-	const Config &cfg = ctx->cfg;
 #ifdef VULKAN_ENABLED
 	if (ctx->vk) {
 		phaselab::Dispatch d{};
 		d.cmd = (VkCommandBuffer)cmd;
 		d.slot = f.slot;
-		d.render = {cfg.w, cfg.h};
+		d.render = {f.width, f.height};
 		d.color.view = (VkImageView)f.color;
+		d.exposure.view = (VkImageView)f.exposure;
 		d.depth.view = (VkImageView)f.depth;
 		d.motion.view = (VkImageView)f.motion;
 		d.output = (VkImageView)f.output;
@@ -83,11 +111,18 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 		d.farPlane = f.far_z;
 		d.jitterX = f.jitter_x;
 		d.jitterY = f.jitter_y;
-		d.motionScaleX = float(cfg.w);
-		d.motionScaleY = float(cfg.h);
+		d.motionScaleX = float(f.width);
+		d.motionScaleY = float(f.height);
 		d.reset = f.reset;
 		d.frameTimeMs = f.delta_ms;
-		d.autoExposure = true;
+		d.autoExposure = !f.exposure;
+		d.sharpness = f.sharpness;
+		d.orthogonal = f.orthogonal;
+		d.coverage = f.transparent;
+		d.sceneReactive = f.reactive;
+		if (f.exposure) {
+			d.cameraScale = f.exposure_scale;
+		}
 		if (f.mode == LAYERS) {
 			d.automatic = phaselab::Reactive::Layers;
 			d.opaqueOnly.view = (VkImageView)f.opaque;
@@ -104,9 +139,10 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 		phaselab12::Frame d{};
 		d.cmd = (ID3D12GraphicsCommandList *)cmd;
 		d.slot = f.slot;
-		d.width = cfg.w;
-		d.height = cfg.h;
+		d.width = f.width;
+		d.height = f.height;
 		d.color = {(ID3D12Resource *)f.color, DXGI_FORMAT_R16G16B16A16_FLOAT};
+		d.exposure = {(ID3D12Resource *)f.exposure, DXGI_FORMAT_R32_FLOAT};
 		d.depth.image = (ID3D12Resource *)f.depth;
 		d.motion = {(ID3D12Resource *)f.motion, DXGI_FORMAT_R16G16_FLOAT};
 		d.output = (ID3D12Resource *)f.output;
@@ -121,11 +157,18 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 		d.farZ = f.far_z;
 		d.jitterX = f.jitter_x;
 		d.jitterY = f.jitter_y;
-		d.scaleX = float(cfg.w);
-		d.scaleY = float(cfg.h);
+		d.scaleX = float(f.width);
+		d.scaleY = float(f.height);
 		d.reset = f.reset;
 		d.frameTimeMs = f.delta_ms;
-		d.autoExposure = true;
+		d.autoExposure = !f.exposure;
+		d.sharpness = f.sharpness;
+		d.orthogonal = f.orthogonal;
+		d.coverage = f.transparent;
+		d.sceneReactive = f.reactive;
+		if (f.exposure) {
+			d.cameraScale = f.exposure_scale;
+		}
 		if (f.mode == LAYERS) {
 			d.automatic = phaselab12::Reactive::Layers;
 			d.opaque = {(ID3D12Resource *)f.opaque, DXGI_FORMAT_R16G16B16A16_FLOAT};

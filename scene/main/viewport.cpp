@@ -5141,6 +5141,44 @@ float Viewport::get_scaling_3d_scale() const {
 	return scaling_3d_scale;
 }
 
+void Viewport::set_nekosr_mode(int p_mode) {
+	ERR_MAIN_THREAD_GUARD;
+	ERR_FAIL_COND(p_mode < -1 || p_mode > 3);
+	if (nekosr_mode != p_mode) {
+		nekosr_mode = p_mode;
+		RS::get_singleton()->viewport_set_nekosr_mode(viewport, p_mode);
+	}
+}
+
+int Viewport::get_nekosr_mode() const {
+	ERR_READ_THREAD_GUARD_V(-1);
+	return nekosr_mode;
+}
+
+void Viewport::set_nekosr_max_scale(float p_scale) {
+	ERR_MAIN_THREAD_GUARD;
+	ERR_FAIL_COND(!Math::is_finite(p_scale) || p_scale < 0.0f || p_scale > 1.0f);
+	if (nekosr_max_scale != p_scale) {
+		nekosr_max_scale = p_scale;
+		RS::get_singleton()->viewport_set_nekosr_max_scale(viewport, p_scale);
+	}
+}
+
+float Viewport::get_nekosr_max_scale() const {
+	ERR_READ_THREAD_GUARD_V(0.0f);
+	return nekosr_max_scale;
+}
+
+void Viewport::reset_nekosr_history() {
+	ERR_MAIN_THREAD_GUARD;
+	RS::get_singleton()->viewport_reset_nekosr_history(viewport);
+}
+
+Dictionary Viewport::get_nekosr_stats() const {
+	ERR_READ_THREAD_GUARD_V(Dictionary());
+	return RS::get_singleton()->viewport_get_nekosr_stats(viewport);
+}
+
 void Viewport::set_fsr_sharpness(float p_fsr_sharpness) {
 	ERR_MAIN_THREAD_GUARD;
 	if (fsr_sharpness == p_fsr_sharpness) {
@@ -5395,6 +5433,12 @@ void Viewport::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_frame_generation", "frame_generation"), &Viewport::set_frame_generation);
 	ClassDB::bind_method(D_METHOD("get_frame_generation"), &Viewport::get_frame_generation);
 
+	ClassDB::bind_method(D_METHOD("set_nekosr_mode", "mode"), &Viewport::set_nekosr_mode);
+	ClassDB::bind_method(D_METHOD("get_nekosr_mode"), &Viewport::get_nekosr_mode);
+	ClassDB::bind_method(D_METHOD("set_nekosr_max_scale", "scale"), &Viewport::set_nekosr_max_scale);
+	ClassDB::bind_method(D_METHOD("get_nekosr_max_scale"), &Viewport::get_nekosr_max_scale);
+	ClassDB::bind_method(D_METHOD("reset_nekosr_history"), &Viewport::reset_nekosr_history);
+	ClassDB::bind_method(D_METHOD("get_nekosr_stats"), &Viewport::get_nekosr_stats);
 	ClassDB::bind_method(D_METHOD("set_fsr_sharpness", "fsr_sharpness"), &Viewport::set_fsr_sharpness);
 	ClassDB::bind_method(D_METHOD("get_fsr_sharpness"), &Viewport::get_fsr_sharpness);
 
@@ -5443,6 +5487,8 @@ void Viewport::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "frame_generation"), "set_frame_generation", "get_frame_generation");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), "set_texture_mipmap_bias", "get_texture_mipmap_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16x (Slow)")), "set_anisotropic_filtering_level", "get_anisotropic_filtering_level");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "nekosr_mode", PROPERTY_HINT_ENUM, "Project Default:-1,Pair6:0,Layer6:1,Guard6:2,Fast6:3"), "set_nekosr_mode", "get_nekosr_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "nekosr_max_scale", PROPERTY_HINT_RANGE, "0,1,0.001"), "set_nekosr_max_scale", "get_nekosr_max_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_fsr_sharpness", "get_fsr_sharpness");
 	ADD_GROUP("Variable Rate Shading", "vrs_");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "vrs_mode", PROPERTY_HINT_ENUM, "Disabled,Texture,XR"), "set_vrs_mode", "get_vrs_mode");

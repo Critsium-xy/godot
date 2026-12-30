@@ -467,10 +467,7 @@ void RenderForwardClusteredPT::_render_scene(RenderDataRD *p_render_data, const 
 	}
 
 	if (scale_type == SCALE_3D_NEKOSR) {
-		if (rb_data->nekosr.is_null()) {
-			rb_data->nekosr.instantiate();
-		}
-		rb_data->nekosr->prepare(p_render_data, copy_effects);
+		RendererRD::NekoSR::prepare(rb_data->nekosr, p_render_data, copy_effects, true);
 	}
 	const bool has_alpha = render_list[RENDER_LIST_ALPHA].elements.size() > 0;
 	if (has_alpha) {

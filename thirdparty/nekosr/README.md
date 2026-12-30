@@ -1,6 +1,6 @@
 # NekoSR
 
-The engine name for the PhaseLab 7.1 analytical upscaler. The embedded SPIR-V and DXIL come from the same SDK revision used in the standalone GPU tests. This directory contains the SDK implementation and shader sources. The integration in servers/rendering/renderer_rd/effects/nekosr.cpp schedules native commands inside the RenderingDevice graph.
+The engine name for the PhaseLab 7.1 analytical upscaler. The Godot integration extends the standalone SDK shaders with orthographic depth, scene alpha, coverage and camera luminance. This directory contains the SDK implementation and shader sources. The integration in servers/rendering/renderer_rd/effects/nekosr.cpp schedules native commands inside the RenderingDevice graph.
 
 ## Build
 
@@ -10,10 +10,37 @@ Only when modifying shaders, regenerate both shaders.inl and d3d12/dxil.inl. Set
 
 ## Runtime
 
-Select Forward+ and Viewport.SCALING_3D_MODE_NEKOSR (7). On Windows also set rendering/scaling_3d/mode.windows to 7. Direct3D 12 requires enhanced barriers for the render graph to transition the native callback resources. The global rendering/scaling_3d/nekosr_mode values are 0 Pair6, 1 Layer6, 2 Guard6 and 3 Fast6. Start with 0. Layer6 copies the scene after PRE_TRANSPARENT and before raster transparency, so later full-screen compositing also enters its difference signal. With 3D MSAA it uses Pair6. Guard6 uses a local color constraint. Fast6 changes history budgets near moving depth boundaries.
+Use Forward+ with Vulkan or Direct3D 12. The D3D12 native callback requires enhanced barriers. Select Viewport.SCALING_3D_MODE_NEKOSR (7). On Windows set rendering/scaling_3d/mode.windows to 7 too. The project default rendering/scaling_3d/nekosr_mode is Pair6. Set viewport.nekosr_mode to -1 to follow that default, or select a mode independently for each viewport.
 
-The supported path is a single full-size perspective view with opaque background, RGBA16F scene/output and reversed depth. Orthographic, transparent background, partial render regions, multiview and unsupported devices use the existing fallback. The PT path supplies its own motion, raster uses a separate RG16F texture to complete missing camera motion. Each view has independent history. A focal length ratio over 1.25 or an off-axis shift over 0.5 NDC units in a single frame, camera or scenario switch, skipped render, gap above 250 ms, translation over 10 world units per frame or forward direction change above 60 degrees resets it. Temporal history is recreated on render buffer configuration changes. Continuous small zoom and clip-plane changes retain history. Returning to the FSR2 fallback after an interruption resets its history. SDK internal metering is independent of Godot display exposure.
+| Value | Mode | Behavior |
+| --- | --- | --- |
+| 0 | Pair6 | Six scene-linear HDR samples with paired motion tracking |
+| 1 | Layer6 | Accumulates the opaque scene and restores the current transparent layer |
+| 2 | Guard6 | Constrains history to the local color envelope |
+| 3 | Fast6 | Reduces sampling near moving depth boundaries |
 
-## Regression
+Layer6 takes a snapshot after PRE_TRANSPARENT. Raster MSAA resolves its multisampled scene into a dedicated texture. PT uses its single-sample output directly. Any later composition, including clouds drawn after MSAA resolve, enters the current layer. Raster motion decoding fills missing camera vectors. PT supplies its own motion.
 
-Run the built editor in game mode with --path misc/tests/nekosr --rendering-driver d3d12 --verbose and repeat with vulkan. Check for all four reset mode messages and SUMMARY effect=true clean=6 failed=false, no errors and a successful exit. Expected warnings cover the MSAA substitution and orthographic fallback. The test deliberately disables the driver pipeline cache inside its own project for Intel Arc Vulkan startup compatibility.
+A full, single-view RGBA16F scene supports perspective and orthographic reverse Z. The orthographic path converts depth with an affine mapping. The raster and PT paths supply reactive alpha on opaque-background viewports. Transparent backgrounds use alpha for coverage instead. Coverage occupies the low eight depth mantissa bits in history. The resolve follows up to four coverage samples and bounds them by the current footprint. A separate sharpening pass preserves alpha. The Viewport.fsr_sharpness range from 0 to 2 maps to a limited strength from 0.35 to 0. The last adapted camera luminance and exposure scale drive contrast classification when available. The SDK uses internal metering otherwise. Tonemapping remains in the engine.
+
+Partial regions, multiview, unsupported devices and failed resource validation use the existing Forward+ FSR2 fallback. Editor and game builds must use matching custom export templates.
+
+## History and diagnostics
+
+Set viewport.nekosr_max_scale to the largest expected input fraction before the first render. A value of zero uses the current scale. Within the reservation, change viewport.scaling_3d_scale normally. Godot recreates size-dependent scene textures, while the SDK keeps its history, per-frame offsets and capacity. A larger input grows the allocation and restarts history. A smaller input keeps the high-water allocation. Changing output resolution or leaving NekoSR releases it after the last GPU reference retires. Compatible contexts share immutable pipelines on the same device and render thread.
+
+Camera or scenario switches, skipped frames, mode changes, MSAA changes, projection type changes and large camera jumps reset accumulation. Small zoom changes retain it. Call viewport.reset_nekosr_history() on discontinuities known to gameplay.
+
+    var vp := get_viewport()
+    vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_NEKOSR
+    vp.nekosr_mode = 1
+    vp.nekosr_max_scale = 0.75
+    vp.scaling_3d_scale = 0.5
+    RenderingServer.viewport_set_measure_render_time(vp.get_viewport_rid(), true)
+    for i in range(8):
+        await RenderingServer.frame_post_draw
+    print(vp.get_nekosr_stats())
+
+GPU timestamps exclude unrelated transparency draws and arrive after frame retirement. Native memory counts Vulkan allocation requirements or D3D12 committed buffer allocations, including upload and sharpening buffers. RD buffer and total statistics include those allocations until retirement. Per-view texture_bytes is an estimate for extra RG16F motion and RGBA16F opaque textures. The counters exclude driver pipeline and descriptor overhead. See the Viewport documentation for individual keys.
+
+Run the regression in misc/tests/nekosr on each target device before release.

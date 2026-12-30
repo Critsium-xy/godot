@@ -4252,6 +4252,13 @@
 				[b]Note:[/b] When GPU utilization is low enough during a certain period of time, GPUs will decrease their power state (which in turn decreases core and memory clock speeds). This can cause the reported GPU time to increase if GPU utilization is kept low enough by a framerate cap (compared to what it would be at the GPU's highest power state). Keep this in mind when benchmarking using [method viewport_get_measured_render_time_gpu]. This behavior can be overridden in the graphics driver settings at the cost of higher power usage.
 			</description>
 		</method>
+		<method name="viewport_get_nekosr_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Returns NekoSR statistics. See [method Viewport.get_nekosr_stats].
+			</description>
+		</method>
 		<method name="viewport_get_render_info">
 			<return type="int" />
 			<param index="0" name="viewport" type="RID" />
@@ -4302,6 +4309,13 @@
 			<param index="1" name="canvas" type="RID" />
 			<description>
 				Detaches a viewport from a canvas.
+			</description>
+		</method>
+		<method name="viewport_reset_nekosr_history">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Requests a history reset. See [method Viewport.reset_nekosr_history].
 			</description>
 		</method>
 		<method name="viewport_set_active">
@@ -4454,6 +4468,22 @@
 			<param index="1" name="msaa" type="int" enum="RenderingServer.ViewportMSAA" />
 			<description>
 				Sets the multisample antialiasing mode for 3D on the specified [param viewport] RID. Equivalent to [member ProjectSettings.rendering/anti_aliasing/quality/msaa_3d] or [member Viewport.msaa_3d].
+			</description>
+		</method>
+		<method name="viewport_set_nekosr_max_scale">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="scale" type="float" />
+			<description>
+				Sets the input history reservation. See [member Viewport.nekosr_max_scale].
+			</description>
+		</method>
+		<method name="viewport_set_nekosr_mode">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="mode" type="int" />
+			<description>
+				Overrides the reconstruction mode. See [member Viewport.nekosr_mode].
 			</description>
 		</method>
 		<method name="viewport_set_occlusion_culling_build_quality">

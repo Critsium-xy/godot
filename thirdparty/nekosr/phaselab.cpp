@@ -1,6 +1,7 @@
 #include "phaselab.h"
 #include <cmath>
 #include <new>
+#include <memory>
 #include <array>
 #include <algorithm>
 #include <cstring>
@@ -18,6 +19,13 @@ static void sync(VkCommandBuffer cb,VkPipelineStageFlags from,VkPipelineStageFla
     vkCmdPipelineBarrier(cb,from,to,0,1,&b,0,nullptr,0,nullptr);
 }
 }
+// One render thread can service multiple viewports. A weak cache shares only
+// immutable pipelines and cannot keep a retired device alive.
+struct Pipelines {
+    CreateInfo key{};
+    VkPipeline pipeline[11]{};
+    ~Pipelines(){for(auto handle:pipeline)if(handle)vkDestroyPipeline(key.device,handle,nullptr);}
+};
 struct Context {
     CreateInfo desc{};
     Position past[8]{};
@@ -27,14 +35,15 @@ struct Context {
     VkPipelineLayout layout{};
     VkDescriptorPool pool{};
     VkDescriptorSet sets[16]{};
-    VkPipeline pipeline[11]{};
+    std::shared_ptr<Pipelines> shared;
+    bool built=false;
     VkSampler sampler{};
     VkDeviceSize total=0;
 };
 void destroy(Context* c) noexcept {
     if(!c)return;
     auto d=c->desc.device;
-    for(auto p:c->pipeline)vkDestroyPipeline(d,p,nullptr);
+    c->shared.reset();
     vkDestroyPipelineLayout(d,c->layout,nullptr);
     vkDestroyDescriptorPool(d,c->pool,nullptr);
     vkDestroyDescriptorSetLayout(d,c->bindings,nullptr);
@@ -45,6 +54,7 @@ void destroy(Context* c) noexcept {
     }
     delete c;
 }
+bool builtPipelines(const Context* c) noexcept{return c&&c->built;}
 VkDeviceSize allocatedBytes(const Context* c) noexcept{return c?c->total:0;}
 VkResult create(const CreateInfo& in,Context** result) noexcept{
     if(!result)return VK_ERROR_INITIALIZATION_FAILED;
@@ -106,6 +116,16 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
             }
             vkUpdateDescriptorSets(d,5,writes,0,nullptr);
         }
+        static thread_local std::weak_ptr<Pipelines> cache;
+        if(auto shared=cache.lock()){
+            const auto& key=shared->key;
+            if(key.device==d&&key.mode==in.mode&&key.encoding==in.encoding&&key.allowSharpening==in.allowSharpening){
+                c->shared=shared;
+                *result=c;return VK_SUCCESS;
+            }
+        }
+        c->shared=std::make_shared<Pipelines>();
+        c->shared->key=in;
         const uint32_t* codes[]={input0,light0,resolve0,input1,light1,resolve1,input2,light2,resolve2,sharpen0,sharpen1,sharpen2,meter0,plain0,plain1,plain2,fast0,fast1,fast2,guard0,guard1,guard2};
         size_t sizes2[]={sizeof(input0),sizeof(light0),sizeof(resolve0),sizeof(input1),sizeof(light1),sizeof(resolve1),sizeof(input2),sizeof(light2),sizeof(resolve2),sizeof(sharpen0),sizeof(sharpen1),sizeof(sharpen2),sizeof(meter0),sizeof(plain0),sizeof(plain1),sizeof(plain2),sizeof(fast0),sizeof(fast1),sizeof(fast2),sizeof(guard0),sizeof(guard1),sizeof(guard2)};
         for(unsigned i=0;i<(in.mode==Mode::Pair?11:7);i++){
@@ -120,9 +140,10 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
             VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4}};
             uint32_t args[]={uint32_t((i>=3&&i<=6)||i==10),in.mode>=Mode::Track?unsigned(in.mode):0u};
             VkSpecializationInfo spec{2,keys,sizeof(args),args};ci.stage.pSpecializationInfo=&spec;
-            VkResult r=vkCreateComputePipelines(d,VK_NULL_HANDLE,1,&ci,nullptr,&c->pipeline[i]);
+            VkResult r=vkCreateComputePipelines(d,VK_NULL_HANDLE,1,&ci,nullptr,&c->shared->pipeline[i]);
             vkDestroyShaderModule(d,module,nullptr);check(r);
         }
+        cache=c->shared;c->built=true;
         *result=c;return VK_SUCCESS;
     }catch(VkResult e){destroy(c);return e;}
     catch(...){destroy(c);return VK_ERROR_INITIALIZATION_FAILED;}
@@ -153,6 +174,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     for(auto x:{f.frameTimeMs,f.halfLifeMs,f.autoTcThreshold,f.autoTcScale,f.autoReactiveScale,f.autoReactiveMax})
         if(!std::isfinite(x)||x<0)return VK_ERROR_INITIALIZATION_FAILED;
     if(f.autoReactiveMax>1)return VK_ERROR_INITIALIZATION_FAILED;
+    if(!std::isfinite(f.cameraScale)||f.cameraScale<0)return VK_ERROR_INITIALIZATION_FAILED;
     if(validateOnly)return VK_SUCCESS;
     auto set=c->sets[f.slot];
     View views[]={f.color,f.depth,f.motion,f.reactive.view?f.reactive:f.color,{f.output,VK_IMAGE_LAYOUT_GENERAL},f.composition.view?f.composition:f.color,(guard||f.automatic==Reactive::Off)?f.color:f.opaqueOnly,f.exposure.view?f.exposure:f.color};
@@ -186,8 +208,9 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
         {f.nearPlane,f.farPlane?f.nearPlane/f.farPlane:0.f,f.preExposure,f.reactiveGain},
         {f.motionScaleX*(f.displayMotion?float(r.width)/o.width:1.f),
          f.motionScaleY*(f.displayMotion?float(r.height)/o.height:1.f),jx,jy},
-        {f.autoTcThreshold,f.autoTcScale,f.autoReactiveScale,f.autoReactiveMax},{f.frameTimeMs,f.halfLifeMs,float(r.width)/o.width,float(r.height)/o.height},
+        {f.autoTcThreshold,f.autoTcScale,f.autoReactiveScale,f.autoReactiveMax},{f.frameTimeMs,f.cameraScale>0?f.cameraScale:f.halfLifeMs,float(r.width)/o.width,float(r.height)/o.height},
         {int(f.depthMode)|(f.reactive.view?8:0)|(f.dualLayer?0:16)|(f.staticCache?0:32)|(f.adaptiveWindow?0:64)|(f.displayMotion?128:0)|(f.composition.view?256:0)|(f.autoExposure?512:0)|(f.exposure.view?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,varying,0}};
+    pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
     if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
     c->count=std::min(c->count+1,int(d.history)-1);
     struct Block { Position past[8]; int baseOffset[8]; } block{};
@@ -198,7 +221,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     vkCmdPushConstants(cmd,c->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
     vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->layout,0,1,&set,0,nullptr);
     if(f.autoExposure||f.exposure.view){
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->pipeline[6]);
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->shared->pipeline[6]);
         vkCmdDispatch(cmd,1,1,1);
         sync(cmd,compute,compute,VK_ACCESS_SHADER_WRITE_BIT,rw);
         if(f.exposureResult){
@@ -213,14 +236,14 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
         if(i==2&&guard)pass=9+varying;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel!=K::Reference&&
                 f.automatic==Reactive::Off&&!f.reactive.view&&!f.composition.view)pass=f.kernel==K::Fast?8:7;
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->pipeline[pass]);
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->shared->pipeline[pass]);
         vkCmdDispatch(cmd,(extent.width+7)/8,(extent.height+7)/8,1);
         if(i!=2&&f.timestamps)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,f.timestamps,f.firstQuery+i);
         if(i!=2)sync(cmd,compute,compute,VK_ACCESS_SHADER_WRITE_BIT,rw);
     }
     if(f.sharpness>0){
         sync(cmd,compute,compute,VK_ACCESS_SHADER_WRITE_BIT,rw);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->pipeline[5]);
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->shared->pipeline[5]);
         vkCmdDispatch(cmd,(o.width+7)/8,(o.height+7)/8,1);
     }
     return VK_SUCCESS;
