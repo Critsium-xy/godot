@@ -3,7 +3,7 @@
 
 // Narrow interface: no engine, Windows or graphics headers in the public types.
 namespace nekosr {
-enum Mode { PAIR, LAYERS, GUARD, FAST };
+enum Mode { PAIR, LAYERS, GUARD, FAST, ECHO, PULSE };
 struct Config {
 	uint64_t device, physical;
 	uint32_t w, h, out_w, out_h, slots;
@@ -15,7 +15,7 @@ struct Frame {
 	uint32_t slot;
 	Mode mode;
 	float jitter_x, jitter_y, near_z, far_z, delta_ms;
-	float sharpness, exposure_scale;
+	float sharpness, exposure_scale, stability;
 	bool reset, orthogonal, transparent, reactive;
 };
 struct Context;

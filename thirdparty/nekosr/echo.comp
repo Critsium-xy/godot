@@ -1,0 +1,173 @@
+// Echo and Pulse reconstruct fractional coverage along a dilated
+// foreground track. Treat background taps on the same ray as coverage rather
+// than rejecting the whole history when jitter lands on a different surface.
+void main(){
+    ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(id,dim)))return;
+    float s=clamp(pc.response.x,0.,1.);
+    vec2 target=(vec2(id)+.5)*pc.timeParams.zw-.5;
+    vec2 p=target-positions[0].xy;
+    ivec2 b=ivec2(floor(p)),n=clamp(ivec2(floor(p+.5)),ivec2(0),low-1);
+    int center=indexOf(n,0);
+    // PT provides direct motion with no composition texture.
+    vec4 hint=(pc.flags.x&256)!=0?texelFetch(composition,n,0):vec4(0.);
+    float mask=engineReactive(n);
+    float lighting=uintBitsToFloat(jobs[1+(n.y/8)*((low.x+7)/8)+n.x/8]);
+    float sigma=mix(.193,.247,s);
+    float fall=.72134752/(sigma*sigma);
+    float centerZ=unpackZ(records[center].y),z=centerZ,farZ=z;
+    vec2 v=flowAt(center),backV=v;
+    vec3 lo=vec3(1.e9),hi=vec3(0.),base=vec3(0.);
+    vec4 sum=vec4(0.);
+    uint repeated=(pc.flags.x&16384)!=0?256u:1u;
+    for(int j=0;j<4;j++){
+        ivec2 u=b+ivec2(j&1,j>>1);
+        int ix=indexOf(u,0);
+        uvec2 rec=records[ix];
+        repeated&=rec.y;
+        float d=unpackZ(rec.y);
+        vec3 c=rgb(rec.x);
+        vec2 r=vec2(u)-p,w=1.-abs(r);
+        base+=c*w.x*w.y;lo=min(lo,c);hi=max(hi,c);
+        sum+=vec4(c,1.)*exp2(-fall*dot(r,r));
+        if(d<z*.99){z=d;v=flowAt(ix);}
+        if(d>farZ*1.01){farZ=d;backV=flowAt(ix);}
+    }
+    vec2 mv=v;
+    float speed=length(v);
+    float divergence=length(backV-v);
+    bool edge=farZ>1.04*z;
+    float risk=max(mask,max(.65*hint.x,lighting));
+    float rotation=smoothstep(2.,10.,speed);
+    float staticWeight=1.-smoothstep(.001,.03,max(speed,divergence));
+    bool fixedPixel=staticWeight>.998;
+    int ti=tiled2D(id,dim.x);
+    int area=tiledArea(dim),readBase=(pc.meta.x&1)*area;
+    uint staticAge=0u;
+    if(!variableSize&&fixedPixel&&(pc.flags.x&131072)!=0&&repeated!=0u)staticAge=min(7u,(still[readBase+ti].y&7u)+1u);
+    // Equal weight across all eight jitter phases. A phase leaving the
+    // window is replaced by the identical phase, including at thin wires.
+    if(!variableSize&&staticAge>=7u&&frame>=7){
+        vec4 complete=vec4(0.);
+        for(int k=0;k<8;k++){
+            vec2 q=target-positions[k].xy;
+            ivec2 t=ivec2(floor(q+.5));
+            int ix=indexOf(t,k);
+            vec2 r=vec2(t)-q;
+            float w=exp2(-fall*dot(r,r));
+            vec3 observation=rgb(records[ix].x);
+            complete+=vec4(observation,1.)*w;
+        }
+        vec3 fixedColor=complete.rgb/max(complete.w,.0001);
+        still[(area-readBase)+ti]=uvec2(encode(fixedColor),(floatBitsToUint(z)&0xfffffc00u)|135u);
+        storeResolved(id,ti,target,center,fixedColor);
+        return;
+    }
+    float depthInv=1./max(z,.00001);
+    vec2 pos=target;
+    float blocked=0.;
+    // Route static and flat areas around the multi-frame trajectory.
+    float detail=clamp(dot(hi-lo,vec3(.2126,.7152,.0722))/(.12+dot(hi,vec3(.2126,.7152,.0722))),0.,1.);
+    int count=min(frame,STEPS);
+    if(detail<.035&&!edge&&hint.a<.02)count=min(count,1);
+    if(fixedPixel&&frame>0)count=0;
+    if(speed>3.)count=min(count,3);
+    if(speed>12.)count=min(count,1);
+    float sigmaMove=mix(sigma,.253,rotation);
+    float movingFall=.72134752/(sigmaMove*sigmaMove);
+    for(int k=1;k<=STEPS;k++){
+        if(k>count)break;
+        pos+=v;
+        // Keep the trajectory in current input pixels. Transform only
+        // the lookup and convert historical velocities back to this grid.
+        vec2 q=locate(pos,k);
+        vec2 scale=scaleAt(k);
+        ivec2 tap=ivec2(floor(q+.5));
+        if(!validAt(tap,k))break;
+        vec2 r=vec2(tap)-q;
+        bool xMajor=abs(r.x)>abs(r.y);
+        ivec2 stepDir=xMajor?ivec2(r.x>0.?-1:1,0):ivec2(0,r.y>0.?-1:1);
+        float age=exp2(-float(k)*mix(.13,.012,s))*(1.-risk);
+        float best=0.;
+        int chosen=0;
+        for(int t=0;t<TAPS;t++){
+            ivec2 u=tap+t*stepDir;
+            vec2 delta=(vec2(u)-q)/scale;
+            float w=age*exp2(-movingFall*dot(delta,delta));
+            int ix=indexOf(u,k);
+            uvec2 h=records[ix];
+            float d=unpackZ(h.y);
+            float dz=d*depthInv-1.;
+            bool same=abs(dz)<.05+.025*rotation;
+            if(same&&w>best){best=w;chosen=ix;}
+            // A closer observation can be a thin surface missed this phase.
+            // Permit it only if it shares the local trajectory.
+            float valid=1.;
+            if(dz<-.045){
+                vec2 dv=flowAt(ix)/scale-v;
+                valid=(1.-smoothstep(.004,.1,dot(dv,dv)))*(1.-rotation);
+                blocked+=w*(1.-valid);
+            }
+            sum+=vec4(rgb(h.x),1.)*(w*valid);
+        }
+        if(best>0.){
+            vec2 seen=flowAt(chosen)/scale;
+            float jump=length(seen-v);
+            if(jump>1.2+speed*.25)break;
+            v=seen;
+        }
+    }
+    vec3 col=sum.rgb/max(.00001,sum.w);
+    float mixCurrent=max(1.-smoothstep(.03,.33,sum.w),mask);
+    if(frame==0)mixCurrent=1.;
+    float danger=clamp(blocked/(.2+sum.w),0.,1.);
+    float pad=.01+.015*min(5.,dot(hi,vec3(.333)));
+    vec3 cushion=pad+.07*(hi-lo);
+    vec3 safe=clamp(col,lo-cushion,hi+cushion);
+    col=mix(col,safe,max(rotation,max(danger,risk)));
+    col=mix(col,base,mixCurrent);
+    // Only the current phase's dilated surface is used for disocclusion.
+    vec2 old=vec2(id)+mv/pc.timeParams.zw;
+    float mass=min(sum.w,8.);
+    if(fixedPixel&&frame>0){
+        uvec2 prior=still[readBase+ti];
+        float prevMass=float(prior.y&1016u)*(1./64.);
+        vec3 histColor=rgb(prior.x);
+        float lumDiff=abs(dot(histColor-base,vec3(.2126,.7152,.0722)));
+        float shift=length(histColor-clamp(histColor,lo,hi))/(.25+length(hi));
+        float lightReset=lighting*smoothstep(.012,.08,lumDiff);
+        float weight=min(prevMass,mix(2.4,9.,s))*(1.-max(lightReset,max(mask,.65*hint.x)));
+        // Let a jitter phase miss a cable; cut on coherent changes.
+        if(shift>.25&&lighting>.18)weight*=.04;
+        mass=weight+sum.w;
+        col=(sum.rgb+weight*histColor)/max(.0001,mass);
+        col=mix(col,base,mask);
+    }else if(frame>0&&all(greaterThanEqual(old,vec2(0.)))&&all(lessThan(old,vec2(dim-1)))){
+        ivec2 prior=ivec2(floor(old));
+        vec4 history=vec4(0.);
+        for(int j=0;j<4;j++){
+            ivec2 u=prior+ivec2(j&1,j>>1);
+            vec2 bw=1.-abs(vec2(u)-old);
+            uvec2 h=still[readBase+tiled2D(u,dim.x)];
+            float dz=abs(uintBitsToFloat(h.y&0xfffffc00u)*depthInv-1.);
+            float g=1.-smoothstep(.025,.085,dz);
+            // Allow a geometry transition only when the two trajectories agree.
+            float aligned=(1.-smoothstep(.02,.28,divergence))*(1.-smoothstep(.6,2.4,speed));
+            float w=max(g,aligned*.55)*bw.x*bw.y;
+            history+=vec4(rgb(h.x),1.)*w;
+        }
+        vec3 prev=history.rgb/max(.0001,history.w);
+        vec3 historyLo=min(lo,col),historyHi=max(hi,col);
+        float mixIIR=mix(.30,.875,s);
+        // Carry motion-compensated evidence on low-speed edges when depth
+        // passes. Leave the current neighborhood and reject masks unchanged.
+        float blend=mixIIR*smoothstep(.025,.48,history.w)*(1.-risk)*(1.-danger)*(1.-rotation);
+        float detailWeight=1.-.12*smoothstep(.55,1.,detail)*smoothstep(.8,3.,speed);
+        blend*=detailWeight;
+        blend*=1.-.62*smoothstep(.4,1.8,divergence);
+        col=mix(col,clamp(prev,historyLo-cushion,historyHi+cushion),blend);
+    }
+    uint meta=(floatBitsToUint(z)&0xfffffc00u)|(uint(clamp(round(mass*8.),0.,127.))<<3u)|staticAge;
+    still[(area-readBase)+ti]=uvec2(encode(col),meta);
+    storeResolved(id,ti,target,center,col);
+}

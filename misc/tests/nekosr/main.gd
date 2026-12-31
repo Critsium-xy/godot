@@ -93,11 +93,11 @@ func check_features():
 	panel.layers = 4
 	var solid := box(Vector3(-3, 0, 0), Vector3(1.5, 2, 0.1), Color(1, 0.3, 0.1))
 	solid.layers = 4
-	for mode in [2, 0, 3, 1]:
+	for mode in [2, 0, 3, 4, 5, 1]:
 		overlay.nekosr_mode = mode
-		if mode == 1:
+		if mode == 4:
 			overlay.msaa_3d = Viewport.MSAA_2X
-		for i in range(6):
+		for i in range(20 if mode >= 4 else 6):
 			await RenderingServer.frame_post_draw
 		var stats := overlay.get_nekosr_stats()
 		verify(stats.active and stats.transparent and stats.mode == mode and vp.get_nekosr_stats().mode == 1, "Viewport override failed")
@@ -112,16 +112,22 @@ func check_features():
 	cam.projection = Camera3D.PROJECTION_ORTHOGONAL
 	cam.size = 7.5
 	overlay.msaa_3d = Viewport.MSAA_4X
-	for i in range(8):
-		cam.position.x += 0.012
+	for mode in [1, 4, 5]:
+		panel.visible = true
+		overlay.nekosr_mode = mode
+		overlay.nekosr_stability = 0.75
+		cam.position.x = 0.0
+		for i in range(8):
+			cam.position.x += 0.012
+			await RenderingServer.frame_post_draw
+			var current := overlay.get_nekosr_stats()
+			var image := overlay.get_texture().get_image()
+			verify(current.active and current.orthogonal and current.transparent and current.mode == mode, "Combined view fell back")
+			verify(current.stability == 0.75 and vp.get_nekosr_stats().stability == 0.5, "Viewport stability leaked")
+			verify(abs(image.get_pixel(160, 90).a - 0.5) < 0.06 and image.get_pixel(86, 90).a > 0.95, "Orthographic coverage mismatch")
+		panel.visible = false
 		await RenderingServer.frame_post_draw
-		var current := overlay.get_nekosr_stats()
-		var image := overlay.get_texture().get_image()
-		verify(current.active and current.orthogonal and current.transparent and current.mode == 1, "Combined Layer6 view fell back")
-		verify(abs(image.get_pixel(160, 90).a - 0.5) < 0.06 and image.get_pixel(86, 90).a > 0.95, "Orthographic coverage mismatch")
-	panel.visible = false
-	await RenderingServer.frame_post_draw
-	verify(overlay.get_texture().get_image().get_pixel(160, 90).a < 0.02, "Coverage ghost after removal")
+		verify(overlay.get_texture().get_image().get_pixel(160, 90).a < 0.02, "Coverage ghost after removal")
 	print("COMBINED orthographic + alpha + MSAA checked")
 	# Test a growth past the existing reservation and recovery at a smaller input.
 	var baseline := vp.get_nekosr_stats()
@@ -139,6 +145,46 @@ func check_features():
 	vp.nekosr_mode = -1
 	await RenderingServer.frame_post_draw
 	verify(vp.get_nekosr_stats().mode == 3, "Project default not restored")
+
+func check_echo():
+	var vp := get_viewport()
+	verify(ProjectSettings.property_get_revert("rendering/scaling_3d/nekosr_mode") == 4, "Expected Echo as the engine default")
+	var attrs := CameraAttributesPractical.new()
+	attrs.auto_exposure_enabled = true
+	camera.attributes = attrs
+	for mode in [4, 5]:
+		vp.nekosr_mode = mode
+		vp.nekosr_stability = 0.5
+		vp.fsr_sharpness = 2.0
+		for i in range(24):
+			await RenderingServer.frame_post_draw
+		var stats := vp.get_nekosr_stats()
+		verify(stats.active and stats.mode == mode and stats.external_exposure, "Missing Echo/Pulse dispatch or exposure")
+		# The same static scene should change with the reconstruction filter.
+		# Sample the same jitter phase, with output sharpening disabled.
+		var samples: Array[PackedByteArray] = []
+		for value in [0.0, 1.0]:
+			vp.nekosr_stability = value
+			for i in range(8):
+				await RenderingServer.frame_post_draw
+			var tuned := vp.get_nekosr_stats()
+			verify(tuned.stability == value and tuned.resets == stats.resets, "Stability change lost history")
+			samples.append(vp.get_texture().get_image().get_data())
+		verify(samples[0] != samples[1], "Stability did not change the output")
+		vp.fsr_sharpness = 0.2
+		for scale in [0.71, 0.6, 0.75, 0.5]:
+			vp.scaling_3d_scale = scale
+			camera.position.x += 0.01
+			await RenderingServer.frame_post_draw
+			var current := vp.get_nekosr_stats()
+			verify(current.mode == mode and current.active and current.external_exposure and current.sharpness > 0, "Mixed extent dispatch failed")
+			verify(current.allocations == stats.allocations and current.resets == stats.resets, "Mixed extents lost history")
+			verify(vp.get_texture().get_image().get_pixel(480, 430).b > 0.1, "Invalid sharpened result")
+		vp.reset_nekosr_history()
+		await RenderingServer.frame_post_draw
+		verify(vp.get_nekosr_stats().resets == stats.resets + 1, "Missing explicit reset")
+		print("ECHO_CHECK mode=", mode, " stability, exposure, DRS and reset checked")
+	camera.attributes = null
 
 func _ready():
 	add_child(camera)
@@ -240,6 +286,7 @@ func _ready():
 			if sample.b < .2 or (frame in [68, 119, 131] and sample.g < .6):
 				failed = true
 	await check_features()
+	await check_echo()
 	# Callback references must not keep an explicitly disabled render loop alive.
 	RenderingServer.render_loop_enabled = false
 	for i in range(12):

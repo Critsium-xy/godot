@@ -345,6 +345,7 @@ private:
 	float scaling_3d_scale = 1.0;
 	bool frame_generation = false;
 	int nekosr_mode = -1;
+	float nekosr_stability = 0.5f;
 	float nekosr_max_scale = 0.0f;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
@@ -637,6 +638,8 @@ public:
 
 	void set_nekosr_mode(int p_mode);
 	int get_nekosr_mode() const;
+	void set_nekosr_stability(float p_stability);
+	float get_nekosr_stability() const;
 	void set_nekosr_max_scale(float p_scale);
 	float get_nekosr_max_scale() const;
 	void reset_nekosr_history();

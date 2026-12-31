@@ -42,7 +42,20 @@ void main(){
         float a=texelFetch(inColor,p,0).a;
         z=(z&0xffffff00u)|uint(round(clamp(isnan(a)?0.:a,0.,1.)*255.));
     }
-    records[i]=uvec2(encode(c),z);
+    uint packedColor=encode(c);
+#if HDR
+    // The CPU verifies the outgoing slot's dimensions and jitter before
+    // allowing this in-place comparison. Each invocation owns one record.
+    if((pc.flags.x&131072)!=0){
+        uvec2 old=records[i];
+        bool alpha=(pc.flags.x&16384)!=0;
+        uint mask=alpha?0xfffffcffu:0xfffffc00u;
+        uint bit=alpha?256u:1u;
+        bool same=old.x==packedColor&&((old.y^z)&mask)==0u;
+        z=(z&~bit)|(same?bit:0u);
+    }
+#endif
+    records[i]=uvec2(packedColor,z);
     velocity[i]=v;
 #endif
 }

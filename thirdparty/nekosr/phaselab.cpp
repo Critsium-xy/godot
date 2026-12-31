@@ -23,7 +23,8 @@ static void sync(VkCommandBuffer cb,VkPipelineStageFlags from,VkPipelineStageFla
 // immutable pipelines and cannot keep a retired device alive.
 struct Pipelines {
     CreateInfo key{};
-    VkPipeline pipeline[11]{};
+    static constexpr unsigned echoBase=11,count=echoBase+4;
+    VkPipeline pipeline[count]{};
     ~Pipelines(){for(auto handle:pipeline)if(handle)vkDestroyPipeline(key.device,handle,nullptr);}
 };
 struct Context {
@@ -128,19 +129,39 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
         }
         c->shared=std::make_shared<Pipelines>();
         c->shared->key=in;
-        const uint32_t* codes[]={input0,light0,resolve0,input1,light1,resolve1,input2,light2,resolve2,sharpen0,sharpen1,sharpen2,meter0,plain0,plain1,plain2,fast0,fast1,fast2,guard0,guard1,guard2};
-        size_t sizes2[]={sizeof(input0),sizeof(light0),sizeof(resolve0),sizeof(input1),sizeof(light1),sizeof(resolve1),sizeof(input2),sizeof(light2),sizeof(resolve2),sizeof(sharpen0),sizeof(sharpen1),sizeof(sharpen2),sizeof(meter0),sizeof(plain0),sizeof(plain1),sizeof(plain2),sizeof(fast0),sizeof(fast1),sizeof(fast2),sizeof(guard0),sizeof(guard1),sizeof(guard2)};
-        for(unsigned i=0;i<(in.mode==Mode::Pair?11:7);i++){
+        struct Shader {const uint32_t* words; size_t bytes;};
+        #define PL_SHADER(name) {name,sizeof(name)}
+        const Shader stages[][3]={
+            {PL_SHADER(input0),PL_SHADER(input1),PL_SHADER(input2)},
+            {PL_SHADER(light0),PL_SHADER(light1),PL_SHADER(light2)},
+            {PL_SHADER(resolve0),PL_SHADER(resolve1),PL_SHADER(resolve2)},
+            {PL_SHADER(sharpen0),PL_SHADER(sharpen1),PL_SHADER(sharpen2)},
+            {PL_SHADER(plain0),PL_SHADER(plain1),PL_SHADER(plain2)},
+            {PL_SHADER(fast0),PL_SHADER(fast1),PL_SHADER(fast2)},
+            {PL_SHADER(guard0),PL_SHADER(guard1),PL_SHADER(guard2)},
+        };
+        const unsigned e=unsigned(in.encoding);
+        struct Pass {Shader shader; bool variable;};
+        // Fixed and mixed-extent kernels use the same module with different specialization constants.
+        const Pass passes[]={
+            {stages[0][e],false},{stages[1][e],false},{stages[2][e],false},
+            {stages[1][e],true},{stages[2][e],true},{stages[3][e],true},{PL_SHADER(meter0),true},
+            {stages[4][e],false},{stages[5][e],false},{stages[6][e],false},{stages[6][e],true},
+            {PL_SHADER(echo2),false},{PL_SHADER(echo2),true},{PL_SHADER(pulse2),false},{PL_SHADER(pulse2),true},
+        };
+        #undef PL_SHADER
+        static_assert(sizeof(passes)/sizeof(Pass)==Pipelines::count);
+        unsigned pipelineCount=in.mode!=Mode::Pair?7:in.encoding==Encoding::Hdr9e5?Pipelines::count:Pipelines::echoBase;
+        for(unsigned i=0;i<pipelineCount;i++){
             if(i==5&&!in.allowSharpening)continue;
-            unsigned n=i>=7?13+3*std::min(i-7,2u)+unsigned(in.encoding):i==6?12:i==5?9+unsigned(in.encoding):3*unsigned(in.encoding)+(i>=3?i-2:i);
             VkShaderModuleCreateInfo sc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            sc.codeSize=sizes2[n];sc.pCode=codes[n];
+            sc.codeSize=passes[i].shader.bytes;sc.pCode=passes[i].shader.words;
             VkShaderModule module{};check(vkCreateShaderModule(d,&sc,nullptr,&module));
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.layout=c->layout;
             ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";
             VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4}};
-            uint32_t args[]={uint32_t((i>=3&&i<=6)||i==10),in.mode>=Mode::Track?unsigned(in.mode):0u};
+            uint32_t args[]={uint32_t(passes[i].variable),in.mode>=Mode::Track?unsigned(in.mode):0u};
             VkSpecializationInfo spec{2,keys,sizeof(args),args};ci.stage.pSpecializationInfo=&spec;
             VkResult r=vkCreateComputePipelines(d,VK_NULL_HANDLE,1,&ci,nullptr,&c->shared->pipeline[i]);
             vkDestroyShaderModule(d,module,nullptr);check(r);
@@ -167,7 +188,10 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     if(f.sharpness>0&&!d.allowSharpening)return VK_ERROR_FEATURE_NOT_PRESENT;
     using K=Dispatch::Kernel;
     bool guard=f.automatic==Reactive::Guard;
-    if(unsigned(f.kernel)>2||((guard||f.kernel!=K::Auto)&&d.mode!=Mode::Pair)||
+    bool echo=f.kernel==K::Echo||f.kernel==K::Pulse;
+    if(echo&&(d.encoding!=Encoding::Hdr9e5||d.history!=8||f.reactive.view||f.automatic!=Reactive::Off||
+              !(f.stability>=0&&f.stability<=1)))return VK_ERROR_INITIALIZATION_FAILED;
+    if(unsigned(f.kernel)>unsigned(K::Pulse)||((guard||f.kernel!=K::Auto)&&d.mode!=Mode::Pair)||
        (guard&&f.kernel!=K::Auto)||(f.kernel==K::Fast&&f.automatic!=Reactive::Off))return VK_ERROR_INITIALIZATION_FAILED;
     if(unsigned(f.automatic)>3||f.autoExposure&&f.exposure.view||
        (f.exposure.view&&(!valid(f.exposure)||f.exposure.view==f.output))||
@@ -191,7 +215,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     const auto transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
     const auto rw=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
     sync(cmd,compute|transfer,compute|transfer,rw|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT,rw|VK_ACCESS_TRANSFER_WRITE_BIT);
-    int kind=(guard?8:0)|int(f.automatic==Reactive::Layers)|(f.autoExposure?2:f.exposure.view?4:0);
+    int kind=(echo?16:0)|(guard?8:0)|int(f.automatic==Reactive::Layers)|(f.autoExposure?2:f.exposure.view?4:0);
     if(c->kind!=kind||f.reset||!c->sequence||c->sequence>=0x3ffffffe){
         c->sequence=0;c->count=0;c->kind=kind;
         vkCmdFillBuffer(cmd,c->buffers[2].handle,0,VK_WHOLE_SIZE,0);
@@ -201,6 +225,10 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     if(f.jitteredMotion&&c->count){
         jx=f.jitterX+prev.x*r.width/prev.w;jy=f.jitterY+prev.y*r.height/prev.h;
     }
+    // Save the outgoing phase before shifting the position history.
+    const auto outgoing=c->past[7];
+    bool repeatPhase=echo&&c->sequence>=8&&outgoing.w==r.width&&outgoing.h==r.height&&
+            std::abs(outgoing.x+f.jitterX)<1.e-5f&&std::abs(outgoing.y+f.jitterY)<1.e-5f;
     for(int i=7;i>0;i--)c->past[i]=c->past[i-1];
     c->past[0]={-f.jitterX,-f.jitterY,float(r.width),float(r.height)};
     int varying=0;
@@ -213,6 +241,8 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
          f.motionScaleY*(f.displayMotion?float(r.height)/o.height:1.f),jx,jy},
         {f.autoTcThreshold,f.autoTcScale,f.autoReactiveScale,f.autoReactiveMax},{f.frameTimeMs,f.cameraScale>0?f.cameraScale:f.halfLifeMs,float(r.width)/o.width,float(r.height)/o.height},
         {int(f.depthMode)|(f.reactive.view?8:0)|(f.dualLayer?0:16)|(f.staticCache?0:32)|(f.adaptiveWindow?0:64)|(f.displayMotion?128:0)|(f.composition.view?256:0)|(f.autoExposure?512:0)|(f.exposure.view?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,varying,0}};
+    if(echo)pc.response[0]=f.stability;
+    if(repeatPhase)pc.flags[0]|=131072;
     pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
     if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
     c->count=std::min(c->count+1,int(d.history)-1);
@@ -236,7 +266,8 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     for(int i=0;i<3;i++){
         auto extent=i==2?o:r;
         int pass=i+(varying&&i>0?2:0);
-        if(i==2&&guard)pass=9+varying;
+        if(i==2&&echo)pass=Pipelines::echoBase+2*int(f.kernel==K::Pulse)+varying;
+        else if(i==2&&guard)pass=9+varying;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=8;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel!=K::Reference&&
                 f.automatic==Reactive::Off&&!f.reactive.view&&!f.composition.view)pass=7;

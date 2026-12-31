@@ -88,8 +88,8 @@
 		<method name="get_nekosr_stats" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns an empty dictionary until render buffers exist. [code]active[/code] reports whether the last 3D render queued NekoSR. [code]mode[/code] is the effective mode or [code]-1[/code] when inactive. [code]capacity[/code] is the reserved input size in pixels. [code]native_bytes[/code] counts the active native buffer allocations and [code]texture_bytes[/code] estimates the extra motion and opaque textures, excluding driver padding.
-				[code]dispatches[/code], [code]resets[/code], [code]allocations[/code] and [code]pipeline_builds[/code] count submissions, history resets, context allocations and pipeline set builds over the render buffers' lifetime. [code]external_exposure[/code], [code]orthogonal[/code], [code]transparent[/code] and [code]sharpness[/code] describe the last submission.
+				Returns an empty dictionary until render buffers exist. [code]active[/code] reports whether the last 3D render queued NekoSR. [code]mode[/code] is the effective mode or [code]-1[/code] when inactive. [code]capacity[/code] is the reserved input size in pixels. [code]native_bytes[/code] counts the active native buffer allocations and [code]texture_bytes[/code] estimates the extra motion, composition and opaque textures, excluding driver padding.
+				[code]dispatches[/code], [code]resets[/code], [code]allocations[/code] and [code]pipeline_builds[/code] count submissions, history resets, context allocations and pipeline set builds over the render buffers' lifetime. [code]external_exposure[/code], [code]orthogonal[/code], [code]transparent[/code] and [code]sharpness[/code] describe the last submission. [code]stability[/code] is the configured Echo and Pulse setting.
 				Enable [method RenderingServer.viewport_set_measure_render_time] for delayed GPU timing in milliseconds. [code]gpu_ms[/code] sums [code]snapshot_ms[/code] and [code]resolve_ms[/code], including motion conversion and sharpening. Zero can indicate unavailable measurements. Querying statistics can synchronize with the rendering thread.
 			</description>
 		</method>
@@ -359,7 +359,7 @@
 			Disable 3D rendering (but keep 2D rendering).
 		</member>
 		<member name="fsr_sharpness" type="float" setter="set_fsr_sharpness" getter="get_fsr_sharpness" default="0.2">
-			Determines how sharp the upscaled image will be when using the FSR upscaling mode. Sharpness halves with every whole number. Values go from 0.0 (sharpest) to 2.0. Values above 2.0 won't make a visible difference. For NekoSR the range maps linearly from a limited sharpening strength of 0.35 to zero. A value of 2.0 skips sharpening.
+			Determines how sharp the upscaled image will be when using the FSR upscaling mode. Sharpness halves with every whole number. Values go from 0.0 (sharpest) to 2.0. Values above 2.0 won't make a visible difference. For NekoSR the range maps linearly from a limited sharpening strength of 0.18 to zero. A value of 2.0 skips sharpening.
 			To control this property on the root viewport, set the [member ProjectSettings.rendering/scaling_3d/fsr_sharpness] project setting.
 		</member>
 		<member name="frame_generation" type="bool" setter="set_frame_generation" getter="get_frame_generation" default="false">
@@ -404,7 +404,11 @@
 			Reserves NekoSR history for inputs up to this fraction of the output dimensions. Set before first rendering to cover the expected dynamic resolution range. Zero starts at the current input size. Growing past the reservation reallocates history and resets accumulation. Reducing [member scaling_3d_scale] retains the allocation until the output size or upscaler changes.
 		</member>
 		<member name="nekosr_mode" type="int" setter="set_nekosr_mode" getter="get_nekosr_mode" default="-1">
-			Overrides [member ProjectSettings.rendering/scaling_3d/nekosr_mode] for this viewport when [member scaling_3d_mode] is [constant SCALING_3D_MODE_NEKOSR]. Use [code]-1[/code] for the project setting, [code]0[/code] for Pair6, [code]1[/code] for Layer6, [code]2[/code] for Guard6 or [code]3[/code] for Fast6.
+			Overrides [member ProjectSettings.rendering/scaling_3d/nekosr_mode] for this viewport when [member scaling_3d_mode] is [constant SCALING_3D_MODE_NEKOSR]. Use [code]-1[/code] for the project setting, [code]0[/code] for Pair6, [code]1[/code] for Layer6, [code]2[/code] for Guard6, [code]3[/code] for Fast6, [code]4[/code] for Echo or [code]5[/code] for Pulse.
+		</member>
+		<member name="nekosr_stability" type="float" setter="set_nekosr_stability" getter="get_nekosr_stability" default="0.5">
+			Controls the reconstruction filter and history weight in Echo and Pulse. Lower values retain finer detail but can increase shimmer. Higher values smooth motion but may soften edges. Changing this setting keeps the current history. [member fsr_sharpness] controls a separate output pass.
+			Initialized from [member ProjectSettings.rendering/scaling_3d/nekosr_stability].
 		</member>
 		<member name="oversampling" type="bool" setter="set_use_oversampling" getter="is_using_oversampling" default="true">
 			If [code]true[/code] and one of the following conditions are true: [member SubViewport.size_2d_override_stretch] and [member SubViewport.size_2d_override] are set, [member Window.content_scale_factor] is set and scaling is enabled, [member oversampling_override] is set, font and [DPITexture] oversampling are enabled.

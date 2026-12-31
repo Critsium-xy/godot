@@ -51,7 +51,8 @@ void sync(ID3D12GraphicsCommandList* list){
 struct Pipelines {
  Config key;
  ComPtr<ID3D12RootSignature> root;
- ComPtr<ID3D12PipelineState> states[14];
+ static constexpr unsigned echoBase=14; // Includes reserved audit slots 10 through 13.
+ ComPtr<ID3D12PipelineState> states[echoBase+4];
 };
 struct Context {
  Config cfg;
@@ -132,6 +133,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
 #endif
     },
    };
+   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2)};
   #undef BC
    for(unsigned j=0;j<Context::pipelineCount;j++){
    #ifndef PL_DX12_AUDIT
@@ -140,6 +142,14 @@ HRESULT create(const Config& d,Context** out) noexcept {
     if(j==3&&!d.allowSharpening)continue;
     D3D12_COMPUTE_PIPELINE_STATE_DESC state{};state.pRootSignature=c->shared->root.Get();state.CS=programs[d.hdr?1:0][j];
     check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->shared->states[j])));
+   }
+   if(d.hdr){
+    for(unsigned j=0;j<4;j++){
+     D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
+     state.pRootSignature=c->shared->root.Get();
+     state.CS=echoPrograms[j];
+     check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->shared->states[Pipelines::echoBase+j])));
+    }
    }
    cache=c->shared;c->built=true;
   }
@@ -185,7 +195,10 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
     !addHeap(f.restoreSamplers,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)||!std::isfinite(f.reactiveGain)||f.reactiveGain<0)return E_INVALIDARG;
  using K=Frame::Kernel;
  bool guard=f.automatic==Reactive::Guard;
- if(unsigned(f.kernel)>2||(guard&&f.kernel!=K::Auto)||
+ bool echo=f.kernel==K::Echo||f.kernel==K::Pulse;
+ if(echo&&(!d.hdr||d.history!=8||f.reactive.image||f.automatic!=Reactive::Off||
+           !(f.stability>=0&&f.stability<=1)))return E_INVALIDARG;
+ if(unsigned(f.kernel)>unsigned(K::Pulse)||(guard&&f.kernel!=K::Auto)||
     (f.kernel==K::Fast&&f.automatic!=Reactive::Off))return E_INVALIDARG;
  if(!w||!h||w>d.maxWidth||h>d.maxHeight||f.slot>=d.framesInFlight||unsigned(f.automatic)>3||
     (f.autoExposure&&f.exposure.image)||!(f.preExposure>0)||(!d.hdr&&f.preExposure!=1)||
@@ -227,7 +240,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
   dev->CreateShaderResourceView(src[j].image,&v,c->cpu(base+j));
  }
  auto heap=c->heap.Get();cmd->SetDescriptorHeaps(1,&heap);sync(cmd);
- int kind=(guard?8:0)|int(f.automatic==Reactive::Layers)|(f.autoExposure?2:f.exposure.image?4:0);
+ int kind=(echo?16:0)|(guard?8:0)|int(f.automatic==Reactive::Layers)|(f.autoExposure?2:f.exposure.image?4:0);
  if(c->kind!=kind||f.reset||!c->sequence||c->sequence>=0x3ffffffe){
   c->kind=kind;c->sequence=c->count=0;UINT zero[4]{};
   cmd->ClearUnorderedAccessViewUint(c->gpu(8*d.framesInFlight),c->clear->GetCPUDescriptorHandleForHeapStart(),c->buffers[2].Get(),zero,0,nullptr);
@@ -235,6 +248,10 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  }
  auto& s=c->state;float jx=0,jy=0;
  if(f.jitteredMotion&&c->count){jx=f.jitterX+s.p[0].x*w/s.p[0].w;jy=f.jitterY+s.p[0].y*h/s.p[0].h;}
+ // Save the outgoing phase before shifting the position history.
+ const auto outgoing=s.p[7];
+ bool repeatPhase=echo&&c->sequence>=8&&outgoing.w==w&&outgoing.h==h&&
+         std::abs(outgoing.x+f.jitterX)<1.e-5f&&std::abs(outgoing.y+f.jitterY)<1.e-5f;
  for(int k=7;k>0;k--)s.p[k]=s.p[k-1];
  s.p[0]={-f.jitterX,-f.jitterY,float(w),float(h)};
  int inSliceInt=int(((d.maxWidth+3u)&~3u)*((d.maxHeight+3u)&~3u));
@@ -243,7 +260,9 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
   {f.threshold,f.tcScale,f.reactScale,f.reactMax},{f.frameTimeMs,f.cameraScale>0?f.cameraScale:f.halfLifeMs,float(w)/d.width,float(h)/d.height},
   {(f.linearZ?1:f.reversedZ?2:0)|(f.reactive.image?8:0)|(f.adaptiveWindow?0:64)|(f.displayMotion?128:0)|(f.composition.image?256:0)|
    (f.autoExposure?512:0)|(f.exposure.image?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,1,0}};
-    pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
+ if(echo)pc.response[0]=f.stability;
+ if(repeatPhase)pc.flags[0]|=131072;
+ pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
  if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
  for(int k=0;k<=c->count;k++)s.offset[k]=((c->sequence-k)%pc.meta[1])*pc.meta[2];
  bool varying=false;for(int k=1;k<=c->count;k++)varying|=s.p[k].w!=w||s.p[k].h!=h;
@@ -270,7 +289,8 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  run(varying?1:5,w,h);
  mark(3);
  int pass=varying?2:6;
- if(guard)pass=varying?8:9;
+ if(echo)pass=Pipelines::echoBase+2*int(f.kernel==K::Pulse)+int(varying);
+ else if(guard)pass=varying?8:9;
  else if(!varying&&d.hdr&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=7;
  else if(!varying&&f.kernel!=K::Reference&&f.automatic==Reactive::Off&&!f.reactive.image&&!f.composition.image){
   // HDR reuses the full Pair shader. For LDR keep only the external

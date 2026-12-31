@@ -4486,6 +4486,14 @@
 				Overrides the reconstruction mode. See [member Viewport.nekosr_mode].
 			</description>
 		</method>
+		<method name="viewport_set_nekosr_stability">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="stability" type="float" />
+			<description>
+				Sets the temporal smoothing of Echo and Pulse. See [member Viewport.nekosr_stability].
+			</description>
+		</method>
 		<method name="viewport_set_occlusion_culling_build_quality">
 			<return type="void" />
 			<param index="0" name="quality" type="int" enum="RenderingServer.ViewportOcclusionCullingBuildQuality" />

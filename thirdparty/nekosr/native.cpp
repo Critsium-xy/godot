@@ -133,6 +133,9 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 			d.automatic = phaselab::Reactive::Guard;
 		} else if (f.mode == FAST) {
 			d.kernel = phaselab::Dispatch::Kernel::Fast;
+		} else if (f.mode == ECHO || f.mode == PULSE) {
+			d.kernel = f.mode == ECHO ? phaselab::Dispatch::Kernel::Echo : phaselab::Dispatch::Kernel::Pulse;
+			d.stability = f.stability;
 		}
 		return phaselab::dispatch(ctx->vk, d, validate_only) == VK_SUCCESS;
 	}
@@ -183,6 +186,9 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 			d.automatic = phaselab12::Reactive::Guard;
 		} else if (f.mode == FAST) {
 			d.kernel = phaselab12::Frame::Kernel::Fast;
+		} else if (f.mode == ECHO || f.mode == PULSE) {
+			d.kernel = f.mode == ECHO ? phaselab12::Frame::Kernel::Echo : phaselab12::Frame::Kernel::Pulse;
+			d.stability = f.stability;
 		}
 		return SUCCEEDED(phaselab12::dispatch(ctx->dx, d, validate_only));
 	}

@@ -572,6 +572,7 @@ public:
 	virtual void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale) = 0;
 	virtual void viewport_set_frame_generation(RID p_viewport, bool p_frame_generation) = 0;
 	virtual void viewport_set_nekosr_mode(RID p_viewport, int p_mode) = 0;
+	virtual void viewport_set_nekosr_stability(RID p_viewport, float p_stability) = 0;
 	virtual void viewport_set_nekosr_max_scale(RID p_viewport, float p_scale) = 0;
 	virtual void viewport_reset_nekosr_history(RID p_viewport) = 0;
 	virtual Dictionary viewport_get_nekosr_stats(RID p_viewport) const = 0;

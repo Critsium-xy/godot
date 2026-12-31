@@ -764,6 +764,7 @@ public:
 	FUNC2(viewport_set_scaling_3d_scale, RID, float)
 	FUNC2(viewport_set_frame_generation, RID, bool)
 	FUNC2(viewport_set_nekosr_mode, RID, int)
+	FUNC2(viewport_set_nekosr_stability, RID, float)
 	FUNC2(viewport_set_nekosr_max_scale, RID, float)
 	FUNC1(viewport_reset_nekosr_history, RID)
 	FUNC1RC(Dictionary, viewport_get_nekosr_stats, RID)

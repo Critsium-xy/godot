@@ -11,7 +11,7 @@ namespace RendererRD {
 #if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED)
 static nekosr::Mode nekosr_mode() {
 	int mode = GLOBAL_GET("rendering/scaling_3d/nekosr_mode");
-	return static_cast<nekosr::Mode>(CLAMP(mode, 0, 3));
+	return static_cast<nekosr::Mode>(CLAMP(mode, 0, int(nekosr::PULSE)));
 }
 
 // Small zoom and clip-plane changes are already covered by reprojection.
@@ -206,6 +206,7 @@ bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, f
 	job->owner = this;
 	nekosr::Frame &args = job->args;
 	args.mode = mode;
+	args.stability = rb->nekosr.stability;
 	RD::CallbackResource resources[7];
 	int count = 0;
 	auto bind = [&](RID p_texture, RD::DataFormat p_format, bool p_write = false) -> uint64_t {

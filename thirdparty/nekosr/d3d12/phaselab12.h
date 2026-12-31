@@ -23,8 +23,9 @@ struct Frame {
     float cameraScale=0; // Positive when exposure contains Godot adapted luminance.
     float frameTimeMs=16.667f,halfLifeMs=250,threshold=.05f,tcScale=1,reactScale=.9f,reactMax=.95f;
  // Pair only. Reference keeps the generic 6.9 shader. Fast uses shorter split tracks.
- enum class Kernel : unsigned { Auto, Reference, Fast };
+ enum class Kernel : unsigned { Auto, Reference, Fast, Echo, Pulse };
  Kernel kernel=Kernel::Auto;
+ float stability=0.5f; // Echo and Pulse only, [0,1].
  float reactiveGain=1;
  // Optional host heaps to rebind on return. Host still rebinds root tables, signature and PSO.
  ID3D12DescriptorHeap* restoreResources=nullptr;
