@@ -779,6 +779,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance->set_cast_shadows(instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
 				geom->geometry_instance->set_raytraced_reflection_mode(instance->raytraced_reflection_mode);
 				geom->geometry_instance->set_raytracing_only(instance->raytracing_only);
+				geom->geometry_instance->set_pixelize(instance->pixelize);
 				if (instance->lightmap_sh.size() == 9) {
 					geom->geometry_instance->set_lightmap_capture(instance->lightmap_sh.ptr());
 				}
@@ -1390,6 +1391,15 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
 				if (geom->geometry_instance) {
 					geom->geometry_instance->set_raytracing_only(p_enabled);
+				}
+			}
+		} break;
+		case RSE::INSTANCE_FLAG_PIXELIZE: {
+			instance->pixelize = p_enabled;
+			if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
+				InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+				if (geom->geometry_instance) {
+					geom->geometry_instance->set_pixelize(p_enabled);
 				}
 			}
 		} break;

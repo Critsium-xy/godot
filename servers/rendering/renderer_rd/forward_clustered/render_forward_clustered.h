@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #endif
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/pixelize_effect.h"
 #ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/rt_ao.h"
 #include "servers/rendering/renderer_rd/effects/rt_gi.h"
@@ -64,6 +65,10 @@
 #endif
 
 #define RB_SCOPE_FORWARD_CLUSTERED SNAME("forward_clustered")
+#define RB_SCOPE_PIXELIZE SNAME("pixelize")
+
+#define RB_TEX_PIXELIZE_COLOR SNAME("pixelize_color")
+#define RB_TEX_PIXELIZE_DEPTH SNAME("pixelize_depth")
 
 #define RB_TEX_SPECULAR SNAME("specular")
 #define RB_TEX_SPECULAR_MSAA SNAME("specular_msaa")
@@ -113,6 +118,7 @@ protected:
 		RENDER_LIST_TRANSPARENT_SSR, //used for the depth, normal and roughness of transparent objects that receive SSR
 		RENDER_LIST_RT_REFLECTION_OPAQUE, //used for selective opaque objects receiving RT reflections
 		RENDER_LIST_RT_REFLECTION_TRANSPARENT, //used for transparent objects (e.g. water, glass) receiving RT reflections
+		RENDER_LIST_PIXELIZE, //used for opt-in low-resolution pixelized opaque objects
 		RENDER_LIST_MAX
 	};
 
@@ -129,6 +135,8 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
+		Size2i pixelize_size;
+		RSE::ViewportMSAA pixelize_msaa = RSE::VIEWPORT_MSAA_DISABLED;
 #ifdef STREAMLINE_ENABLED
 		RendererRD::DLSSContext *dlss_context = nullptr;
 #endif
@@ -239,6 +247,13 @@ public:
 		RID get_transparent_ssr_fb();
 		RID get_rt_refl_opaque_fb();
 		RID get_rt_refl_transparent_fb();
+
+		void ensure_pixelize_buffers(const Size2i &p_size, RSE::ViewportMSAA p_msaa);
+		RSE::ViewportMSAA get_pixelize_msaa() const { return pixelize_msaa; }
+		RID get_pixelize_color() const { return render_buffers->get_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_COLOR); }
+		RID get_pixelize_depth() const { return render_buffers->get_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_DEPTH); }
+		RID get_pixelize_fb(const Size2i &p_size, RSE::ViewportMSAA p_msaa);
+		RID get_pixelize_depth_fb(const Size2i &p_size, RSE::ViewportMSAA p_msaa);
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 		virtual void free_data() override;
@@ -524,7 +539,7 @@ protected:
 		uint32_t max_lightmaps;
 		RID lightmap_buffer;
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_TRANSPARENT_SSR"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_TRANSPARENT") };
+		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_TRANSPARENT_SSR"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_RT_REFLECTION_TRANSPARENT"), MultiUmaBuffer<1u>("RENDER_LIST_PIXELIZE") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		LightmapCaptureData *lightmap_captures = nullptr;
@@ -918,6 +933,7 @@ protected:
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
 #endif
 	RendererRD::MotionVectorsStore *motion_vectors_store = nullptr;
+	RendererRD::PixelizeEffect *pixelize_effect = nullptr;
 
 	/* Cluster builder */
 

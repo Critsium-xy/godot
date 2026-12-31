@@ -66,6 +66,7 @@ public:
 	virtual void set_cast_shadows(bool p_enable) {}
 	virtual void set_raytraced_reflection_mode(RSE::InstanceRayTracedReflectionMode p_mode) {}
 	virtual void set_raytracing_only(bool p_enable) {}
+	virtual void set_pixelize(bool p_enable) {}
 
 	virtual void reset_motion_vectors() = 0;
 
@@ -136,6 +137,7 @@ public:
 		bool cast_double_sided_shadows = false;
 		RSE::InstanceRayTracedReflectionMode raytraced_reflection_mode = RSE::INSTANCE_RT_REFLECTION_AUTO;
 		bool raytracing_only = false;
+		bool pixelize = false;
 		bool dirty_dependencies = false;
 
 		DependencyTracker dependency_tracker;
@@ -162,6 +164,7 @@ public:
 	virtual void set_cast_shadows(bool p_enable) override;
 	virtual void set_raytraced_reflection_mode(RSE::InstanceRayTracedReflectionMode p_mode) override;
 	virtual void set_raytracing_only(bool p_enable) override;
+	virtual void set_pixelize(bool p_enable) override;
 
 	virtual void reset_motion_vectors() override;
 

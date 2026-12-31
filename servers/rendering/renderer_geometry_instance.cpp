@@ -146,6 +146,10 @@ void RenderGeometryInstanceBase::set_raytracing_only(bool p_enable) {
 	data->raytracing_only = p_enable;
 }
 
+void RenderGeometryInstanceBase::set_pixelize(bool p_enable) {
+	data->pixelize = p_enable;
+}
+
 void RenderGeometryInstanceBase::reset_motion_vectors() {
 }
 

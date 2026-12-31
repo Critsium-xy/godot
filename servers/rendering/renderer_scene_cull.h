@@ -444,6 +444,7 @@ public:
 		bool dynamic_gi : 1; // Same as above for dynamic objects.
 		bool hddagi_rigid : 1;
 		bool raytracing_only : 1;
+		bool pixelize : 1;
 		bool redraw_if_visible : 1;
 
 		Instance *lightmap = nullptr;
@@ -588,6 +589,7 @@ public:
 			dynamic_gi = false;
 			hddagi_rigid = false;
 			raytracing_only = false;
+			pixelize = false;
 			redraw_if_visible = false;
 
 			lightmap_slice_index = 0;

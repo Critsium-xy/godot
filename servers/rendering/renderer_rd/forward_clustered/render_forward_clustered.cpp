@@ -127,6 +127,28 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_refl_tr
 	}
 }
 
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_pixelize_buffers(const Size2i &p_size, RSE::ViewportMSAA p_msaa) {
+	ERR_FAIL_NULL(render_buffers);
+	ERR_FAIL_COND(p_size.x <= 0 || p_size.y <= 0);
+
+	uint32_t color_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+
+	RSE::ViewportMSAA clamped_msaa = RSE::ViewportMSAA(CLAMP(int(p_msaa), int(RSE::VIEWPORT_MSAA_DISABLED), int(RSE::VIEWPORT_MSAA_8X)));
+	clamped_msaa = RenderSceneBuffersRD::get_nearest_supported_msaa(clamped_msaa, RD::DATA_FORMAT_D32_SFLOAT, depth_usage);
+	clamped_msaa = RenderSceneBuffersRD::get_nearest_supported_msaa(clamped_msaa, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage);
+
+	if (pixelize_size != p_size || pixelize_msaa != clamped_msaa || !render_buffers->has_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_COLOR)) {
+		render_buffers->clear_context(RB_SCOPE_PIXELIZE);
+		pixelize_size = p_size;
+		pixelize_msaa = clamped_msaa;
+
+		RD::TextureSamples samples = RenderSceneBuffersRD::msaa_to_samples(clamped_msaa);
+		render_buffers->create_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_COLOR, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage, samples, p_size, 1, 1);
+		render_buffers->create_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_DEPTH, RD::DATA_FORMAT_D32_SFLOAT, depth_usage, samples, p_size, 1, 1);
+	}
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
 	if (fsr2_context == nullptr) {
 		fsr2_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
@@ -186,6 +208,9 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
+		render_buffers->clear_context(RB_SCOPE_PIXELIZE);
+		pixelize_size = Size2i();
+		pixelize_msaa = RSE::VIEWPORT_MSAA_DISABLED;
 		render_buffers->clear_context(RB_SCOPE_SSDS);
 		render_buffers->clear_context(RB_SCOPE_SSIL);
 		render_buffers->clear_context(RB_SCOPE_SSAO);
@@ -403,6 +428,27 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_rt_refl_transp
 	RID normal_roughness = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_RT_REFL_TRANSPARENT_NORMAL_ROUGHNESS);
 
 	return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), depth, normal_roughness);
+}
+
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_pixelize_fb(const Size2i &p_size, RSE::ViewportMSAA p_msaa) {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	ensure_pixelize_buffers(p_size, p_msaa);
+
+	RID color = render_buffers->get_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_COLOR);
+	RID depth = render_buffers->get_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_DEPTH);
+
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, depth);
+}
+
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_pixelize_depth_fb(const Size2i &p_size, RSE::ViewportMSAA p_msaa) {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+
+	ensure_pixelize_buffers(p_size, p_msaa);
+
+	RID depth = render_buffers->get_texture(RB_SCOPE_PIXELIZE, RB_TEX_PIXELIZE_DEPTH);
+
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, depth);
 }
 
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_velocity_only_fb() {
@@ -916,8 +962,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.cluster_shift = Math::get_shift_from_power_of_2(p_render_data->cluster_size);
 	scene_state.ubo.max_cluster_element_count_div_32 = p_render_data->cluster_max_elements / 32;
 	{
-		uint32_t cluster_screen_width = Math::division_round_up((uint32_t)p_screen_size.width, p_render_data->cluster_size);
-		uint32_t cluster_screen_height = Math::division_round_up((uint32_t)p_screen_size.height, p_render_data->cluster_size);
+		uint32_t cluster_w_px = p_viewport_size.width > 0 ? (uint32_t)p_viewport_size.width : (uint32_t)p_screen_size.width;
+		uint32_t cluster_h_px = p_viewport_size.height > 0 ? (uint32_t)p_viewport_size.height : (uint32_t)p_screen_size.height;
+		uint32_t cluster_screen_width = Math::division_round_up(cluster_w_px, p_render_data->cluster_size);
+		uint32_t cluster_screen_height = Math::division_round_up(cluster_h_px, p_render_data->cluster_size);
 		scene_state.ubo.cluster_type_size = cluster_screen_width * cluster_screen_height * (scene_state.ubo.max_cluster_element_count_div_32 + 32);
 		scene_state.ubo.cluster_width = cluster_screen_width;
 	}
@@ -1274,8 +1322,14 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			render_list[RENDER_LIST_TRANSPARENT_SSR].clear();
 			render_list[RENDER_LIST_RT_REFLECTION_OPAQUE].clear();
 			render_list[RENDER_LIST_RT_REFLECTION_TRANSPARENT].clear();
+			render_list[RENDER_LIST_PIXELIZE].clear();
 		}
 	}
+
+	const bool pixelize_enabled_global = (p_render_list == RENDER_LIST_OPAQUE && p_pass_mode == PASS_MODE_COLOR &&
+			p_render_data->reflection_probe.is_null() &&
+			p_render_data->scene_data->view_count == 1 &&
+			GLOBAL_GET_CACHED(bool, "rendering/pixelize/enabled"));
 
 	const bool rt_refl_enabled_global = (p_render_list == RENDER_LIST_OPAQUE && p_pass_mode == PASS_MODE_COLOR &&
 			p_render_data->reflection_probe.is_null() &&
@@ -1315,6 +1369,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		bool uses_lightmap_specular = false;
 		bool uses_gi = false;
 		bool uses_motion = false;
+		const bool inst_pixelize = pixelize_enabled_global && !p_alpha_only && (inst->data != nullptr) && inst->data->pixelize;
 		float fade_alpha = 1.0;
 
 		if (inst->fade_near || inst->fade_far) {
@@ -1407,7 +1462,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				}
 
 			} else {
-				if (p_using_opaque_gi) {
+				if (p_using_opaque_gi && !inst_pixelize) {
 					flags |= INSTANCE_DATA_FLAG_USE_GI_BUFFERS;
 				}
 
@@ -1454,7 +1509,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			}
 		}
 		const RSE::InstanceRayTracedReflectionMode rt_refl_mode = (inst->data != nullptr) ? inst->data->raytraced_reflection_mode : RSE::INSTANCE_RT_REFLECTION_AUTO;
-		const bool inst_opaque_rt_refl = rt_refl_enabled_global &&
+		const bool inst_opaque_rt_refl = rt_refl_enabled_global && !inst_pixelize &&
 				(rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_ENABLED || (rt_refl_mode == RSE::INSTANCE_RT_REFLECTION_AUTO && rt_refl_default_all));
 		if (inst_opaque_rt_refl) {
 			flags |= INSTANCE_DATA_FLAG_USE_RT_REFLECTIONS;
@@ -1528,6 +1583,21 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				// Alpha-only (RT) routes via rt_pass_flags so RT-overridden
 				// surfaces stay out of the raster overlay; raster path uses flags.
 				const uint32_t pass_flags = p_alpha_only ? surf->rt_pass_flags : surf->flags;
+
+				if (inst_pixelize && !force_alpha && (pass_flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+					surf->color_pass_inclusion_mask = 0;
+					if (uses_gi) {
+						surf->sort.uses_forward_gi = 1;
+					}
+					if (uses_lightmap) {
+						surf->sort.uses_lightmap = 1;
+						surf->uses_lightmap_specular = uses_lightmap_specular;
+						scene_state.used_lightmap = true;
+					}
+					render_list[RENDER_LIST_PIXELIZE].add_element(surf);
+					surf = surf->next;
+					continue;
+				}
 
 				if (!p_alpha_only && !force_alpha && (pass_flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
 					rl->add_element(surf);
@@ -3454,6 +3524,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_hddagi, using_hddagi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
+	render_list[RENDER_LIST_PIXELIZE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 	render_list[RENDER_LIST_TRANSPARENT_SSR].sort_by_key();
@@ -3464,6 +3535,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
+	_fill_instance_data(RENDER_LIST_PIXELIZE, render_info);
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
 	_fill_instance_data(RENDER_LIST_TRANSPARENT_SSR);
@@ -3722,6 +3794,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 
+	bool can_render_pixelize = !is_reflection_probe && !is_multiview && rb_data.is_valid() && pixelize_effect != nullptr && !render_list[RENDER_LIST_PIXELIZE].elements.is_empty();
+	Size2i pixelize_size;
+	RSE::ViewportMSAA req_pixelize_msaa = RSE::VIEWPORT_MSAA_DISABLED;
+	RSE::ViewportMSAA active_pixelize_msaa = RSE::VIEWPORT_MSAA_DISABLED;
+	bool pixelize_depth_prepassed = false;
+	if (can_render_pixelize) {
+		Size2i target_size = p_render_data->render_region.has_area() ? p_render_data->render_region.size : screen_size;
+		int target_h = CLAMP(GLOBAL_GET_CACHED(int, "rendering/pixelize/target_vertical_pixels"), 60, 1080);
+		int low_h = MAX(1, MIN(target_h, target_size.y));
+		int low_w = MAX(1, int(Math::round(float(low_h) * float(target_size.x) / float(MAX(1, target_size.y)))));
+		pixelize_size = Size2i(low_w, low_h);
+		req_pixelize_msaa = RSE::ViewportMSAA(CLAMP(GLOBAL_GET_CACHED(int, "rendering/pixelize/msaa"), int(RSE::VIEWPORT_MSAA_DISABLED), int(RSE::VIEWPORT_MSAA_8X)));
+	}
+
 	if (depth_pre_pass) { //depth pre pass
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_hddagi || using_voxelgi);
 		if (needs_pre_resolve) {
@@ -3741,12 +3827,34 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index);
 
-		bool finish_depth = using_ssao || using_ssil || using_rt_shadows || using_rt_reflections || using_rt_gi || using_hddagi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
+		bool finish_depth = using_ssao || using_ssil || using_ssr || using_sscs || using_rt_shadows || using_rt_reflections || using_rt_gi || using_hddagi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		const uint32_t depth_pass_flags = prepass_motion_vectors ? COLOR_PASS_FLAG_MOTION_VECTORS : 0;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, depth_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
+
+		if (can_render_pixelize) {
+			RENDER_TIMESTAMP("Render Pixelize Depth Pre-Pass");
+			RD::get_singleton()->draw_command_begin_label("Render Pixelize Depth Pre-Pass");
+
+			RID low_depth_fb = rb_data->get_pixelize_depth_fb(pixelize_size, req_pixelize_msaa);
+			active_pixelize_msaa = rb_data->get_pixelize_msaa();
+
+			uint32_t pixelize_depth_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, pixelize_size, screen_size, p_default_bg_color, false, false, false, false, false);
+			RID pixelize_depth_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_PIXELIZE, nullptr, false, RID(), samplers, pixelize_depth_uniform_buffer_index);
+
+			RenderListParameters pixelize_depth_params(render_list[RENDER_LIST_PIXELIZE].elements.ptr(), render_list[RENDER_LIST_PIXELIZE].element_info.ptr(), render_list[RENDER_LIST_PIXELIZE].elements.size(), reverse_cull, PASS_MODE_DEPTH, 0, false, false, pixelize_depth_rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, false);
+			_render_list_with_draw_list(&pixelize_depth_params, low_depth_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0u, Rect2i(Point2i(), pixelize_size));
+
+			const bool inject_normal_roughness = (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI);
+			RID main_depth_inject_fb = rb_data->get_depth_fb(inject_normal_roughness ? RenderBufferDataForwardClustered::DEPTH_FB_ROUGHNESS : RenderBufferDataForwardClustered::DEPTH_FB, false);
+			pixelize_effect->inject_depth(main_depth_inject_fb, rb_data->get_pixelize_depth(), pixelize_size, texture_multisamples[active_pixelize_msaa], inject_normal_roughness, p_render_data->render_region);
+
+			pixelize_depth_prepassed = true;
+
+			RD::get_singleton()->draw_command_end_label();
+		}
 
 		if (use_msaa) {
 			RENDER_TIMESTAMP("Resolve Depth Pre-Pass (MSAA)");
@@ -4022,6 +4130,56 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		blank_clear_color.push_back(Color(0.0, 0.0, 0.0));
 		RD::get_singleton()->draw_list_begin(rb_data->get_specular_only_fb(), RD::DRAW_CLEAR_ALL, blank_clear_color);
 		RD::get_singleton()->draw_list_end();
+	}
+
+	if (can_render_pixelize) {
+		RENDER_TIMESTAMP("Render Pixelize Pass");
+		RD::get_singleton()->draw_command_begin_label("Render Pixelize Pass");
+
+		RID low_fb = rb_data->get_pixelize_fb(pixelize_size, req_pixelize_msaa);
+		active_pixelize_msaa = rb_data->get_pixelize_msaa();
+		uint32_t pixelize_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, pixelize_size, screen_size, p_default_bg_color, false, false, false, false, false);
+		RID pixelize_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_PIXELIZE, p_render_data, false, radiance_texture, samplers, pixelize_uniform_buffer_index, true);
+
+		if (!pixelize_depth_prepassed && scene_shader.depth_prepass_enabled) {
+			RID low_depth_fb = rb_data->get_pixelize_depth_fb(pixelize_size, active_pixelize_msaa);
+			RenderListParameters pixelize_depth_params(render_list[RENDER_LIST_PIXELIZE].elements.ptr(), render_list[RENDER_LIST_PIXELIZE].element_info.ptr(), render_list[RENDER_LIST_PIXELIZE].elements.size(), reverse_cull, PASS_MODE_DEPTH, 0, false, false, pixelize_rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, false);
+			_render_list_with_draw_list(&pixelize_depth_params, low_depth_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0u, Rect2i(Point2i(), pixelize_size));
+		}
+
+		Vector<Color> pixelize_clear;
+		pixelize_clear.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
+		RenderListParameters pixelize_params(render_list[RENDER_LIST_PIXELIZE].elements.ptr(), render_list[RENDER_LIST_PIXELIZE].element_info.ptr(), render_list[RENDER_LIST_PIXELIZE].elements.size(), reverse_cull, PASS_MODE_COLOR, 0, false, p_render_data->directional_light_soft_shadows, pixelize_rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, !is_reflection_probe);
+		_render_list_with_draw_list(&pixelize_params, low_fb, (pixelize_depth_prepassed || scene_shader.depth_prepass_enabled) ? RD::DRAW_CLEAR_COLOR_ALL : RD::DRAW_CLEAR_ALL, pixelize_clear, 0.0f, 0u, Rect2i(Point2i(), pixelize_size));
+
+		RendererRD::PixelizeEffect::Settings px_settings;
+		px_settings.outer_outline_enabled = GLOBAL_GET_CACHED(bool, "rendering/pixelize/outer_outline_enabled");
+		px_settings.outer_outline_darken = GLOBAL_GET_CACHED(float, "rendering/pixelize/outer_outline_darken");
+		px_settings.outer_outline_tint = GLOBAL_GET_CACHED(Color, "rendering/pixelize/outer_outline_tint");
+		px_settings.outer_outline_ink_mix = GLOBAL_GET_CACHED(float, "rendering/pixelize/outer_outline_ink_mix");
+		px_settings.outer_outline_ink_color = GLOBAL_GET_CACHED(Color, "rendering/pixelize/outer_outline_ink_color");
+		px_settings.outer_outline_depth_bias = GLOBAL_GET_CACHED(float, "rendering/pixelize/outer_outline_depth_bias");
+		px_settings.inner_outline_enabled = GLOBAL_GET_CACHED(bool, "rendering/pixelize/inner_outline_enabled");
+		px_settings.inner_outline_depth_threshold = GLOBAL_GET_CACHED(float, "rendering/pixelize/inner_outline_depth_threshold");
+		px_settings.inner_outline_darken = GLOBAL_GET_CACHED(float, "rendering/pixelize/inner_outline_darken");
+		px_settings.inner_outline_tint = GLOBAL_GET_CACHED(Color, "rendering/pixelize/inner_outline_tint");
+
+		pixelize_effect->composite(color_only_framebuffer, rb_data->get_pixelize_color(), rb_data->get_pixelize_depth(), pixelize_size, p_render_data->scene_data->get_cam_projection(), px_settings, texture_multisamples[active_pixelize_msaa], p_render_data->render_region);
+
+		if (use_msaa) {
+			if (scene_state.used_screen_texture || ce_pre_transparent_resolved_color) {
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
+				}
+			}
+			if (scene_state.used_depth_texture || ce_pre_transparent_resolved_depth) {
+				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+					resolve_effects->resolve_depth(rb->get_depth_msaa(v), rb->get_depth_texture(v), rb->get_internal_size(), texture_multisamples[msaa]);
+				}
+			}
+		}
+
+		RD::get_singleton()->draw_command_end_label();
 	}
 
 	if (rb_data.is_valid() && using_upscaling) {
@@ -5692,7 +5850,7 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 	}
 	{
 		RendererRD::VolumetricCloudsRD::CloudShadowParams cs;
-		const bool bind_cloud_shadows = (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION || p_render_list == RENDER_LIST_ALPHA);
+		const bool bind_cloud_shadows = (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_PIXELIZE || p_render_list == RENDER_LIST_MOTION || p_render_list == RENDER_LIST_ALPHA);
 		if (bind_cloud_shadows && RendererRD::VolumetricCloudsRD::get_singleton() && rb.is_valid() && p_render_data->reflection_probe.is_null()) {
 			cs = RendererRD::VolumetricCloudsRD::get_singleton()->get_shadow_params(rb);
 		}
@@ -7447,6 +7605,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	}
 #endif
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+	pixelize_effect = memnew(RendererRD::PixelizeEffect);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
 #endif
@@ -7520,6 +7679,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (motion_vectors_store) {
 		memdelete(motion_vectors_store);
 		motion_vectors_store = nullptr;
+	}
+
+	if (pixelize_effect) {
+		memdelete(pixelize_effect);
+		pixelize_effect = nullptr;
 	}
 
 #ifdef METAL_MFXTEMPORAL_ENABLED

@@ -3320,6 +3320,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_HDDAGI_RIGID);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_RAYTRACING_ONLY);
+	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_PIXELIZE);
 	BIND_ENUM_CONSTANT(RSE::INSTANCE_FLAG_MAX);
 
 	BIND_ENUM_CONSTANT(RSE::SHADOW_CASTING_SETTING_OFF);
@@ -3989,6 +3990,20 @@ void RenderingServer::init() {
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/pathtracing/deformed_mesh_cache_ttl_frames", PROPERTY_HINT_RANGE, "1,3600,1"), 60);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/pathtracing/multimesh_blas_cache_ttl_frames", PROPERTY_HINT_RANGE, "1,18000,1"), 3600);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/pathtracing/multimesh_merged_blas_max_triangles", PROPERTY_HINT_RANGE, "256,1048576,1"), 65536);
+
+	GLOBAL_DEF("rendering/pixelize/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pixelize/target_vertical_pixels", PROPERTY_HINT_RANGE, "60,1080,1"), 270);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/pixelize/msaa", PROPERTY_HINT_ENUM, String::utf8("Disabled (Sharpest),2× (Fast),4× (Recommended),8× (Slowest)")), 2);
+	GLOBAL_DEF("rendering/pixelize/outer_outline_enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pixelize/outer_outline_darken", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), 0.55f);
+	GLOBAL_DEF(PropertyInfo(Variant::COLOR, "rendering/pixelize/outer_outline_tint", PROPERTY_HINT_COLOR_NO_ALPHA), Color(0.92f, 0.88f, 1.00f, 1.0f));
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pixelize/outer_outline_ink_mix", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), 0.15f);
+	GLOBAL_DEF(PropertyInfo(Variant::COLOR, "rendering/pixelize/outer_outline_ink_color", PROPERTY_HINT_COLOR_NO_ALPHA), Color(0.22f, 0.19f, 0.28f, 1.0f));
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pixelize/outer_outline_depth_bias", PROPERTY_HINT_RANGE, "0.0,0.5,0.005,suffix:m"), 0.10f);
+	GLOBAL_DEF("rendering/pixelize/inner_outline_enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pixelize/inner_outline_depth_threshold", PROPERTY_HINT_RANGE, "0.01,1.0,0.01,suffix:m"), 0.16f);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/pixelize/inner_outline_darken", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), 0.62f);
+	GLOBAL_DEF(PropertyInfo(Variant::COLOR, "rendering/pixelize/inner_outline_tint", PROPERTY_HINT_COLOR_NO_ALPHA), Color(0.90f, 0.86f, 0.96f, 1.0f));
 
 	// OpenGL limits
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/opengl/max_renderable_elements", PROPERTY_HINT_RANGE, "1024,65536,1"), 65536);
