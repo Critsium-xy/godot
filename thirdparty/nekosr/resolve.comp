@@ -1,10 +1,49 @@
+vec3 tmE(vec3 c,float e){
+#if HDR
+    float y=max(0.,dot(c,vec3(.2126,.7152,.0722)))*e;
+    return c/(1.+y);
+#else
+    return c;
+#endif
+}
+vec3 untmE(vec3 c,float e){
+#if HDR
+    float y=max(0.,dot(c,vec3(.2126,.7152,.0722)))*e;
+    return c/max(1.-y,1.5e-5);
+#else
+    return c;
+#endif
+}
+float luminE(vec3 v,float e){
+#if HDR
+    precise float y=((.2126*v.r+.7152*v.g)+.0722*v.b)*e;
+    return y/(1.+y);
+#else
+    return dot(v,vec3(.2126,.7152,.0722));
+#endif
+}
+vec3 rgb2ycocg(vec3 c){
+    return vec3(.25*c.r+.5*c.g+.25*c.b,.5*c.r-.5*c.b,-.25*c.r+.5*c.g-.25*c.b);
+}
+vec3 ycocg2rgb(vec3 y){
+    float t=y.x-y.z;
+    return max(vec3(0.),vec3(t+y.y,y.x+y.z,t-y.y));
+}
 vec3 spatial(vec2 p){
     ivec2 b=ivec2(floor(p));vec2 t=fract(p);
     return mix(mix(rgb(records[indexOf(b,0)].x),rgb(records[indexOf(b+ivec2(1,0),0)].x),t.x),
-       mix(rgb(records[indexOf(b+ivec2(0,1),0)].x),rgb(records[indexOf(b+ivec2(1),0)].x),t.x),t.y);
+       mix(rgb(records[indexOf(b+ivec2(0,1),0)].x),rgb(records[indexOf(b+1,0)].x),t.x),t.y);
 }
 float kernel(vec2 r,vec2 fall){
     return exp2(-dot(r*r,fall))*(1.-smoothstep(.76,1.,max(abs(r.x),abs(r.y))));
+}
+// Edge-directed elliptical weighted average (EWA) kernel aligned with the structure tensor.
+// Keeps sharp normal-direction falloff across edges while stretching along the tangent
+// to stitch sparse subpixel Halton phases into smooth diagonal lines without stair-stepping.
+float ewaKernel(vec2 r,vec2 nDir,vec2 fallNT){
+    float rn=r.x*nDir.x+r.y*nDir.y;
+    float rt=-r.x*nDir.y+r.y*nDir.x;
+    return exp2(-(rn*rn*fallNT.x+rt*rt*fallNT.y))*(1.-smoothstep(.86,1.12,max(abs(r.x),abs(r.y))));
 }
 float readVote(ivec2 b){
     ivec2 grid=(low+7)/8;
@@ -70,107 +109,155 @@ float coverageAt(vec2 target,int center){
     float a=clamp(sum/max(weight,.0001),minA,maxA);
     return mix(current,a,smoothstep(.01,.15,weight)*.8);
 }
+shared uvec4 sTile[144];
+uvec4 fetchTile(ivec2 q,ivec2 tileOrigin,ivec2 tileDim){
+    ivec2 rel=clamp(q-tileOrigin,ivec2(0),tileDim-1);
+    return sTile[rel.y*12+rel.x];
+}
+vec3 spatialTile(vec2 p,ivec2 tileOrigin,ivec2 tileDim){
+    ivec2 b=ivec2(floor(p));vec2 t=fract(p);
+    vec3 c00=rgb(fetchTile(b,tileOrigin,tileDim).x);
+    vec3 c10=rgb(fetchTile(b+ivec2(1,0),tileOrigin,tileDim).x);
+    vec3 c01=rgb(fetchTile(b+ivec2(0,1),tileOrigin,tileDim).x);
+    vec3 c11=rgb(fetchTile(b+1,tileOrigin,tileDim).x);
+    return mix(mix(c00,c10,t.x),mix(c01,c11,t.x),t.y);
+}
 void main(){
+    float expVal=internalExposure();
+    ivec2 wgOut0=ivec2(gl_WorkGroupID.xy)*8;
+    ivec2 wgOut1=max(wgOut0,min(wgOut0+7,dim-1));
+    vec2 pMin=(vec2(wgOut0)+.5)*pc.timeParams.zw-.5-positions[0].xy;
+    vec2 pMax=(vec2(wgOut1)+.5)*pc.timeParams.zw-.5-positions[0].xy;
+    ivec2 tileOrigin=ivec2(floor(pMin+.5))-1;
+    ivec2 tileDim=clamp(ivec2(floor(pMax+.5))+2-tileOrigin,ivec2(1),ivec2(12));
+    int tileCount=tileDim.x*tileDim.y;
+    for(int t=int(gl_LocalInvocationIndex);t<tileCount;t+=64){
+        ivec2 rel=ivec2(t%tileDim.x,t/tileDim.x);
+        int u0=indexOf(tileOrigin+rel,0);
+        uvec2 rec0=records[u0];
+        vec2 fl0=flowAt(u0);
+        sTile[rel.y*12+rel.x]=uvec4(rec0.x,floatBitsToUint(unpackZ(rec0.y)),packHalf2x16(fl0),floatBitsToUint(luminE(rgb(rec0.x),expVal)));
+    }
+    barrier();
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(id,dim)))return;
-    int i=id.y*dim.x+id.x;
+    int stillIdx=tiled2D(id,dim.x);
     precise vec2 target=(vec2(id)+.5)*pc.timeParams.zw-.5;
     precise vec2 p=target-positions[0].xy;
     ivec2 n=ivec2(floor(p+.5));
+    uvec4 cTile=fetchTile(n,tileOrigin,tileDim);
     int center=indexOf(n,0);
-    float z=unpackZ(records[center].y),farZ=z;
+    float zCenter0=uintBitsToFloat(cTile.y);
+    float invZCenter0=1./max(1.e-5,zCenter0);
+    float z=zCenter0,farZ=z;
     int frontTap=center,backTap=center;
-    vec2 vf=flowAt(center),vb=vf;
-    float lum[9],lo=1.,hi=0.,peakMotion=0.;
-    vec2 grad=vec2(0);
-    if(path==0){
-    // Pick near and far motion hypotheses in a small depth neighbourhood.
-    for(int j=0;j<9;j++){
-        ivec2 q=n+ivec2(j%3-1,j/3-1);
-        int u=indexOf(q,0);uvec2 s=records[u];
-        vec2 v=flowAt(u);
-        peakMotion=max(peakMotion,dot(v,v));
-        lum[j]=lumin(rgb(s.x));lo=min(lo,lum[j]);hi=max(hi,lum[j]);
-        if(j%3!=0)grad.x+=abs(lum[j]-lum[j-1]);
-        if(j>=3)grad.y+=abs(lum[j]-lum[j-3]);
-        vec2 r=vec2(q)-p;
-        if(!inside(q)||dot(r,r)>1.65)continue;
-        float d=unpackZ(s.y);
-        if(d<z*.977){z=d;vf=v;}
-        if(d>farZ*1.025){farZ=d;vb=v;}
+    vec2 vf=unpackHalf2x16(cTile.z),vb=vf;
+    float lo=1.,hi=0.,peakMotion=0.,sumL=0.,sumL2=0.,tvDepth=0.;
+    vec2 grad=vec2(0.),gLum=vec2(0.),gDep=vec2(0.);
+    {
+        vec3 prevRowL=vec3(0.),prevRowZ=vec3(0.);
+        for(int oy=-1;oy<=1;oy++){
+            float prevL=0.,prevZ=0.;
+            vec3 curRowL=vec3(0.),curRowZ=vec3(0.);
+            for(int ox=-1;ox<=1;ox++){
+                ivec2 q=n+ivec2(ox,oy);
+                uvec4 st=fetchTile(q,tileOrigin,tileDim);
+                vec2 v=unpackHalf2x16(st.z);
+                peakMotion=max(peakMotion,dot(v,v));
+                float lv=uintBitsToFloat(st.w);
+                lo=min(lo,lv);hi=max(hi,lv);
+                sumL+=lv;sumL2+=lv*lv;
+                float d=uintBitsToFloat(st.y);
+                float zv=clamp((d-zCenter0)*invZCenter0,-.25,.25);
+                if(ox>-1){grad.x+=abs(lv-prevL);tvDepth+=abs(zv-prevZ);}
+                if(oy>-1){
+                    float pl=ox==-1?prevRowL.x:(ox==0?prevRowL.y:prevRowL.z);
+                    float pz=ox==-1?prevRowZ.x:(ox==0?prevRowZ.y:prevRowZ.z);
+                    grad.y+=abs(lv-pl);tvDepth+=abs(zv-pz);
+                }
+                prevL=lv;prevZ=zv;
+                if(ox==-1){curRowL.x=lv;curRowZ.x=zv;}
+                else if(ox==0){curRowL.y=lv;curRowZ.y=zv;}
+                else{curRowL.z=lv;curRowZ.z=zv;}
+                float wx=float(ox)*(oy==0?2.:1.);
+                float wy=float(oy)*(ox==0?2.:1.);
+                gLum+=vec2(wx,wy)*lv;
+                gDep+=vec2(wx,wy)*zv;
+                vec2 r=vec2(q)-p;
+                bool test=inside(q)&&dot(r,r)<=1.65;
+                if(test&&d<z*.988){z=d;vf=v;if(path==5)frontTap=indexOf(q,0);}
+                if(test&&d>farZ*1.014){farZ=d;vb=v;if(path==5)backTap=indexOf(q,0);}
+            }
+            prevRowL=curRowL;prevRowZ=curRowZ;
+        }
+        gDep*=1.6;
     }
-    }else{
-    // Constant indices avoid a dynamically indexed per-lane array.
-    #define NEIGHBOR(J,X,Y) { \
-        ivec2 q=n+ivec2(X,Y); int u=indexOf(q,0); uvec2 sampleXY=records[u]; \
-        vec2 v=flowAt(u); peakMotion=max(peakMotion,dot(v,v)); \
-        lum[J]=lumin(rgb(sampleXY.x));lo=min(lo,lum[J]);hi=max(hi,lum[J]); \
-        vec2 r=vec2(q)-p;float d=unpackZ(sampleXY.y); \
-        bool test=inside(q)&&dot(r,r)<=1.65; \
-        if(test&&d<z*.977){z=d;vf=v;frontTap=u;} \
-        if(test&&d>farZ*1.025){farZ=d;vb=v;backTap=u;} \
-    }
-    NEIGHBOR(0,-1,-1) NEIGHBOR(1,0,-1) NEIGHBOR(2,1,-1)
-    NEIGHBOR(3,-1,0)  NEIGHBOR(4,0,0)  NEIGHBOR(5,1,0)
-    NEIGHBOR(6,-1,1)  NEIGHBOR(7,0,1)  NEIGHBOR(8,1,1)
-    #undef NEIGHBOR
-    grad.x=abs(lum[1]-lum[0])+abs(lum[2]-lum[1])+abs(lum[4]-lum[3])
-          +abs(lum[5]-lum[4])+abs(lum[7]-lum[6])+abs(lum[8]-lum[7]);
-    grad.y=abs(lum[3]-lum[0])+abs(lum[4]-lum[1])+abs(lum[5]-lum[2])
-          +abs(lum[6]-lum[3])+abs(lum[7]-lum[4])+abs(lum[8]-lum[5]);
-    }
-    bool split=(pc.flags.x&16)==0&&farZ>z*1.06;
-    // 5.2 used the deepest tap: in a three-layer neighbourhood this could
-    // track a distant wall or the sky across a nearer, still visible surface.
-    // Prefer the nearest screen sample that lies behind the near layer.
-    // If the far layer is static, its parallax does not change the
-    // sample position. Preserve the 5.2 anchor in that special case.
+    float stdL=sqrt(max(0.,(sumL2-sumL*sumL*(1./9.))*(1./9.)));
+    float gLum2=dot(gLum,gLum),gDep2=dot(gDep,gDep);
+    vec2 gDom=gDep2>gLum2?gDep:gLum;
+    float gLen=sqrt(max(gDep2,gLum2));
+    vec2 edgeN=gLen>1.e-4?gDom/gLen:vec2(1.,0.);
+    float tvNorm=gDep2>gLum2?tvDepth*1.6:(grad.x+grad.y);
+
+    bool split=(pc.flags.x&16)==0&&farZ>z*1.024;
+    float edgeCoh=clamp(gLen/(.05+1.35*tvNorm),0.,1.)*smoothstep(.022,.13,max(hi-lo,split?.14:0.));
+
     bool mixed=split&&dot(vb,vb)>.000004;
-    float zCenter=unpackZ(records[center].y);
-    if(mixed&&zCenter>z*1.06){
-        farZ=zCenter;vb=flowAt(center);backTap=center;
+    float zCenter=zCenter0;
+    if(mixed&&zCenter>z*1.024){
+        farZ=zCenter;vb=unpackHalf2x16(cTile.z);backTap=center;
     }else if(mixed){
-        float score=1.e8;ivec2 anchor=n;
+        float score=1.e8;ivec2 anchor=n;uvec4 aSt=cTile;
         for(int j=0;j<9;j++){
             ivec2 q=n+ivec2(j%3-1,j/3-1);
             vec2 diff=vec2(q)-p;
             float d2=dot(diff,diff);
-            float depth=unpackZ(records[indexOf(q,0)].y);
-            if(depth>z*1.06&&d2<score&&inside(q)){score=d2;anchor=q;farZ=depth;}
+            uvec4 qSt=fetchTile(q,tileOrigin,tileDim);
+            float depth=uintBitsToFloat(qSt.y);
+            if(depth>z*1.024&&d2<score&&inside(q)){score=d2;anchor=q;farZ=depth;aSt=qSt;}
         }
-        backTap=indexOf(anchor,0);vb=flowAt(backTap);
+        if(path==5)backTap=indexOf(anchor,0);
+        vb=unpackHalf2x16(aSt.z);
     }
     bool stable=(pc.flags.x&32)==0&&peakMotion<.000004;
+    float motionPx=max(sqrt(peakMotion),length(vf));
+    float rotDz=min(.032,.0025*motionPx);
+    vec2 specDeltaMV=vec2(0.);
+    float thinHint=0.;
 #if PLAIN || (FAST && !KEEP_OPTIONS && !MASK_ONLY)
     float mask=engineReactive(n),trans=0.;
 #else
     float mask=(pc.flags.x&8)!=0?clamp(texelFetch(reactive,clamp(n,ivec2(0),low-1),0).x*pc.optics.w,0.,1.):0.;
-    // Composition shortens persistence without imposing a full reactive blend at low alpha.
     float trans=0.;
-    if((pc.flags.x&256)!=0)trans=clamp(texelFetch(composition,clamp(n,ivec2(0),low-1),0).r,0.,1.);
+    if((pc.flags.x&256)!=0){
+        vec4 compVal=texelFetch(composition,clamp(n,ivec2(0),low-1),0);
+        trans=clamp(compVal.r,0.,1.);
+        specDeltaMV=(compVal.gb*255.-127.)*(8./127.);
+        thinHint=clamp(compVal.a,0.,1.);
+        if(any(isnan(specDeltaMV))||any(isinf(specDeltaMV)))specDeltaMV=vec2(0.);
+    }
     if(isnan(mask))mask=0.;
     if(isnan(trans))trans=0.;
-    mask=max(max(mask,engineReactive(n)),trans*trans);
+    if(isnan(thinHint))thinHint=0.;
+    mask=max(mask,engineReactive(n));
 #if !GUARD && !MASK_ONLY
     bool separated=(pc.flags.x&4096)!=0;
     if((pc.flags.x&2048)!=0)
         mask=max(mask,automaticWeight(sceneAt(opaqueMap,n),sceneAt(inColor,n)));
-    // In split mode the persistent state sees only opaque samples, including
-    // current frame cache writes. Apply hints after the opaque solve.
     float postMask=mask;
-    if(separated){mask=0.;trans=0.;}
+    if(separated){mask=0.;}
 #endif
+    // When virtual parallax motion is known, allow specular trajectory tracking instead of raw low-res fallback.
+    float unresolvedSpec=trans*(1.-.65*smoothstep(.08,.65,length(specDeltaMV)));
+    mask=max(mask,.25*unresolvedSpec*unresolvedSpec);
 #endif
 #if GUARD
-    // A history sample outside the current RGB envelope may be a disappearing
-    // effect even if its depth and velocity still agree with the opaque object.
     ivec2 cell=ivec2(floor(p));
-    vec3 a0=rgb(records[indexOf(cell,0)].x),a1=rgb(records[indexOf(cell+ivec2(1,0),0)].x);
-    vec3 a2=rgb(records[indexOf(cell+ivec2(0,1),0)].x),a3=rgb(records[indexOf(cell+1,0)].x);
+    vec3 a0=rgb(fetchTile(cell,tileOrigin,tileDim).x),a1=rgb(fetchTile(cell+ivec2(1,0),tileOrigin,tileDim).x);
+    vec3 a2=rgb(fetchTile(cell+ivec2(0,1),tileOrigin,tileDim).x),a3=rgb(fetchTile(cell+1,tileOrigin,tileDim).x);
     vec3 anchorColor=mix(mix(a0,a1,fract(p.x)),mix(a2,a3,fract(p.x)),fract(p.y));
     vec3 minC=min(min(a0,a1),min(a2,a3)),maxC=max(max(a0,a1),max(a2,a3));
     vec3 cushion=.002+.018*anchorColor+.08*(maxC-minC);
-    // Do not keep the stationary cache alive under a marked transparent pixel.
     if((pc.flags.x&33032)!=0){
         float hint=0.;
         for(int j=0;j<4;j++){
@@ -183,211 +270,435 @@ void main(){
         mask=max(mask,smoothstep(.01,.42,hint));
     }
 #endif
-    stable=stable&&mask<=.01&&trans<=.01;
+    stable=stable&&mask<=.01&&trans<=.02;
     uint serial=uint(pc.meta.x);
-    uvec4 cache=uvec4(0);
-    if(stable&&frame>0)cache=still[i];
-    bool reuse=stable&&frame>0&&cache.w+1u==serial;
-    // An isolated flash changes a four-frame comparison for at most four
-    // frames. Sustained change switches to a finite, phase-aware window.
-    // Use spare bits in the existing cache metadata, leaving two for strikes.
+    int outArea=tiledArea(dim);
+#if FAST
+    int readBase=0;
+    int writeBase=0;
+#else
+    int readBase=(int(serial)&1)*outArea;
+    int writeBase=(1-(int(serial)&1))*outArea;
+#endif
+    uvec2 cache=uvec2(0);
+    if(stable&&frame>0)cache=still[readBase+stillIdx];
+#if FAST
+    bool wasStable=((cache.y&0x80000000u)!=0u)&&(((cache.y>>23u)&255u)==((serial-1u)&255u));
+#else
+    bool wasStable=(cache.y&0x80000000u)!=0u;
+#endif
+    bool reuse=stable&&frame>0&&wasStable;
     int age64=0;
     float confidence=0.;
     if(reuse){
         confidence=lightTrust(target);
-        int previousAge=int((cache.z>>18u)&63u);
-        // Integrate evidence at 1/7-frame resolution. A single light step can
-        // occupy up to four comparisons. Reserve the next two for a soft handoff.
+#if FAST
+        int previousAge=int((cache.y>>12u)&63u);
+#else
+        int previousAge=int((cache.y>>18u)&63u);
+#endif
         int stepAge=int(round(14.*smoothstep(.02,.31,confidence)))-7;
         age64=clamp(previousAge+stepAge,0,63);
     }
     float handoff=smoothstep(28.,42.,float(age64));
     bool drift=handoff>0.;
     if(drift)reuse=false;
-    // At the first stationary frame seed the cache from motion-compensated
-    // history. Dropping to a single sample here would flash at every stop.
+
+    float scaleRatio=float(low.x)/float(dim.x);
+
+    // Fast dedicated static-reuse early exit: avoids live-range overlap with all moving-path
+    // trajectory, dual-layer, specular, and IIR registers so static frames run at high occupancy.
+    if(reuse){
+        float sigmaN=split?max(.165,.31*scaleRatio):max(.32*scaleRatio,.205);
+        float anisoStrength=edgeCoh*.35*(1.-.5*thinHint);
+        float sigmaNormal=sigmaN*(1.-.10*anisoStrength);
+        float sigmaTangent=mix(sigmaN,min(.56,sigmaN*(split?2.10:1.80)),anisoStrength);
+        vec2 fallNT=.72134752/max(vec2(1.e-4),vec2(sigmaNormal*sigmaNormal,sigmaTangent*sigmaTangent));
+        bool useAniso=anisoStrength>.04;
+        vec4 total=vec4(0.);
+        ivec2 base=ivec2(floor(p));
+        float invZ0=1./max(1.e-6,z);
+        for(int t=0;t<4;t++){
+            ivec2 tap=base+ivec2(t&1,t>>1);vec2 r=vec2(tap)-p;
+            float kw=useAniso?ewaKernel(r,edgeN,fallNT):kernel(r,vec2(fallNT.x));
+            uvec4 st=fetchTile(tap,tileOrigin,tileDim);
+            float d=uintBitsToFloat(st.y);
+            float dz=abs(d-z)*invZ0;
+            float zKeep=split?1.:(1.-.85*smoothstep(.018,.055,dz));
+            float w=(inside(tap)?kw:0.)*zKeep;
+            if(w>1.e-6)total+=vec4(tmE(rgb(st.x),expVal),1.)*w;
+        }
+#if FAST
+        float mass=float(cache.y&1023u)*(32./1023.);
+#else
+        float mass=unpackHalf2x16(cache.y&0xffffu).x;
+#endif
+        vec3 oldLin=rgb(cache.x);
+        vec4 old=vec4(tmE(oldLin,expVal)*mass,mass);
+        float evidence=0.,strikes=0.;
+        vec3 curSpatial=spatialTile(p,tileOrigin,tileDim);
+        if(mass>.0001){
+            float mean=luminE(oldLin,expVal);
+            bool change=max(lo-mean,mean-hi)>.07;
+            bool stepChange=hi-lo<.09&&max(lo-mean,mean-hi)>.16;
+#if FAST
+            float prevStrikes=float((cache.y>>10u)&3u);
+            float historySignal=float((cache.y>>18u)&31u)*(2./31.)-1.;
+#else
+            float prevStrikes=float((cache.y>>16u)&3u);
+            float historySignal=float((cache.y>>24u)&127u)*(2./127.)-1.;
+#endif
+            strikes=stepChange?3.:(change?prevStrikes+1.:0.);
+            vec3 previous=old.rgb/max(.00001,old.w);
+            float d=luminE(curSpatial,expVal)-mean;
+            float contrast=hi-lo;
+            float normalized=d/(.008+.33*contrast);
+            evidence=clamp(.66*historySignal+.42*clamp(normalized,-2.,2.),-1.,1.);
+            float sustained=smoothstep(.45,.93,abs(evidence));
+            float outside=max(0.,max(lo-mean,mean-hi));
+            float shift=max(outside,abs(d)-.32*contrast);
+            float changeWeight=max(smoothstep(.005,.055,shift),sustained*smoothstep(.005,.042,abs(d)));
+            float gentle=smoothstep(.0015,.018,abs(d))*(1.-smoothstep(.006,.035,contrast));
+            changeWeight=max(changeWeight,gentle)*confidence;
+            if(changeWeight>0.){
+                float response=changeWeight*(.52+.48*smoothstep(.02,.12,shift));
+                old.rgb=mix(previous,tmE(curSpatial,expVal),response)*old.w;
+                old*=min(1.,mix(18.,.8,changeWeight)/max(old.w,.00001));
+                strikes=0.;
+            }
+            if(strikes<3.){
+                total+=old*min(1.,(80.*sigmaNormal*sigmaTangent*6.283185)/max(old.w,.00001));
+            }else strikes=0.;
+        }
+#if GUARD
+        vec3 estimate=untmE(total.rgb/max(total.w,1.e-6),expVal);
+        vec3 excess=abs(estimate-clamp(estimate,minC-cushion,maxC+cushion))/(.025+anchorColor);
+        float invalidate=smoothstep(.025,.18,max(excess.r,max(excess.g,excess.b)));
+        total.rgb=mix(total.rgb,tmE(anchorColor,expVal)*total.w,invalidate);
+        total*=mix(1.,min(1.,1./max(.001,total.w)),invalidate);
+#endif
+        vec3 value=untmE(total.rgb/max(.00001,total.w),expVal);
+        uint encCol=encode(value);
+#if FAST
+        uint encMass=uint(round(clamp(total.w,0.,32.)*(1023./32.)))&1023u;
+        uint encEv=uint(round(clamp(.5+.5*evidence,0.,1.)*31.))&31u;
+        uint metaWord=0x80000000u|((serial&255u)<<23u)|(encEv<<18u)|((uint(age64)&63u)<<12u)|((uint(strikes)&3u)<<10u)|encMass;
+#else
+        uint encMass=packHalf2x16(vec2(clamp(total.w,0.,65500.),0.))&0xffffu;
+        uint encEv=uint(round(clamp(.5+.5*evidence,0.,1.)*127.))&127u;
+        uint metaWord=0x80000000u|(encEv<<24u)|((uint(age64)&63u)<<18u)|((uint(strikes)&3u)<<16u)|encMass;
+#endif
+        still[writeBase+stillIdx]=uvec2(encCol,metaWord);
+        vec3 color=total.w<.11?mix(curSpatial,value,smoothstep(.001,.11,total.w)):value;
+        if(mask>0.)color=mix(color,curSpatial,mask);
+#if GUARD
+        vec3 outsideG=abs(color-clamp(color,minC-cushion,maxC+cushion))/(.025+anchorColor);
+        float rejectRGB=smoothstep(.025,.18,max(outsideG.r,max(outsideG.g,outsideG.b)));
+        color=mix(color,anchorColor,rejectRGB);
+#elif !PLAIN && (!FAST || KEEP_OPTIONS) && !MASK_ONLY
+        if(separated){
+            vec3 baseC=opaqueAt(p),postC=postAt(p);
+            float alpha=max(postMask,automaticWeight(baseC,postC));
+            color=postC+(color-baseC)*(1.-alpha);
+        }
+#endif
+#if HDR
+        color=clamp(color*pc.optics.z,0.,65504.);
+#else
+        color=clamp(color,0.,1.);
+#endif
+        float coverage=1.;
+        if((pc.flags.x&16384)!=0){
+            coverage=clamp(coverageAt(target,center),0.,1.);
+            if(coverage<=0.)color=vec3(0.);
+        }
+        if(pc.flags.w!=0){
+            if((pc.flags.x&16384)==0){
+                jobs[scratchStart()+stillIdx]=encode(color);
+            }else{
+                int j=scratchStart()+2*stillIdx;
+                jobs[j]=packHalf2x16(color.xy);
+                jobs[j+1]=packHalf2x16(vec2(color.z,coverage));
+            }
+        }else imageStore(colorOut,id,vec4(color,coverage));
+        return;
+    }
+
     int limit=min(depthCount,frame+1);
 
+    // Only shorten the surface window aggressively when specular parallax cannot be tracked directly.
+#if FAST
+    const bool hasVirtualSpec=false;
+#else
+    bool hasVirtualSpec=!stable&&trans>.06&&dot(specDeltaMV,specDeltaMV)>.015&&frame>0;
+#endif
     int budget=limit;
-    if((pc.flags.x&64)==0&&!split&&(!stable||drift)){
-        if(hi-lo<.022)budget=min(limit,2);
-        else if(hi-lo<.10)budget=min(limit,4);
+    if((pc.flags.x&64)==0&&!split&&(!stable||drift)&&!hasVirtualSpec&&thinHint<.06){
+        if(hi-lo<.022&&tvDepth<.015)budget=min(limit,3);
+        else if(hi-lo<.075&&edgeCoh<.32)budget=min(limit,5);
     }
-    if(reuse)budget=1;
-    if(trans>.01)budget=min(budget,trans>.5?2:4);
+#if FAST
+    if(!stable||drift){
+        int fastCap=(split||edgeCoh>=.32||hi-lo>=.09)?5:((hi-lo<.025&&tvDepth<.018)?2:3);
+        budget=min(budget,fastCap);
+    }
+#endif
+    if(trans>.03&&!hasVirtualSpec)budget=min(budget,trans>.55?2:(trans>.25?3:5));
+    else if(hasVirtualSpec)budget=min(budget,6);
     if(mask>.01)budget=min(budget,mask>.60?1:3);
     int backBudget=budget;
     if(!stable&&split){
-        if(pc.meta.w==1||(path>=3&&depthCount>6))backBudget=min(4,budget);
+        if(pc.meta.w==1||(path>=3&&depthCount>6))backBudget=min(5,budget);
         if(pc.meta.w==2||(path>=3&&depthCount<=6)){budget=min(6,budget);backBudget=min(3,budget);}
     }
 #if FAST
-    // Shorten only divergent, moving two-surface tracks.
     if(split&&!stable){budget=min(5,budget);backBudget=min(2,backBudget);}
 #endif
-    vec2 axis=(grad-grad.yx)/(.05+grad.x+grad.y);
-    float sigma=max(.315*float(low.x)/float(dim.x),(reuse||frame==0)?.185:.165+.24*inversesqrt(float(budget)));
-    vec2 width=mix(sigma*(1.-.05*axis),vec2(.47),smoothstep(vec2(.33),vec2(.95),-axis));
-    // The LR gradient is unreliable when the nearest tap alternates between
-    // surfaces. Use a symmetric footprint for these pixels.
-    if(split){
-        float scale=float(low.x)/float(dim.x);
-        if(reuse)width=vec2(max(.135,.30*scale));
-        else{
-            // When displacement separates layers, enlarge support to
-            // avoid relying on one lucky phase. Respect the sampling budget.
-            float divergence=smoothstep(.18,1.1,length(vf-vb));
-            float radius=max(.315*scale,.205+.025*divergence);
-            float availability=smoothstep(2.,7.,float(budget));
-            width=mix(width,vec2(radius),availability*.84*(1.-smoothstep(.5,.72,scale)));
-        }
+    float budgetF=float(budget);
+    if(!stable&&motionPx>2.5){
+        budgetF=min(budgetF,max(1.,1.+18./motionPx));
+        budget=min(budget,int(ceil(budgetF)));
+        backBudget=min(backBudget,max(1,budget-1));
     }
-    vec2 fall=.72134752/(width*width);
+    float sigmaBase=max(.32*scaleRatio,frame==0?.205:.195+.23*inversesqrt(budgetF));
+    float sigmaN=sigmaBase;
+    if(split){
+        float divergence=smoothstep(.15,1.0,length(vf-vb));
+        float radius=max(.32*scaleRatio,.225+.03*divergence);
+        float availability=smoothstep(2.,7.,budgetF);
+        sigmaN=mix(sigmaN,radius,availability*.86*(1.-smoothstep(.55,.78,scaleRatio)));
+    }
+    // Stretch along the edge tangent to connect subpixel phases on diagonal geometry,
+    // while tightening slightly across the edge normal to preserve crisp contours.
+    float anisoStrength=edgeCoh*(1.-.5*thinHint);
+    float sigmaNormal=sigmaN*(1.-.10*anisoStrength);
+    float sigmaTangent=mix(sigmaN,min(.56,sigmaN*(split?2.10:1.80)),anisoStrength);
+    vec2 fallNT=.72134752/max(vec2(1.e-4),vec2(sigmaNormal*sigmaNormal,sigmaTangent*sigmaTangent));
 
-
+    bool useAniso=anisoStrength>.04;
+    bool canThin=!split&&mask<=.05&&motionPx<4.5&&(thinHint>.03||(hi-lo)>.16);
     vec4 total=vec4(0),fg=vec4(0),bg=vec4(0);
+    // Subpixel thin-feature co-moving accumulator & polyphase FIR moments.
+    vec4 thinAcc=vec4(0.);
+    float thinSlices=0.;
+#if !FAST
+    vec3 polyM1=vec3(0.),polyM2=vec3(0.);
+    float polyW=0.;
+#endif
+
     float sumSq=0.,bgSq=0.,frontMotion=length(vf-vb);
     vec4 farBroad=vec4(0.);
     float reject=0.,requested=0.,past=0.;
+    vec2 vfInitial=vf;
     vec2 frontPos=target,backPos=target;
+    {
+        ivec2 base=ivec2(floor(p));
+        float invZ0=1./max(1.e-6,z);
+        float invFarZ0=1./max(1.e-6,farZ);
+        for(int t=0;t<4;t++){
+            ivec2 tap=base+ivec2(t&1,t>>1);vec2 r=vec2(tap)-p;
+            uvec4 st=fetchTile(tap,tileOrigin,tileDim);
+            float d=uintBitsToFloat(st.y);
+            float dz=abs(d-z)*invZ0;
+            float fgAff=1.-smoothstep(.022,.058,dz);
+            float zKeep=split?1.:(1.-.85*smoothstep(.018,.055,dz));
+            float kw=useAniso?ewaKernel(r,edgeN,fallNT):kernel(r,vec2(fallNT.x));
+            requested+=kw;float w=(inside(tap)?kw:0.)*zKeep;
+            if(w>1.e-6){
+                vec3 cTM=tmE(rgb(st.x),expVal);vec4 col=vec4(cTM,1.);vec4 val=col*w;
+                fg+=val*fgAff;total+=val;sumSq+=w*w;
+#if !FAST
+                float mw=w*fgAff;polyM1+=cTM*mw;polyM2+=cTM*cTM*mw;polyW+=mw;
+#endif
+                if(split){
+                    float dzFar=abs(d-farZ)*invFarZ0;
+                    if(dzFar<=.058){
+                        float bgAff=1.-smoothstep(.022,.058,dzFar);
+                        bg+=val*bgAff;bgSq+=(w*bgAff)*(w*bgAff);
+                        farBroad+=col*((1.-abs(r.x))*(1.-abs(r.y))*bgAff);
+                    }
+                }
+            }
+        }
+    }
     if(path==0){
-    for(int k=0;k<budget;k++){
-        float age=smoothstep(0.,max(1.,float(budget)*.26),float(budget-k));
+    frontPos+=vf;
+    for(int k=1;k<budget;k++){
         vec2 q=locate(frontPos,k);
+        ivec2 sizeK=extentAt(k);
+        vec2 edgeDistK=min(q,vec2(sizeK-1)-q);
+        float kBorderFade=motionPx>2.5?smoothstep(0.,mix(1.,14.,smoothstep(2.5,16.,motionPx)),min(edgeDistK.x,edgeDistK.y)):1.;
+        float age=smoothstep(0.,max(1.,budgetF*.26),max(0.,budgetF-float(k)))*kBorderFade;
         ivec2 base=ivec2(floor(q));
-        // Use the closest compatible observation to continue the track.
-        // Gaps over thin structures retain the last measured velocity.
+        vec2 sScale=scaleAt(k);
+        vec2 fk=fallNT/(sScale.x*sScale.y);
+        float invZ=1./max(1.e-6,z);
         float best=1.e8,nextZ=z;int next=-1;
         vec4 priorTotal=total;
         float priorSq=sumSq;
-        // Tap addresses are always clamped for safe loads. Offscreen taps
-        // contribute requested weight but never enter the estimate or the track.
-        #define GATHER(X,Y) { \
-            ivec2 tap=base+ivec2(X,Y);vec2 r=vec2(tap)-q; \
-            int u=indexOf(tap,k);uvec2 s=records[u];float d=unpackZ(s.y); \
-            float w=kernel(r,fall/(scaleAt(k)*scaleAt(k)))*age;requested+=w;past+=k>0?w:0.; \
-            bool valid=validAt(tap,k);float dz=abs(d-z)/z; \
-            float score=dot(r,r)+50.*dz*dz;bool same=dz<.045; \
-            bool pick=valid&&same&&score<best; \
-            best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ; \
-            bool block=k>0&&d<z*.96;reject+=valid&&block?w:0.; \
-            w=valid&&!block?w:0.;vec4 val=vec4(rgb(s.x),1.)*w; \
-            fg+=same?val:vec4(0.);total+=val;sumSq+=w*w; \
+        float sliceThinW=0.;
+        for(int t=0;t<4;t++){
+            ivec2 tap=base+ivec2(t&1,t>>1);vec2 r=vec2(tap)-q;
+            float kw=useAniso?ewaKernel(r,edgeN,fk):kernel(r,vec2(fk.x));
+            float w=kw*age;requested+=w;past+=w;
+            if(validAt(tap,k)&&w>1.e-6){
+                int u=indexOf(tap,k);uvec2 s=records[u];float d=unpackZ(s.y);
+                float dz=abs(d-z)*invZ;
+                float score=dot(r,r)+50.*dz*dz;bool same=dz<(.048+rotDz);
+                bool pick=same&&score<best;
+                best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;
+                bool closer=d<z*.96;
+                bool coMoving=false;
+                if(closer&&canThin&&d>z*.82){
+                    vec2 vTap=flowAt(u)/sScale;
+                    vec2 dvThin=vTap-vf;
+                    coMoving=dot(dvThin,dvThin)<.08+.06*min(dot(vf,vf),9.);
+                }
+                bool block=closer&&!coMoving;reject+=block?w:0.;
+                float zKeep=split?1.:(1.-.85*smoothstep(.018+.5*rotDz,.055+rotDz,dz));
+                float wKeep=(!closer?w:0.)*zKeep;
+                if(wKeep>1.e-6||coMoving){
+                    vec3 cTM=tmE(rgb(s.x),expVal);
+                    if(coMoving){thinAcc+=vec4(cTM,1.)*w;sliceThinW+=w;}
+                    if(wKeep>1.e-6){
+                        float fgAff=1.-smoothstep(.022+.5*rotDz,.058+rotDz,dz);
+                        vec4 val=vec4(cTM,1.)*wKeep;
+                        fg+=val*fgAff;total+=val;sumSq+=wKeep*wKeep;
+#if !FAST
+                        float mw=wKeep*fgAff;polyM1+=cTM*mw;polyM2+=cTM*cTM*mw;polyW+=mw;
+#endif
+                    }
+                }
+            }
         }
-        GATHER(0,0) GATHER(1,0) GATHER(0,1) GATHER(1,1)
-        #undef GATHER
-        if(k>0&&next>=0){
-            // Check only the selected trajectory link. A historical surface
-            // moving much faster than the entire present neighbourhood can
-            // pass a depth-only check at a contact edge. Discard this slice,
-            // keep the current track, and avoid extra flow reads per tap.
-            vec2 observed=flowAt(next)/scaleAt(k);
+        if(sliceThinW>.04)thinSlices+=1.;
+        if(next>=0){
+            vec2 observed=flowAt(next)/sScale;
             if(!split&&!stable&&dot(observed,observed)>4.+4.*peakMotion){
                 reject+=total.w-priorTotal.w;total=priorTotal;sumSq=priorSq;
+                if(motionPx>3.)break;
             }else{
                 vf=observed;z=nextZ;
             }
+        }else if(!split&&motionPx>3.){
+            break;
         }
         frontPos+=vf;
     }
-    // The background trajectory is independent of the foreground sample stream.
-    if(split&&!reuse){
-        for(int k=0;k<backBudget;k++){
-            float best;int next;float nextZ;
-            float age=smoothstep(0.,max(1.,float(budget)*.26),float(budget-k));
+    if(split){
+        backPos+=vb;
+        for(int k=1;k<backBudget;k++){
+            float best=1.e8;int next=-1;float nextZ=farZ;
             vec2 h=locate(backPos,k);
-            ivec2 b=ivec2(floor(h));best=1.e8;next=-1;
-            #define BACK(X,Y) { \
-                ivec2 tap=b+ivec2(X,Y);int u=indexOf(tap,k);uvec2 s=records[u]; \
-                float d=unpackZ(s.y),dz=abs(d-farZ)/farZ; \
-                vec2 r=vec2(tap)-h;float score=dot(r,r)+50.*dz*dz; \
-                bool valid=validAt(tap,k)&&dz<=.045;bool pick=valid&&score<best; \
-                best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ; \
-                float w=valid?age*kernel(r,fall/(scaleAt(k)*scaleAt(k))):0.;vec4 col=vec4(rgb(s.x),1.); \
-                bg+=col*w;bgSq+=w*w; \
-                if(k==0)farBroad+=col*(valid?(1.-abs(r.x))*(1.-abs(r.y)):0.); \
+            ivec2 sizeK=extentAt(k);
+            vec2 edgeDistK=min(h,vec2(sizeK-1)-h);
+            float kBorderFade=motionPx>2.5?smoothstep(0.,mix(1.,14.,smoothstep(2.5,16.,motionPx)),min(edgeDistK.x,edgeDistK.y)):1.;
+            float age=smoothstep(0.,max(1.,budgetF*.26),max(0.,budgetF-float(k)))*kBorderFade;
+            vec2 sScale=scaleAt(k);
+            vec2 fk=fallNT/(sScale.x*sScale.y);
+            float invFarZ=1./max(1.e-6,farZ);
+            ivec2 b=ivec2(floor(h));
+            for(int t=0;t<4;t++){
+                ivec2 tap=b+ivec2(t&1,t>>1);
+                if(validAt(tap,k)){
+                    int u=indexOf(tap,k);uvec2 s=records[u];
+                    float d=unpackZ(s.y),dz=abs(d-farZ)*invFarZ;
+                    if(dz<=.058){
+                        vec2 r=vec2(tap)-h;float score=dot(r,r)+50.*dz*dz;
+                        bool pick=dz<=.048&&score<best;
+                        float bgAff=1.-smoothstep(.022,.058,dz);
+                        best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;
+                        float kw=useAniso?ewaKernel(r,edgeN,fk):kernel(r,vec2(fk.x));
+                        float w=age*kw*bgAff;
+                        if(w>1.e-6){vec4 col=vec4(tmE(rgb(s.x),expVal),1.);bg+=col*w;bgSq+=w*w;}
+                    }
+                }
             }
-            BACK(0,0) BACK(1,0) BACK(0,1) BACK(1,1)
-            #undef BACK
-            if(k>0&&next>=0){vb=flowAt(next)/scaleAt(k);farZ=nextZ;}
+            if(next>=0){vb=flowAt(next)/sScale;farZ=nextZ;}
             backPos+=vb;
         }
     }
     }else{
-    // A single gather supplies both hypotheses on frame zero. For older
-    // frames precompute the clamped 2x2 address rectangle and bounds once.
-    // Track follows the whole chain. Pair re-anchors at odd ages and
-    // corrects the intervening interval by integrating a velocity ramp.
-    // Fit uses the layer-specific input-grid acceleration, with no
-    // history-to-history velocity dependency inside either gather loop.
     vec2 accel=vec2(0.),backAccel=vec2(0.);
+    float accelKeep=1.-smoothstep(4.,12.,motionPx);
     if(path==5){
-        accel=unpackHalf2x16(jobs[fitIndex(frontTap)]);
-        backAccel=unpackHalf2x16(jobs[fitIndex(backTap)]);
-    }
-    // Peel the current slice. Its two positions coincide. It seeds
-    // both color estimates but can never change the velocity link.
-    {
-        ivec2 base=ivec2(floor(p));
-        #define CURRENT(X,Y) { \
-            ivec2 tap=base+ivec2(X,Y);vec2 r=vec2(tap)-p; \
-            uvec2 s=records[indexOf(tap,0)];float d=unpackZ(s.y); \
-            float w=kernel(r,fall);requested+=w;w=inside(tap)?w:0.; \
-            vec4 col=vec4(rgb(s.x),1.);vec4 val=col*w; \
-            fg+=abs(d-z)/z<.045?val:vec4(0.);total+=val;sumSq+=w*w; \
-            bool farOK=split&&!reuse&&inside(tap)&&abs(d-farZ)/farZ<=.045; \
-            bg+=farOK?val:vec4(0.);bgSq+=farOK?w*w:0.; \
-            farBroad+=farOK?col*((1.-abs(r.x))*(1.-abs(r.y))):vec4(0.); \
-        }
-        CURRENT(0,0) CURRENT(1,0) CURRENT(0,1) CURRENT(1,1)
-        #undef CURRENT
+        accel=unpackHalf2x16(jobs[fitIndex(frontTap)])*accelKeep;
+        backAccel=unpackHalf2x16(jobs[fitIndex(backTap)])*accelKeep;
     }
     frontPos+=vf;
     for(int k=1;k<budget;k++){
-        float age=smoothstep(0.,max(1.,float(budget)*.26),float(budget-k));
         vec2 q=locate(frontPos,k);
         ivec2 base=ivec2(floor(q)),sizeK=extentAt(k);
-        ivec2 p0=clamp(base,ivec2(0),sizeK-1),p1=clamp(base+1,ivec2(0),sizeK-1);
-        ivec2 rows=baseOffset[k]+ivec2(p0.y,p1.y)*sizeK.x;
-        vec2 fk=fall/(scaleAt(k)*scaleAt(k));
+        vec2 edgeDistK=min(q,vec2(sizeK-1)-q);
+        float kBorderFade=motionPx>2.5?smoothstep(0.,mix(1.,14.,smoothstep(2.5,16.,motionPx)),min(edgeDistK.x,edgeDistK.y)):1.;
+        float age=smoothstep(0.,max(1.,budgetF*.26),max(0.,budgetF-float(k)))*kBorderFade;
+        vec2 sScale=scaleAt(k);
+        vec2 fk=fallNT/(sScale.x*sScale.y);
+        float invZ=1./max(1.e-6,z);
         float best=1.e8,nextZ=z;int next=-1;
         vec4 priorTotal=total;
         float priorSq=sumSq;
-        bool link=path<=3||(path==4&&(k&1)!=0&&k+1<budget);
-        #define GATHER(X,Y,IX,IY) { \
-            ivec2 tap=base+ivec2(X,Y);vec2 r=vec2(tap)-q; \
-            int u=rows[IY]+IX; uvec2 s=records[u];float d=unpackZ(s.y); \
-            float w=kernel(r,fk)*age;requested+=w;past+=w; \
-            bool valid=all(equal(tap,ivec2(IX,(IY==0?p0.y:p1.y))));float dz=abs(d-z)/z; \
-            bool same=dz<.045; \
-            if(link){float score=dot(r,r)+50.*dz*dz;bool pick=valid&&same&&score<best; \
-                best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;} \
-            bool block=d<z*.96;reject+=valid&&block?w:0.; \
-            w=valid&&!block?w:0.;vec4 col=vec4(rgb(s.x),1.);vec4 val=col*w; \
-            fg+=same?val:vec4(0.);total+=val;sumSq+=w*w; \
+        float sliceThinW=0.;
+        bool link=path<=3||motionPx>3.||(path==4&&(k&1)!=0&&k+1<budget);
+        for(int t=0;t<4;t++){
+            ivec2 tap=base+ivec2(t&1,t>>1);vec2 r=vec2(tap)-q;
+            float kw=useAniso?ewaKernel(r,edgeN,fk):kernel(r,vec2(fk.x));
+            float w=kw*age;requested+=w;past+=w;
+            if(all(greaterThanEqual(tap,ivec2(0)))&&all(lessThan(tap,sizeK))&&w>1.e-6){
+                int u=baseOffset[k]+tiled2D(tap,sizeK.x);
+                uvec2 s=records[u];float d=unpackZ(s.y);
+                float dz=abs(d-z)*invZ;
+                bool same=dz<(.048+rotDz);
+                if(link){float score=dot(r,r)+50.*dz*dz;bool pick=same&&score<best;
+                    best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;}
+                bool closer=d<z*.96;
+                bool coMoving=false;
+                if(closer&&canThin&&d>z*.82){
+                    vec2 vTap=flowAt(u)/sScale;
+                    vec2 dvThin=vTap-vf;
+                    coMoving=dot(dvThin,dvThin)<.08+.06*min(dot(vf,vf),9.);
+                }
+                bool block=closer&&!coMoving;reject+=block?w:0.;
+                float zKeep=split?1.:(1.-.85*smoothstep(.018+.5*rotDz,.055+rotDz,dz));
+                float wKeep=(!closer?w:0.)*zKeep;
+                if(wKeep>1.e-6||coMoving){
+                    vec3 cTM=tmE(rgb(s.x),expVal);
+                    if(coMoving){thinAcc+=vec4(cTM,1.)*w;sliceThinW+=w;}
+                    if(wKeep>1.e-6){
+                        float fgAff=1.-smoothstep(.022+.5*rotDz,.058+rotDz,dz);
+                        vec4 val=vec4(cTM,1.)*wKeep;
+                        fg+=val*fgAff;total+=val;sumSq+=wKeep*wKeep;
+#if !FAST
+                        float mw=wKeep*fgAff;polyM1+=cTM*mw;polyM2+=cTM*cTM*mw;polyW+=mw;
+#endif
+                    }
+                }
+            }
         }
-        GATHER(0,0,p0.x,0) GATHER(1,0,p1.x,0) GATHER(0,1,p0.x,1) GATHER(1,1,p1.x,1)
-        #undef GATHER
+        if(sliceThinW>.04)thinSlices+=1.;
         if(next>=0){
-            vec2 observed=flowAt(next)/scaleAt(k);
+            vec2 observed=flowAt(next)/sScale;
             if(!split&&!stable&&dot(observed,observed)>4.+4.*peakMotion){
                 reject+=total.w-priorTotal.w;total=priorTotal;sumSq=priorSq;
+                if(motionPx>3.)break;
             }else{
                 if(path>=4){
                     vec2 dv=observed-vf;
-                    float stepCount=k==1?1.:2.;
-                    float gain=1.-smoothstep(.18,.65,length(dv)/stepCount);
+                    float stepCount=(k==1||motionPx>3.)?1.:2.;
+                    float gain=(1.-smoothstep(.18,.65,length(dv)/stepCount))*accelKeep;
                     if(path==4&&k>1)frontPos+=.5*gain*(dv-2.*accel);
                     accel=dv*(gain/stepCount);
                 }
                 vf=observed;z=nextZ;
             }
+        }else if(link&&!split&&motionPx>3.){
+            break;
         }
         frontPos+=vf;
         if(path==4&&(k&1)==0)frontPos+=accel;
         if(path==5)frontPos+=accel*min(4.,float(k));
     }
-    if(split&&!reuse){
+    if(split){
         backPos+=vb;
 #if FAST
         const bool trackBack=false;
@@ -396,27 +707,84 @@ void main(){
 #endif
         for(int k=1;k<backBudget;k++){
             float best=1.e8,nextZ=farZ;int next=-1;
-            float age=smoothstep(0.,max(1.,float(budget)*.26),float(budget-k));
             vec2 h=locate(backPos,k);
+            ivec2 sizeK=extentAt(k);
+            vec2 edgeDistK=min(h,vec2(sizeK-1)-h);
+            float kBorderFade=motionPx>2.5?smoothstep(0.,mix(1.,14.,smoothstep(2.5,16.,motionPx)),min(edgeDistK.x,edgeDistK.y)):1.;
+            float age=smoothstep(0.,max(1.,budgetF*.26),max(0.,budgetF-float(k)))*kBorderFade;
             ivec2 b=ivec2(floor(h));
-            vec2 fk=fall/(scaleAt(k)*scaleAt(k));
-            #define BACK(X,Y) { \
-                ivec2 tap=b+ivec2(X,Y);int u=indexOf(tap,k);uvec2 s=records[u]; \
-                float d=unpackZ(s.y),dz=abs(d-farZ)/farZ;vec2 r=vec2(tap)-h; \
-                bool valid=validAt(tap,k)&&dz<=.045; \
-                if(path<=3||(path==4&&k==1&&trackBack)){float score=dot(r,r)+50.*dz*dz;bool pick=valid&&score<best; \
-                    best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;} \
-                float w=valid?age*kernel(r,fk):0.;vec4 col=vec4(rgb(s.x),1.); \
-                bg+=col*w;bgSq+=w*w; \
+            vec2 sScale=scaleAt(k);
+            vec2 fk=fallNT/(sScale.x*sScale.y);
+            float invFarZ=1./max(1.e-6,farZ);
+            for(int t=0;t<4;t++){
+                ivec2 tap=b+ivec2(t&1,t>>1);
+                if(validAt(tap,k)){
+                    int u=indexOf(tap,k);uvec2 s=records[u];
+                    float d=unpackZ(s.y),dz=abs(d-farZ)*invFarZ;
+                    if(dz<=.058){
+                        vec2 r=vec2(tap)-h;
+                        float bgAff=1.-smoothstep(.022,.058,dz);
+                        if(path<=3||(path==4&&k==1&&trackBack)){float score=dot(r,r)+50.*dz*dz;bool pick=dz<=.048&&score<best;
+                            best=pick?score:best;next=pick?u:next;nextZ=pick?d:nextZ;}
+                        float kw=useAniso?ewaKernel(r,edgeN,fk):kernel(r,vec2(fk.x));
+                        float w=age*kw*bgAff;
+                        if(w>1.e-6){vec4 col=vec4(tmE(rgb(s.x),expVal),1.);bg+=col*w;bgSq+=w*w;}
+                    }
+                }
             }
-            BACK(0,0) BACK(1,0) BACK(0,1) BACK(1,1)
-            #undef BACK
-            if(next>=0){vb=flowAt(next)/scaleAt(k);farZ=nextZ;}
+            if(next>=0){vb=flowAt(next)/sScale;farZ=nextZ;}
             backPos+=vb;
             if(path==5)backPos+=backAccel*float(k);
         }
     }
     }
+
+#if !FAST
+    // Virtual reflection parallax trajectory: accumulate specular energy along its optical virtual image motion.
+    if(hasVirtualSpec&&total.w>.01){
+        vec2 vSpec=vfInitial+specDeltaMV;
+        vec2 specPos=target;
+        vec4 specAcc=vec4(0.);
+        int specSteps=min(4,budget);
+        for(int k=0;k<specSteps;k++){
+            vec2 q=locate(specPos,k);
+            ivec2 b=ivec2(floor(q));
+            vec2 sScale=scaleAt(k);
+            vec2 fk=fallNT/(sScale.x*sScale.y);
+            float age=1./(1.+.35*float(k));
+            for(int t=0;t<4;t++){
+                ivec2 tap=b+ivec2(t&1,t>>1);
+                if(!validAt(tap,k))continue;
+                uvec2 s=records[indexOf(tap,k)];
+                float d=unpackZ(s.y);
+                float dz=abs(d-zCenter0)*invZCenter0;
+                if(dz<.065){
+                    float w=ewaKernel(vec2(tap)-q,edgeN,fk)*age*(1.-smoothstep(.025,.065,dz));
+                    specAcc+=vec4(tmE(rgb(s.x),expVal),1.)*w;
+                }
+            }
+            specPos+=vSpec;
+        }
+        if(specAcc.w>.12){
+            float specTrust=clamp(trans*smoothstep(.12,.85,specAcc.w)*.82,0.,.78);
+            vec3 specTM=specAcc.rgb/specAcc.w;
+            total.rgb=mix(total.rgb,specTM*total.w,specTrust);
+            polyM1=mix(polyM1,specTM*max(polyW,.1),specTrust);
+            polyM2=mix(polyM2,specTM*specTM*max(polyW,.1),specTrust);
+        }
+    }
+#endif
+
+    // Restore subpixel co-moving thin features missed by the current frame's jitter phase using duty-cycle weighting.
+    if(!split&&motionPx<4.5&&thinSlices>=1.5&&thinAcc.w>.06&&total.w>.01){
+        float duty=clamp(thinAcc.w/max(.20,requested),0.,.82)*smoothstep(1.2,2.5,thinSlices+thinHint)*(1.-smoothstep(2.5,4.5,motionPx));
+        vec3 thinTM=thinAcc.rgb/thinAcc.w;
+        total.rgb=mix(total.rgb,thinTM*total.w,duty);
+#if !FAST
+        polyM2=max(polyM2,thinTM*thinTM*max(polyW,.1));
+#endif
+    }
+
     float support=clamp(total.w/max(.00001,requested),0.,1.);
     float rejected=clamp(reject/max(.00001,past),0.,1.);
     float neff=total.w*total.w/max(1.e-10,sumSq),blend=0.;
@@ -424,8 +792,6 @@ void main(){
         neff=bg.w*bg.w/max(1.e-10,bgSq);
         float c=smoothstep(0.,max(.18,.36*requested),bg.w);
         vec3 farColor=bg.rgb/bg.w;
-        // Effective tap count is conditional on the background hypothesis.
-        // Low confidence must coincide with motion separation and low mass.
         float risk=1.-smoothstep(1.,4.,neff);
         float factor=.72*risk*smoothstep(.6,2.5,frontMotion)*(1.-smoothstep(.38,1.4,bg.w));
         if(farBroad.w>.001){
@@ -442,94 +808,168 @@ void main(){
         }
         total.rgb=mix(total.rgb,fg.rgb+farColor*max(0.,total.w-fg.w),c);
     }
-    if(!split&&!stable&&rejected>.64){
-        // When almost all history is occluded the sharp kernel can be
-        // dominated by a single jittered tap; retreat toward the current frame.
-        blend=.42*smoothstep(.64,.96,rejected)*(1.-smoothstep(1.,2.45,neff));
-        total.rgb=mix(total.rgb,spatial(p)*total.w,blend);
+    vec3 curSpatial=spatialTile(p,tileOrigin,tileDim);
+    if(!split&&!stable&&(rejected>.52||neff<1.85)){
+        float occBlend=.45*smoothstep(.52,.95,rejected)*(1.-smoothstep(1.,2.55,neff));
+        float sparseBlend=.26*(1.-smoothstep(1.05,1.85,neff));
+        blend=max(occBlend,sparseBlend);
+        total.rgb=mix(total.rgb,tmE(curSpatial,expVal)*total.w,blend);
     }
     if(split&&bg.w<=.00001)neff=0.;
-    // Lazy invalidation. A moving pixel writes no cache; a timestamp gap
-    // invalidates its last stationary value. Only invocation i reads/writes still[i].
-    if(stable){
-#if HDR
-        float mass=uintBitsToFloat(cache.y);
-        vec4 old=vec4(rgb(cache.x)*mass,mass);
-#else
-        vec4 old=vec4(unpackHalf2x16(cache.x),unpackHalf2x16(cache.y));
-#endif
-        float evidence=0.;
-        float strikes=0.;
-        if(reuse){
-            float mean=lumin(old.rgb/max(old.w,.00001));
-            // One jitter phase can miss the entire cable. Require persistent
-            // disagreement before discarding a stationary estimate.
-            bool change=max(lo-mean,mean-hi)>.07;
-            // A coherent luminance step across a flat footprint is not a
-            // single missed wire. Invalidate before the three-frame timeout.
-            vec3 prior=unpackUnorm4x8(cache.z).xyz;
-            bool stepChange=hi-lo<.09 && prior.y-prior.x<.09 &&
-                max(lo-prior.y,prior.x-hi)>.16;
-            strikes=stepChange?3.:(change?float((cache.z>>16u)&3u)+1.:0.);
-            // Detect a signed, persistent innovation. Spatial range is an uncertainty
-            // estimate: a single missing thin line should carry little evidence.
-            vec3 previous=old.rgb/max(.00001,old.w);
-            vec3 fresh=spatial(p);
-            float historySignal=unpackUnorm4x8(cache.z).w*2.-1.;
-            float d=lumin(fresh)-mean;
-            float contrast=hi-lo;
-            float normalized=d/(.008+.33*contrast);
-            evidence=clamp(.66*historySignal+.42*clamp(normalized,-2.,2.),-1.,1.);
-            float sustained=smoothstep(.45,.93,abs(evidence));
-            float outside=max(0.,max(lo-mean,mean-hi));
-            float shift=max(outside,abs(d)-.32*contrast);
-            float changeWeight=max(smoothstep(.005,.055,shift),
-                                   sustained*smoothstep(.005,.042,abs(d)));
-            // Blend a local observation into the retained color mass. This also
-            // updates phases where the narrow current kernel has little support.
-            float trust=confidence;
-            // Slow low-contrast drift is better predicted by the local average.
-            float gentle=smoothstep(.0015,.018,abs(d))*(1.-smoothstep(.006,.035,contrast));
-            changeWeight=max(changeWeight,gentle)*trust;
-            if(changeWeight>0.){
-                float response=changeWeight*(.52+.48*smoothstep(.02,.12,shift));
-                old.rgb=mix(previous,fresh,response)*old.w;
-                old*=min(1.,mix(18.,.8,changeWeight)/max(old.w,.00001));
-                strikes=0.;
+
+    float trustVote=lightTrust(target);
+
+#if !FAST
+    // Hybrid FIR-guided High-Res IIR recursion:
+    // Reproject the ping-pong output-resolution history buffer during motion on detailed regions
+    // and constrain it within the multi-phase FIR YCoCg variance hull.
+    if(!stable&&frame>0&&total.w>=.08&&mask<.55&&motionPx<12.&&((hi-lo)>=.020||tvDepth>=.015||thinHint>.04)){
+        vec2 iirVel=vfInitial+(hasVirtualSpec?specDeltaMV*smoothstep(.15,.75,trans):vec2(0.));
+        vec2 prevOut=(target+.5+iirVel)/pc.timeParams.zw-.5;
+        vec2 iirBorder=min(prevOut,vec2(dim-1)-prevOut);
+        float iirBorderFade=smoothstep(0.,24.,min(iirBorder.x,iirBorder.y));
+        float iirSpeedFade=1.-smoothstep(3.5,11.,motionPx);
+        float iirGate=iirBorderFade*iirSpeedFade;
+        if(iirGate>.001&&all(greaterThanEqual(prevOut,vec2(0.)))&&all(lessThan(prevOut,vec2(dim-1)))){
+            ivec2 ob=ivec2(floor(prevOut));
+            vec2 of=fract(prevOut);
+            vec3 iirTM=vec3(0.);
+            float iirMass=0.,iirW=0.;
+            for(int t=0;t<4;t++){
+                ivec2 oq=clamp(ob+ivec2(t&1,t>>1),ivec2(0),dim-1);
+                float bw=((t&1)!=0?of.x:1.-of.x)*((t>>1)!=0?of.y:1.-of.y);
+                uvec2 sb=still[readBase+tiled2D(oq,dim.x)];
+                float sm=unpackHalf2x16(sb.y&0xffffu).x;
+                if(sm>.001){
+                    iirTM+=tmE(rgb(sb.x),expVal)*bw;
+                    iirMass+=sm*bw;
+                    iirW+=bw;
+                }
             }
-            if(strikes<3.){
-                total+=old*min(1.,(80.*width.x*width.y*6.283185)/max(old.w,.00001));
-            }else strikes=0.;
+            if(iirW>.5){
+                iirTM/=iirW;
+                iirMass/=iirW;
+                vec3 firTM=total.rgb/total.w;
+                vec3 meanTM=polyW>.05?polyM1/polyW:firTM;
+                vec3 varTM=max(vec3(0.),(polyW>.05?polyM2/polyW:firTM*firTM)-meanTM*meanTM);
+                vec3 stdY=abs(rgb2ycocg(meanTM+sqrt(varTM))-rgb2ycocg(meanTM));
+                vec3 firY=rgb2ycocg(firTM);
+                vec3 curY=rgb2ycocg(tmE(curSpatial,expVal));
+                vec3 iirY=rgb2ycocg(iirTM);
+                float edgeDiscont=smoothstep(.02,.08,tvDepth);
+                float hullGamma=mix(1.35,.35,max(max(rejected,edgeDiscont),max(trustVote,trans)));
+                vec3 boxHalf=max(vec3(.0015),stdY*hullGamma+abs(firY-curY)*mix(.38,.08,edgeDiscont));
+                vec3 centerY=mix(firY,meanTM.x>0.?rgb2ycocg(meanTM):firY,.5*(1.-edgeDiscont));
+                vec3 clampedY=clamp(iirY,centerY-boxHalf,centerY+boxHalf);
+                vec3 clampedTM=ycocg2rgb(clampedY);
+                float splitDamp=(split?(1.-.75*smoothstep(.25,1.5,frontMotion)):1.)*(1.-.85*edgeDiscont);
+                float iirAlpha=.36*iirGate*smoothstep(.08,.85,iirMass)*(1.-.85*rejected)*(1.-.75*trustVote)*splitDamp*(1.-.60*mask)*(1.-.35*trans);
+                iirAlpha=clamp(iirAlpha,0.,.38);
+                vec3 fusedTM=mix(firTM,clampedTM,iirAlpha);
+                float nextW=min(14.,total.w+iirMass*iirAlpha*.65);
+                total.rgb=fusedTM*nextW;
+                total.w=nextW;
+            }
         }
-        if(drift&&handoff<1.&&old.w>.001)
-            total.rgb=mix(old.rgb*(total.w/old.w),total.rgb,handoff);
+    }
+#endif
+
+    // Velocity-adaptive YCoCg neighborhood color guard: zero intervention at slow/medium speeds
+    // (<= 3 input px/frame) to preserve multi-phase super-resolution sharpness, ramping in during
+    // fast camera whip-pans to eliminate equal-depth cross-object ghosting and drifted grid lines.
+    if(!stable&&frame>0&&motionPx>3.&&total.w>.01){
+        float fastGuard=smoothstep(3.,13.,motionPx);
+        ivec2 cBase=ivec2(floor(p));
+        vec2 cf=fract(p);
+        vec3 c00=tmE(rgb(fetchTile(cBase,tileOrigin,tileDim).x),expVal);
+        vec3 c10=tmE(rgb(fetchTile(cBase+ivec2(1,0),tileOrigin,tileDim).x),expVal);
+        vec3 c01=tmE(rgb(fetchTile(cBase+ivec2(0,1),tileOrigin,tileDim).x),expVal);
+        vec3 c11=tmE(rgb(fetchTile(cBase+1,tileOrigin,tileDim).x),expVal);
+        vec3 curBiY=rgb2ycocg(mix(mix(c00,c10,cf.x),mix(c01,c11,cf.x),cf.y));
+        vec3 y00=rgb2ycocg(c00),y10=rgb2ycocg(c10),y01=rgb2ycocg(c01),y11=rgb2ycocg(c11);
+        vec3 boxMin=min(min(y00,y10),min(y01,y11));
+        vec3 boxMax=max(max(y00,y10),max(y01,y11));
+        vec3 m1=vec3(0.),m2=vec3(0.);
+        for(int j=0;j<9;j++){
+            vec3 yj=rgb2ycocg(tmE(rgb(fetchTile(n+ivec2(j%3-1,j/3-1),tileOrigin,tileDim).x),expVal));
+            m1+=yj;m2+=yj*yj;
+        }
+        m1*=1./9.;
+        vec3 sigmaY=sqrt(max(vec3(0.),m2*(1./9.)-m1*m1));
+        float gamma=mix(1.35,.55,fastGuard);
+        vec3 cMin=min(curBiY,max(boxMin-sigmaY*.35,m1-sigmaY*gamma));
+        vec3 cMax=max(curBiY,min(boxMax+sigmaY*.35,m1+sigmaY*gamma));
+        vec3 pad=vec3(.003,.002,.002)*(1.-.5*fastGuard);
+        vec3 resTM=total.rgb/total.w;
+        vec3 clampedRes=ycocg2rgb(clamp(rgb2ycocg(resTM),cMin-pad,cMax+pad));
+        float whipSpatial=.35*smoothstep(18.,42.,motionPx);
+        vec3 guardedTM=mix(clampedRes,ycocg2rgb(curBiY),whipSpatial);
+        total.rgb=mix(resTM,guardedTM,fastGuard)*total.w;
+    }
+
+    // Output history update: stationary pixels seed/maintain static cache (bit 31 = 1);
+    // in non-Fast modes, moving pixels also write their resolved estimate (bit 31 = 0)
+    // for High-Res IIR recursion. In Fast mode, moving pixels perform zero still[] writes.
+    if(stable){
+        if(drift&&handoff<1.){
+#if FAST
+            float oldMass=float(cache.y&1023u)*(32./1023.);
+#else
+            float oldMass=unpackHalf2x16(cache.y&0xffffu).x;
+#endif
+            if(oldMass>.001)total.rgb=mix(tmE(rgb(cache.x),expVal)*total.w,total.rgb,handoff);
+        }
 #if GUARD
-        vec3 estimate=total.rgb/max(total.w,1.e-6);
+        vec3 estimate=untmE(total.rgb/max(total.w,1.e-6),expVal);
         vec3 excess=abs(estimate-clamp(estimate,minC-cushion,maxC+cushion))/(.025+anchorColor);
         float invalidate=smoothstep(.025,.18,max(excess.r,max(excess.g,excess.b)));
-        total.rgb=mix(total.rgb,anchorColor*total.w,invalidate);
+        total.rgb=mix(total.rgb,tmE(anchorColor,expVal)*total.w,invalidate);
         total*=mix(1.,min(1.,1./max(.001,total.w)),invalidate);
 #endif
-#if HDR
-        uvec2 accum=uvec2(encode(total.rgb/max(.00001,total.w)),floatBitsToUint(total.w));
+        uint encCol=encode(untmE(total.rgb/max(.00001,total.w),expVal));
+#if FAST
+        uint encMass=uint(round(clamp(total.w,0.,32.)*(1023./32.)))&1023u;
+        uint encEv=16u;
+        uint metaWord=0x80000000u|((serial&255u)<<23u)|(encEv<<18u)|((uint(age64)&63u)<<12u)|encMass;
 #else
-        uvec2 accum=uvec2(packHalf2x16(total.xy),packHalf2x16(total.zw));
+        uint encMass=packHalf2x16(vec2(clamp(total.w,0.,65500.),0.))&0xffffu;
+        uint encEv=64u;
+        uint metaWord=0x80000000u|(encEv<<24u)|((uint(age64)&63u)<<18u)|encMass;
 #endif
-        still[i]=uvec4(accum,packUnorm4x8(vec4(lo,hi,(strikes+4.*float(age64))/255.,.5+.5*evidence)),serial);
+        still[writeBase+stillIdx]=uvec2(encCol,metaWord);
     }
-    vec3 value=total.rgb/max(.00001,total.w);
+#if !FAST
+    else{
+        vec3 writeTM=total.w>=.05?total.rgb/total.w:tmE(curSpatial,expVal);
+#if GUARD
+        vec3 estMov=untmE(writeTM,expVal);
+        vec3 excMov=abs(estMov-clamp(estMov,minC-cushion,maxC+cushion))/(.025+anchorColor);
+        float invMov=smoothstep(.025,.18,max(excMov.r,max(excMov.g,excMov.b)));
+        writeTM=mix(writeTM,tmE(anchorColor,expVal),invMov);
+#endif
+        uint encCol=encode(untmE(writeTM,expVal));
+        float movMass=( pc.flags.x&16384 )!=0&&total.w<.05?0.:clamp(total.w,0.,14.);
+        uint encMass=packHalf2x16(vec2(movMass,0.))&0xffffu;
+        still[writeBase+stillIdx]=uvec2(encCol,encMass);
+    }
+#endif
+
+    vec3 value=untmE(total.rgb/max(.00001,total.w),expVal);
     vec3 color=value;
     if(frame==0||total.w<.11){
-        vec3 current=spatial(p);
-        color=frame==0?current:mix(current,value,smoothstep(.001,.11,total.w));
+        color=frame==0?curSpatial:mix(curSpatial,value,smoothstep(.001,.11,total.w));
     }
-    // Keep moving high-frequency texture unless history lies outside the LR neighborhood.
-    if((!stable||drift)&&frame>0){
-        float excess=max(lo-lumin(color),lumin(color)-hi);
-        float response=excess>.006?smoothstep(.006,.045,excess)*lightTrust(target):0.;
-        if(response>0.)color=mix(color,spatial(p),response*.90);
+    // Suppress unresolvable specular outliers while respecting tracked virtual reflections.
+    if((!stable||drift||trans>.02)&&frame>0){
+        float lCol=luminE(color,expVal);
+        float excess=max(lo-lCol,lCol-hi);
+        float virtRelax=hasVirtualSpec?.55:0.;
+        float hiCap=hi+mix(.65,.22+.35*virtRelax,trans)*stdL+.012+.03*virtRelax;
+        float specOutlier=lCol>hiCap?smoothstep(0.,.06+.35*stdL,lCol-hiCap)*max(trans*(1.-virtRelax),.55*smoothstep(.08,.35,lCol-hi)):0.;
+        float response=max(excess>.006?smoothstep(.006,.045,excess)*trustVote:0.,specOutlier);
+        if(response>0.)color=mix(color,curSpatial,min(.92,response*.90));
     }
-    if(mask>0.)color=mix(color,spatial(p),mask);
+    if(mask>0.)color=mix(color,curSpatial,mask);
 #if GUARD
     vec3 outside=abs(color-clamp(color,minC-cushion,maxC+cushion))/(.025+anchorColor);
     float rejectRGB=smoothstep(.025,.18,max(outside.r,max(outside.g,outside.b)));
@@ -538,8 +978,6 @@ void main(){
     if(separated){
         vec3 base=opaqueAt(p),post=postAt(p);
         float alpha=max(postMask,automaticWeight(base,post));
-        // Restore current (post - opaque). Retain opaque high frequencies
-        // only where the translucent layer leaves them visible.
         color=post+(color-base)*(1.-alpha);
     }
 #endif
@@ -554,8 +992,12 @@ void main(){
         if(coverage<=0.)color=vec3(0.);
     }
     if(pc.flags.w!=0){
-        int j=scratchStart()+2*i;
-        jobs[j]=packHalf2x16(color.xy);
-        jobs[j+1]=packHalf2x16(vec2(color.z,coverage));
+        if((pc.flags.x&16384)==0){
+            jobs[scratchStart()+stillIdx]=encode(color);
+        }else{
+            int j=scratchStart()+2*stillIdx;
+            jobs[j]=packHalf2x16(color.xy);
+            jobs[j+1]=packHalf2x16(vec2(color.z,coverage));
+        }
     }else imageStore(colorOut,id,vec4(color,coverage));
 }

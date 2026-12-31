@@ -32,10 +32,11 @@ class NekoSR : public RefCounted {
 
 public:
 	bool is_prepared() const { return prepared && !failed; }
+	RID get_opaque_texture() const { return opaque; }
 	static void prepare(Ref<NekoSR> &r_view, const RenderDataRD *p_data, CopyEffects *p_copy, bool p_pt);
 	void timestamp(bool p_start) const;
 	bool matches_output(Size2i p_size) const { return output_size == p_size; }
-	bool enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, float p_exposure_scale, bool p_pt, double p_step);
+	bool enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, float p_exposure_scale, bool p_pt, double p_step, RID p_composition = RID());
 	~NekoSR();
 };
 } // namespace RendererRD

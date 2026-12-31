@@ -38,13 +38,17 @@ class MotionVectorsStore {
 	struct PushConstant {
 		float reprojection_matrix[16];
 		float resolution[2];
-		uint32_t pad[2];
+		uint32_t flags;
+		float z_near;
+		float z_far;
+		float pad[3];
 	};
 
 	MotionVectorsStoreShaderRD motion_shader;
 	RID shader_version;
 	RID pipeline;
 	RID decode_pipeline;
+	RID decode_specular_pipeline;
 
 public:
 	MotionVectorsStore();
@@ -52,6 +56,8 @@ public:
 
 	bool process(Ref<RenderSceneBuffersRD> p_render_buffers,
 			const Projection &p_current_projection, const Transform3D &p_current_transform,
-			const Projection &p_previous_projection, const Transform3D &p_previous_transform, RID p_decoded = RID());
+			const Projection &p_previous_projection, const Transform3D &p_previous_transform,
+			RID p_decoded = RID(), RID p_specular_mask = RID(), RID p_color = RID(), RID p_normal_roughness = RID(),
+			RID p_separate_specular = RID(), RID p_hit_dist = RID(), float p_z_near = 0.05f, float p_z_far = 4000.0f, bool p_orthogonal = false);
 };
 } //namespace RendererRD

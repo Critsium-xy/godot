@@ -184,7 +184,7 @@ void NekoSR::prepare(Ref<NekoSR> &r_view, const RenderDataRD *p_data, CopyEffect
 #endif
 }
 
-bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, float p_exposure_scale, bool p_pt, double p_step) {
+bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, float p_exposure_scale, bool p_pt, double p_step, RID p_composition) {
 #if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED)
 	RD *rd = RD::get_singleton();
 	const Ref<RenderSceneBuffersRD> &rb = p_data->render_buffers;
@@ -206,7 +206,7 @@ bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, f
 	job->owner = this;
 	nekosr::Frame &args = job->args;
 	args.mode = mode;
-	RD::CallbackResource resources[6];
+	RD::CallbackResource resources[7];
 	int count = 0;
 	auto bind = [&](RID p_texture, RD::DataFormat p_format, bool p_write = false) -> uint64_t {
 		if (!rd->texture_is_valid(p_texture)) {
@@ -249,13 +249,16 @@ bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, f
 		args.exposure = bind(p_exposure, RD::DATA_FORMAT_R32_SFLOAT);
 		args.exposure_scale = p_exposure_scale;
 	}
+	if (p_composition.is_valid()) {
+		args.composition = bind(p_composition, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	}
 	args.width = size.x;
 	args.height = size.y;
 	args.orthogonal = cam->cam_orthogonal;
 	args.transparent = p_data->transparent_bg;
 	args.reactive = !args.transparent;
 	// Godot sharpness is inverse, from 0 (strongest) to 2 (off).
-	args.sharpness = 0.35f * CLAMP(1.0f - rb->get_fsr_sharpness() * 0.5f, 0.0f, 1.0f);
+	args.sharpness = 0.18f * CLAMP(1.0f - rb->get_fsr_sharpness() * 0.5f, 0.0f, 1.0f);
 	args.slot = rd->get_recording_frame_slot();
 	Vector2 jitter = cam->taa_jitter * Vector2(size) * 0.5f;
 	args.jitter_x = jitter.x;
@@ -302,7 +305,8 @@ bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, f
 	stats.dispatches++;
 	stats.resets += args.reset ? 1 : 0;
 	stats.texture_bytes = uint64_t(size.x) * size.y * ((rb->has_texture(SNAME("NekoSR"), SNAME("opaque")) ? 8 : 0) +
-			(rb->has_texture(SNAME("NekoSR"), SNAME("motion")) ? 4 : 0));
+			(rb->has_texture(SNAME("NekoSR"), SNAME("motion")) ? 4 : 0) +
+			(rb->has_texture(SNAME("NekoSR"), SNAME("composition")) ? 4 : 0));
 	last_msaa = int(rb->get_msaa_3d());
 	last_orthogonal = args.orthogonal;
 	last_transparent = args.transparent;

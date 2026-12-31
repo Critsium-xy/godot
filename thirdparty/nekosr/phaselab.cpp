@@ -72,9 +72,11 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
         if(lim.maxPerStageDescriptorStorageBuffers<5||o.width>lim.maxImageDimension2D||o.height>lim.maxImageDimension2D)
             throw VK_ERROR_FEATURE_NOT_PRESENT;
         VkPhysicalDeviceMemoryProperties mem{};vkGetPhysicalDeviceMemoryProperties(in.physical,&mem);
-        VkDeviceSize n=VkDeviceSize(m.width)*m.height*in.history;
-        VkDeviceSize sizes[]={n*8,in.encoding==Encoding::Compact8?4:n*4,VkDeviceSize(o.width)*o.height*16,
-            4+VkDeviceSize((m.width+7)/8)*((m.height+7)/8)*4+(in.mode==Mode::Fit?VkDeviceSize(m.width)*m.height*4:0)+(in.allowSharpening?VkDeviceSize(o.width)*o.height*8:0),sizeof(c->past)+8*sizeof(int)};
+        VkDeviceSize inSlice=VkDeviceSize((m.width+3u)&~3u)*((m.height+3u)&~3u);
+        VkDeviceSize outPad=VkDeviceSize((o.width+3u)&~3u)*((o.height+3u)&~3u);
+        VkDeviceSize n=inSlice*in.history;
+        VkDeviceSize sizes[]={n*8,in.encoding==Encoding::Compact8?4:n*4,outPad*16,
+            4+VkDeviceSize((m.width+7)/8)*((m.height+7)/8)*4+(in.mode==Mode::Fit?inSlice*4:0)+(in.allowSharpening?outPad*8:0),sizeof(c->past)+8*sizeof(int)};
         for(int i=0;i<5;i++){
             auto& b=c->buffers[i];b.size=sizes[i];if(b.size>lim.maxStorageBufferRange)throw VK_ERROR_FEATURE_NOT_PRESENT;
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -166,7 +168,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     using K=Dispatch::Kernel;
     bool guard=f.automatic==Reactive::Guard;
     if(unsigned(f.kernel)>2||((guard||f.kernel!=K::Auto)&&d.mode!=Mode::Pair)||
-       (guard&&f.kernel!=K::Auto)||(f.kernel==K::Fast&&(d.history>6||f.automatic!=Reactive::Off||f.reactive.view||f.composition.view)))return VK_ERROR_INITIALIZATION_FAILED;
+       (guard&&f.kernel!=K::Auto)||(f.kernel==K::Fast&&f.automatic!=Reactive::Off))return VK_ERROR_INITIALIZATION_FAILED;
     if(unsigned(f.automatic)>3||f.autoExposure&&f.exposure.view||
        (f.exposure.view&&(!valid(f.exposure)||f.exposure.view==f.output))||
        (!guard&&f.automatic!=Reactive::Off&&(!valid(f.opaqueOnly)||f.opaqueOnly.view==f.output))||
@@ -203,8 +205,9 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     c->past[0]={-f.jitterX,-f.jitterY,float(r.width),float(r.height)};
     int varying=0;
     for(int k=1;k<=c->count;k++)if(c->past[k].w!=r.width||c->past[k].h!=r.height)varying=1;
+    int inSliceInt=int(((m.width+3u)&~3u)*((m.height+3u)&~3u));
     Push pc={{int(o.width),int(o.height),int(r.width),int(r.height)},
-        {++c->sequence,int(d.history),int(m.width*m.height),int(d.mode)},
+        {++c->sequence,int(d.history),inSliceInt,int(d.mode)},
         {f.nearPlane,f.farPlane?f.nearPlane/f.farPlane:0.f,f.preExposure,f.reactiveGain},
         {f.motionScaleX*(f.displayMotion?float(r.width)/o.width:1.f),
          f.motionScaleY*(f.displayMotion?float(r.height)/o.height:1.f),jx,jy},
@@ -234,8 +237,9 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
         auto extent=i==2?o:r;
         int pass=i+(varying&&i>0?2:0);
         if(i==2&&guard)pass=9+varying;
+        else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=8;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel!=K::Reference&&
-                f.automatic==Reactive::Off&&!f.reactive.view&&!f.composition.view)pass=f.kernel==K::Fast?8:7;
+                f.automatic==Reactive::Off&&!f.reactive.view&&!f.composition.view)pass=7;
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,c->shared->pipeline[pass]);
         vkCmdDispatch(cmd,(extent.width+7)/8,(extent.height+7)/8,1);
         if(i!=2&&f.timestamps)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,f.timestamps,f.firstQuery+i);

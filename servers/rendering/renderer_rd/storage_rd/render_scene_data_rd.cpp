@@ -71,7 +71,7 @@ RID RenderSceneDataRD::create_uniform_buffer() {
 	return RD::get_singleton()->uniform_buffer_create(sizeof(UBODATA));
 }
 
-void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier) {
+void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, float p_upscale_ratio) {
 	RendererSceneRenderRD *render_scene_render = RendererSceneRenderRD::get_singleton();
 
 	UBODATA ubo_data;
@@ -274,8 +274,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 
 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();
 	ubo.flags |= roughness_limiter_enabled ? SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER : 0;
-	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount();
-	ubo.roughness_limiter_limit = render_scene_render->screen_space_roughness_limiter_get_limit();
+	const float upscale_s = MAX(1.0f, p_upscale_ratio);
+	const float specular_aa_boost = 1.0f + 0.85f * (upscale_s * upscale_s - 1.0f);
+	const float specular_aa_limit_boost = 1.0f + 0.40f * (upscale_s - 1.0f);
+	ubo.roughness_limiter_amount = render_scene_render->screen_space_roughness_limiter_get_amount() * specular_aa_boost;
+	ubo.roughness_limiter_limit = MIN(0.35f, render_scene_render->screen_space_roughness_limiter_get_limit() * specular_aa_limit_boost);
 
 	if (calculate_motion_vectors) {
 		// Q : Should we make a complete copy or should we define a separate UBO with just the components we need?

@@ -137,7 +137,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
    #ifndef PL_DX12_AUDIT
     if((d.hdr&&j>=10)||(!d.hdr&&j==7))continue;
 #endif
-    if((j==3&&!d.allowSharpening)||((j==7||j==11||j==13)&&d.history>6))continue;
+    if(j==3&&!d.allowSharpening)continue;
     D3D12_COMPUTE_PIPELINE_STATE_DESC state{};state.pRootSignature=c->shared->root.Get();state.CS=programs[d.hdr?1:0][j];
     check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->shared->states[j])));
    }
@@ -149,7 +149,8 @@ HRESULT create(const Config& d,Context** out) noexcept {
   check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&c->heap)));
   hd.NumDescriptors=1;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
   check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&c->clear)));
-  UINT64 n=UINT64(d.maxWidth)*d.maxHeight*d.history,area=UINT64(d.width)*d.height;
+  UINT64 inSlice=UINT64((d.maxWidth+3u)&~3u)*((d.maxHeight+3u)&~3u);
+  UINT64 n=inSlice*d.history,area=UINT64((d.width+3u)&~3u)*((d.height+3u)&~3u);
   UINT64 sizes[]={n*8,n*4,area*16,4+4ull*((d.maxWidth+7)/8)*((d.maxHeight+7)/8)+(d.allowSharpening?area*8:0),256ull*d.framesInFlight};
   for(int i=0;i<5;i++){
    if(sizes[i]>0xfffffffcu)return destroy(c),E_INVALIDARG;
@@ -185,7 +186,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  using K=Frame::Kernel;
  bool guard=f.automatic==Reactive::Guard;
  if(unsigned(f.kernel)>2||(guard&&f.kernel!=K::Auto)||
-    (f.kernel==K::Fast&&(d.history>6||f.automatic!=Reactive::Off||f.reactive.image||f.composition.image)))return E_INVALIDARG;
+    (f.kernel==K::Fast&&f.automatic!=Reactive::Off))return E_INVALIDARG;
  if(!w||!h||w>d.maxWidth||h>d.maxHeight||f.slot>=d.framesInFlight||unsigned(f.automatic)>3||
     (f.autoExposure&&f.exposure.image)||!(f.preExposure>0)||(!d.hdr&&f.preExposure!=1)||
     !(f.nearZ>0)||!(f.farZ==0||f.farZ>f.nearZ)||f.sharpness<0||f.sharpness>1||
@@ -236,10 +237,11 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  if(f.jitteredMotion&&c->count){jx=f.jitterX+s.p[0].x*w/s.p[0].w;jy=f.jitterY+s.p[0].y*h/s.p[0].h;}
  for(int k=7;k>0;k--)s.p[k]=s.p[k-1];
  s.p[0]={-f.jitterX,-f.jitterY,float(w),float(h)};
- Push pc={{int(d.width),int(d.height),int(w),int(h)},{++c->sequence,int(d.history),int(d.maxWidth*d.maxHeight),4},
+ int inSliceInt=int(((d.maxWidth+3u)&~3u)*((d.maxHeight+3u)&~3u));
+ Push pc={{int(d.width),int(d.height),int(w),int(h)},{++c->sequence,int(d.history),inSliceInt,4},
   {f.nearZ,f.farZ?f.nearZ/f.farZ:0.f,f.preExposure,f.reactiveGain},{f.scaleX*(f.displayMotion?float(w)/d.width:1.f),f.scaleY*(f.displayMotion?float(h)/d.height:1.f),jx,jy},
   {f.threshold,f.tcScale,f.reactScale,f.reactMax},{f.frameTimeMs,f.cameraScale>0?f.cameraScale:f.halfLifeMs,float(w)/d.width,float(h)/d.height},
-  {(f.linearZ?1:f.reversedZ?2:0)|(f.reactive.image?8:0)|(f.displayMotion?128:0)|(f.composition.image?256:0)|
+  {(f.linearZ?1:f.reversedZ?2:0)|(f.reactive.image?8:0)|(f.adaptiveWindow?0:64)|(f.displayMotion?128:0)|(f.composition.image?256:0)|
    (f.autoExposure?512:0)|(f.exposure.image?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,1,0}};
     pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
  if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
@@ -269,6 +271,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  mark(3);
  int pass=varying?2:6;
  if(guard)pass=varying?8:9;
+ else if(!varying&&d.hdr&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=7;
  else if(!varying&&f.kernel!=K::Reference&&f.automatic==Reactive::Off&&!f.reactive.image&&!f.composition.image){
   // HDR reuses the full Pair shader. For LDR keep only the external
   // mask branches, avoiding the Arc cost of the full composition path.

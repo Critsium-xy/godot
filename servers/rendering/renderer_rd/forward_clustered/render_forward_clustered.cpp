@@ -901,8 +901,15 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	}
 
 	float luminance_multiplier = rd.is_valid() ? rd->get_luminance_multiplier() : 1.0;
+	float upscale_ratio = 1.0f;
+	if (!p_no_fog && rd.is_valid() && rd->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR && p_screen_size == rd->get_internal_size()) {
+		const Size2i target_size = rd->get_target_size();
+		if (p_screen_size.x > 0 && target_size.x > p_screen_size.x) {
+			upscale_ratio = float(target_size.x) / float(p_screen_size.x);
+		}
+	}
 
-	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers[uniform_buffer_index], get_debug_draw_mode(), env, reflection_probe_instance, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, luminance_multiplier, p_opaque_render_buffers, p_apply_alpha_multiplier);
+	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers[uniform_buffer_index], get_debug_draw_mode(), env, reflection_probe_instance, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, luminance_multiplier, p_opaque_render_buffers, p_apply_alpha_multiplier, upscale_ratio);
 
 	// now do implementation UBO
 
@@ -2928,12 +2935,30 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 			rb_data->nekosr->timestamp(true);
 			const bool path_traced = p_dlss_rr.skip_mvec_decode;
 			RID velocity = rb->get_velocity_buffer(false, 0);
+			RID composition;
 			if (!path_traced) {
 				velocity = rb->create_texture(SNAME("NekoSR"), SNAME("motion"), RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+				composition = rb->create_texture(SNAME("NekoSR"), SNAME("composition"), RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+				RID color_for_mask = rb_data->nekosr->get_opaque_texture();
+				if (color_for_mask.is_null()) {
+					color_for_mask = rb->get_internal_texture(0);
+				}
+				RID normal_roughness_for_mask = rb_data->has_normal_roughness() ? rb_data->get_normal_roughness(0) : RID();
+				RID specular_for_mask = rb_data->has_specular() ? rb_data->get_specular(0) : RID();
+				RID hit_dist_for_mask = p_dlss_rr.active ? p_dlss_rr.specular_hit_dist : RID();
+#ifdef RAYTRACING_ENABLED
+				if (hit_dist_for_mask.is_null() && rb_data->ss_effects_data.rt_reflections_active && rb->has_texture(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS_HIT_DIST)) {
+					hit_dist_for_mask = rb->get_texture_slice(RB_SCOPE_RT_REFLECTIONS, RB_RT_REFLECTIONS_HIT_DIST, 0, 0);
+				}
+#endif
 				if (velocity.is_valid() && !motion_vectors_store->process(rb,
 							p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-							p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, velocity)) {
+							p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
+							velocity, composition, color_for_mask, normal_roughness_for_mask,
+							specular_for_mask, hit_dist_for_mask,
+							p_render_data->scene_data->z_near, p_render_data->scene_data->z_far, p_render_data->scene_data->cam_orthogonal)) {
 					velocity = RID();
+					composition = RID();
 				}
 			}
 			RID exposure;
@@ -2947,7 +2972,7 @@ void RenderForwardClustered::_render_3d_upscaling(const RenderDataRD *p_render_d
 					exposure_scale *= environment_get_exposure(p_render_data->environment);
 				}
 			}
-			const bool queued = rb_data->nekosr->enqueue(p_render_data, velocity, exposure, exposure_scale, path_traced, p_time_step);
+			const bool queued = rb_data->nekosr->enqueue(p_render_data, velocity, exposure, exposure_scale, path_traced, p_time_step, composition);
 			rb_data->nekosr->timestamp(false);
 			RD::get_singleton()->draw_command_end_label();
 			if (queued) {

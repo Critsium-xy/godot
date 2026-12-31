@@ -15,7 +15,7 @@ layout(push_constant) uniform Config {
 #define depthCount pc.meta.y
 layout(std430,binding=0) buffer Records {uvec2 records[];};
 layout(std430,binding=1) buffer Vectors {uint velocity[];};
-layout(std430,binding=2) buffer Stationary {uvec4 still[];};
+layout(std430,binding=2) buffer Stationary {uvec2 still[];};
 layout(std430,binding=3) buffer Lighting {uint jobs[];};
 layout(std430,binding=4) readonly buffer Positions {vec4 positions[8];int baseOffset[8];};
 layout(constant_id=0) const bool variableSize=false;
@@ -40,9 +40,18 @@ vec2 scaleAt(int k){return !variableSize?vec2(1.):positions[k].zw/vec2(low);}
 vec2 locate(vec2 p,int k){return variableSize?(p+.5)*scaleAt(k)-.5-positions[k].xy:p-positions[k].xy;}
 bool validAt(ivec2 x,int k){return all(greaterThanEqual(x,ivec2(0)))&&all(lessThan(x,extentAt(k)));}
 bool inside(ivec2 x){return all(greaterThanEqual(x,ivec2(0)))&&all(lessThan(x,low));}
+int tiled2D(ivec2 q,int width){
+    int tilesX=(width+3)>>2;
+    int tile=(q.y>>2)*tilesX+(q.x>>2);
+    int sub=((q.y&2)<<2)|((q.x&2)<<1)|((q.y&1)<<1)|(q.x&1);
+    return (tile<<4)|sub;
+}
+int tiledArea(ivec2 d){
+    return ((d.x+3)>>2)*((d.y+3)>>2)*16;
+}
 int indexOf(ivec2 p,int k){
     ivec2 d=extentAt(k),q=clamp(p,ivec2(0),d-1);
-    return baseOffset[k]+q.y*d.x+q.x;
+    return baseOffset[k]+tiled2D(q,d.x);
 }
 #if HDR
 // Positive linear radiance in RGB9E5, independent of per-frame pre-exposure.
@@ -69,7 +78,7 @@ float lumin(vec3 v){
 }
 int scratchStart(){
     ivec2 counts=(low+7)/8;
-    return 1+counts.x*counts.y+(path==5?low.x*low.y:0);
+    return 1+counts.x*counts.y+(path==5?tiledArea(low):0);
 }
 int fitIndex(int i){
     ivec2 counts=(low+7)/8;

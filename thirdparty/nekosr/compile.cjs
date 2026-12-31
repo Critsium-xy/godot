@@ -7,8 +7,9 @@ for(const [i,defs] of ['','#define COMPACT 1','#define HDR 1'].entries()){
  for(const pass of ['input','light','resolve','sharpen','meter','plain','fast','guard']){
   const special=['plain','fast','guard'].includes(pass)
   const src=special?'resolve':pass
-  const flags=special?'#define '+pass.toUpperCase()+' 1\n':''
-  const code='#version 450\n'+defs+'\n'+flags+read('common.glsl')+'\n'+(pass=='resolve'?read('layers.glsl')+'\n':'')+read(src+'.comp')
+  const flags=special?('#define '+pass.toUpperCase()+' 1\n'+(pass=='fast'?'#define KEEP_OPTIONS 1\n':'')):''
+  const needLayers=(pass=='resolve'||pass=='fast')
+  const code='#version 450\n'+defs+'\n'+flags+read('common.glsl')+'\n'+(needLayers?read('layers.glsl')+'\n':'')+read(src+'.comp')
   const words=glsl.compileGLSL(code,'compute')
   if(process.env.PL_SPV)fs.writeFileSync(path.join(process.env.PL_SPV,pass+i+'.spv'),Buffer.from(words.buffer,words.byteOffset,words.byteLength))
   h+='static const uint32_t '+pass+i+'[]={\n'

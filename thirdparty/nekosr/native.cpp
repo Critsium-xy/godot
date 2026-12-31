@@ -30,6 +30,7 @@ Context *create(const Config &cfg) noexcept {
 		info.maxInput = {cfg.w, cfg.h};
 		info.output = {cfg.out_w, cfg.out_h};
 		info.encoding = phaselab::Encoding::Hdr9e5;
+		info.history = 8;
 		info.framesInFlight = cfg.slots;
 		info.allowSharpening = true;
 		if (phaselab::create(info, &ctx->vk) == VK_SUCCESS) {
@@ -39,7 +40,7 @@ Context *create(const Config &cfg) noexcept {
 #endif
 #ifdef D3D12_ENABLED
 	if (cfg.dx) {
-		phaselab12::Config info{(ID3D12Device *)cfg.device, cfg.w, cfg.h, cfg.out_w, cfg.out_h, true, true, 6, cfg.slots};
+		phaselab12::Config info{(ID3D12Device *)cfg.device, cfg.w, cfg.h, cfg.out_w, cfg.out_h, true, true, 8, cfg.slots};
 		// Legacy D3D12 transitions are emitted by RD uniform sets. A native
 		// callback only gets the render graph's enhanced barriers.
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
@@ -105,7 +106,9 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 		d.exposure.view = (VkImageView)f.exposure;
 		d.depth.view = (VkImageView)f.depth;
 		d.motion.view = (VkImageView)f.motion;
+		d.composition.view = (VkImageView)f.composition;
 		d.output = (VkImageView)f.output;
+		d.adaptiveWindow = true;
 		d.depthMode = phaselab::Depth::Reversed;
 		d.nearPlane = f.near_z;
 		d.farPlane = f.far_z;
@@ -145,7 +148,11 @@ static bool dispatch(Context *ctx, const Frame &f, void *cmd, bool validate_only
 		d.exposure = {(ID3D12Resource *)f.exposure, DXGI_FORMAT_R32_FLOAT};
 		d.depth.image = (ID3D12Resource *)f.depth;
 		d.motion = {(ID3D12Resource *)f.motion, DXGI_FORMAT_R16G16_FLOAT};
+		if (f.composition) {
+			d.composition = {(ID3D12Resource *)f.composition, DXGI_FORMAT_R8G8B8A8_UNORM};
+		}
 		d.output = (ID3D12Resource *)f.output;
+		d.adaptiveWindow = true;
 		switch (d.depth.image->GetDesc().Format) {
 			case DXGI_FORMAT_R32G8X24_TYPELESS: d.depth.format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
 			case DXGI_FORMAT_R24G8_TYPELESS: d.depth.format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;

@@ -10,7 +10,7 @@ struct Config {
 	bool dx;
 };
 struct Frame {
-	uint64_t color, depth, motion, opaque, output, exposure;
+	uint64_t color, depth, motion, opaque, output, exposure, composition;
 	uint32_t width, height;
 	uint32_t slot;
 	Mode mode;

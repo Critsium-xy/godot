@@ -38,6 +38,7 @@ MotionVectorsStore::MotionVectorsStore() {
 	Vector<String> modes;
 	modes.push_back("");
 	modes.push_back("#define DECODE_VELOCITY\n");
+	modes.push_back("#define DECODE_VELOCITY\n#define WRITE_SPECULAR_MASK\n");
 
 	motion_shader.initialize(modes);
 	shader_version = motion_shader.version_create();
@@ -51,7 +52,9 @@ MotionVectorsStore::~MotionVectorsStore() {
 
 bool MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 		const Projection &p_current_projection, const Transform3D &p_current_transform,
-		const Projection &p_previous_projection, const Transform3D &p_previous_transform, RID p_decoded) {
+		const Projection &p_previous_projection, const Transform3D &p_previous_transform,
+		RID p_decoded, RID p_specular_mask, RID p_color, RID p_normal_roughness,
+		RID p_separate_specular, RID p_hit_dist, float p_z_near, float p_z_far, bool p_orthogonal) {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL_V(material_storage, false);
 
@@ -60,11 +63,24 @@ bool MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 	Size2i internal_size = p_render_buffers->get_internal_size();
+	const bool write_specular = p_decoded.is_valid() && p_specular_mask.is_valid() && p_color.is_valid();
+	const bool has_normal_roughness = write_specular && p_normal_roughness.is_valid();
+	const bool has_separate_specular = write_specular && p_separate_specular.is_valid();
+	const bool has_hit_dist = write_specular && p_hit_dist.is_valid();
 
 	PushConstant push_constant;
 	{
 		push_constant.resolution[0] = internal_size.width;
 		push_constant.resolution[1] = internal_size.height;
+		push_constant.flags = (has_normal_roughness ? 1u : 0u) |
+				(has_separate_specular ? 2u : 0u) |
+				(has_hit_dist ? 4u : 0u) |
+				(p_orthogonal ? 8u : 0u);
+		push_constant.z_near = MAX(0.0001f, p_z_near);
+		push_constant.z_far = MAX(push_constant.z_near + 0.01f, p_z_far);
+		push_constant.pad[0] = 0.0f;
+		push_constant.pad[1] = 0.0f;
+		push_constant.pad[2] = 0.0f;
 
 		Projection correction;
 		correction.set_depth_correction(true, true, false);
@@ -73,14 +89,24 @@ bool MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 	}
 
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
-	RID shader = motion_shader.version_get_shader(shader_version, p_decoded.is_valid() ? 1 : 0);
+	int mode_index = write_specular ? 2 : (p_decoded.is_valid() ? 1 : 0);
+	RID shader = motion_shader.version_get_shader(shader_version, mode_index);
 	ERR_FAIL_COND_V(shader.is_null(), false);
 
-	if (p_decoded.is_valid() && decode_pipeline.is_null()) {
-		decode_pipeline = RD::get_singleton()->compute_pipeline_create(shader);
+	RID active_pipeline = pipeline;
+	if (write_specular) {
+		if (decode_specular_pipeline.is_null()) {
+			decode_specular_pipeline = RD::get_singleton()->compute_pipeline_create(shader);
+		}
+		active_pipeline = decode_specular_pipeline;
+	} else if (p_decoded.is_valid()) {
+		if (decode_pipeline.is_null()) {
+			decode_pipeline = RD::get_singleton()->compute_pipeline_create(shader);
+		}
+		active_pipeline = decode_pipeline;
 	}
-	RID active_pipeline = p_decoded.is_valid() ? decode_pipeline : pipeline;
 	ERR_FAIL_COND_V(active_pipeline.is_null(), false);
 	RD::get_singleton()->draw_command_begin_label("Motion Vector Store");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -93,7 +119,15 @@ bool MotionVectorsStore::process(Ref<RenderSceneBuffersRD> p_render_buffers,
 		RD::Uniform u_velocity(RD::UNIFORM_TYPE_IMAGE, 1, p_decoded.is_valid() ? p_decoded : velocity);
 
 		RID uniform_set;
-		if (p_decoded.is_valid()) {
+		if (write_specular) {
+			RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ default_sampler, velocity }));
+			RD::Uniform u_spec_mask(RD::UNIFORM_TYPE_IMAGE, 3, p_specular_mask);
+			RD::Uniform u_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ default_sampler, p_color }));
+			RD::Uniform u_norm_rough(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ default_sampler, has_normal_roughness ? p_normal_roughness : p_color }));
+			RD::Uniform u_sep_spec(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ default_sampler, has_separate_specular ? p_separate_specular : p_color }));
+			RD::Uniform u_hit_dist(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_sampler, has_hit_dist ? p_hit_dist : p_color }));
+			uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth, u_velocity, u_source, u_spec_mask, u_color, u_norm_rough, u_sep_spec, u_hit_dist);
+		} else if (p_decoded.is_valid()) {
 			RD::Uniform u_source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ default_sampler, velocity }));
 			uniform_set = uniform_set_cache->get_cache(shader, 0, u_depth, u_velocity, u_source);
 		} else {
