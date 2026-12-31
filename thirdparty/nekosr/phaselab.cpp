@@ -23,7 +23,7 @@ static void sync(VkCommandBuffer cb,VkPipelineStageFlags from,VkPipelineStageFla
 // immutable pipelines and cannot keep a retired device alive.
 struct Pipelines {
     CreateInfo key{};
-    static constexpr unsigned echoBase=11,count=echoBase+6;
+    static constexpr unsigned echoBase=11,qualityLow=echoBase+6,count=qualityLow+1;
     VkPipeline pipeline[count]{};
     ~Pipelines(){for(auto handle:pipeline)if(handle)vkDestroyPipeline(key.device,handle,nullptr);}
 };
@@ -148,7 +148,7 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
             {stages[1][e],true},{stages[2][e],true},{stages[3][e],true},{PL_SHADER(meter0),true},
             {stages[4][e],false},{stages[5][e],false},{stages[6][e],false},{stages[6][e],true},
             {PL_SHADER(echo2),false},{PL_SHADER(echo2),true},{PL_SHADER(pulse2),false},{PL_SHADER(pulse2),true},
-            {PL_SHADER(quality2),false},{PL_SHADER(quality2),true},
+            {PL_SHADER(quality2),false},{PL_SHADER(quality2),true},{PL_SHADER(qualityLow2),false},
         };
         #undef PL_SHADER
         static_assert(sizeof(passes)/sizeof(Pass)==Pipelines::count);
@@ -267,7 +267,9 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     for(int i=0;i<3;i++){
         auto extent=i==2?o:r;
         int pass=i+(varying&&i>0?2:0);
-        if(i==2&&echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+varying;
+        if(i==2&&f.kernel==K::Quality&&!varying&&std::max(pc.timeParams[2],pc.timeParams[3])<.64f)
+            pass=Pipelines::qualityLow;
+        else if(i==2&&echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+varying;
         else if(i==2&&guard)pass=9+varying;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=8;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel!=K::Reference&&

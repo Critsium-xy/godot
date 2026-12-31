@@ -8,13 +8,14 @@ env=dict(os.environ,PL_SPV=str(tmp))
 subprocess.run(['node',str(out.parent/'compile.cjs')],env=env,check=True)
 with (out/'dxil.inl').open('w', newline='\n') as f:
  for e in [0,2]:
-  for stage in ['input','light','resolve','sharpen','meter','lightFixed','resolveFixed','fastFullFixed','guard','guardFixed','plainFixed','fastFixed','pairMaskFixed','fastMaskFixed','echoFixed','echo','pulseFixed','pulse','qualityFixed','quality']:
+  for stage in ['input','light','resolve','sharpen','meter','lightFixed','resolveFixed','fastFullFixed','guard','guardFixed','plainFixed','fastFixed','pairMaskFixed','fastMaskFixed','echoFixed','echo','pulseFixed','pulse','qualityFixed','quality','qualityLowFixed']:
    if e==0 and stage.startswith(('echo','pulse','quality')):continue
    if stage=='plainFixed':f.write('#ifdef PL_DX12_AUDIT\n')
    if e==0 and stage=='pairMaskFixed':f.write('#endif\n')
    n=stage+str(e)
    h=tmp/(n+'.hlsl');obj=tmp/(n+'.dxil')
-   subprocess.run([str(tmp/'translate.exe'),str(tmp/(n.replace('Fixed','')+'.spv')),str(h)],check=True)
+   source='qualityMatch2' if stage=='qualityLowFixed' else n.replace('Fixed','')
+   subprocess.run([str(tmp/'translate.exe'),str(tmp/(source+'.spv')),str(h)],check=True)
    text=h.read_text().replace('cbuffer Config\n','cbuffer Config : register(b0)\n')
    h.write_text(text)
    subprocess.run([dxc,'-T','cs_6_0','-E','main','-HV','2018','-O3','-Qstrip_debug','-Qstrip_reflect','-D','SPIRV_CROSS_CONSTANT_ID_0='+('false' if 'Fixed' in n else 'true'),'-D','SPIRV_CROSS_CONSTANT_ID_1=4','-Fo',str(obj),str(h)],check=True)

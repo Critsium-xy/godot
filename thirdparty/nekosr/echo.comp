@@ -1,3 +1,8 @@
+#ifdef REUSE_TAPS
+#define UNROLL_TAPS [[unroll]]
+#else
+#define UNROLL_TAPS
+#endif
 // Default, Performance and Quality reconstruct fractional coverage along a dilated
 // foreground track. Treat background taps on the same ray as coverage rather
 // than rejecting the whole history when jitter lands on a different surface.
@@ -20,7 +25,7 @@ void main(){
     vec3 lo=vec3(1.e9),hi=vec3(0.),base=vec3(0.);
     vec4 sum=vec4(0.);
     uint repeated=(pc.flags.x&16384)!=0?256u:1u;
-    for(int j=0;j<4;j++){
+    UNROLL_TAPS for(int j=0;j<4;j++){
         ivec2 u=b+ivec2(j&1,j>>1);
         int ix=indexOf(u,0);
         uvec2 rec=records[ix];
@@ -48,23 +53,44 @@ void main(){
     // Reconstruct all eight jitter phases. A phase leaving the
     // window is replaced by the identical phase, including at thin wires.
     if(!variableSize&&staticAge>=7u&&frame>=7){
-        // As input approaches native resolution, approximate pixel coverage
-        // with a broader kernel. Use the smaller axis for rounded extents.
-        float nativeWeight=smoothstep(.80,1.,min(pc.timeParams.z,pc.timeParams.w));
-        float fixedSigma=mix(sigma,mix(.47,.53,s),nativeWeight);
-        fall=.72134752/(fixedSigma*fixedSigma);
-        vec4 complete=vec4(0.);
-        for(int k=0;k<8;k++){
-            vec2 q=target-positions[k].xy;
-            ivec2 t=ivec2(floor(q+.5));
-            int ix=indexOf(t,k);
-            vec2 r=vec2(t)-q;
-            float w=exp2(-fall*dot(r,r));
-            vec3 observation=rgb(records[ix].x);
-            complete+=vec4(observation,1.)*w;
+#ifdef LOW_SCALE
+        // Age 7 implies a fixed mass of 2. Store the stability setting in
+        // those seven spare bits. Non-hundredth settings always recompute.
+        uvec2 saved=still[readBase+ti];
+        uint tag=uint(round(100.*s));
+        bool cacheable=s==float(tag)/100.;
+        uint lockBits=7u|((cacheable?tag:127u)<<3u);
+#else
+        const uint lockBits=135u;
+#endif
+        uint packed;
+        vec3 fixedColor;
+#ifdef LOW_SCALE
+        if(cacheable&&(saved.y&1023u)==lockBits){
+            packed=saved.x;
+            fixedColor=rgb(packed);
+        }else
+#endif
+        {
+            // As input approaches native resolution, approximate pixel coverage
+            // with a broader kernel. Use the smaller axis for rounded extents.
+            float nativeWeight=smoothstep(.80,1.,min(pc.timeParams.z,pc.timeParams.w));
+            float fixedSigma=mix(sigma,mix(.47,.53,s),nativeWeight);
+            fall=.72134752/(fixedSigma*fixedSigma);
+            vec4 complete=vec4(0.);
+            for(int k=0;k<8;k++){
+                vec2 q=target-positions[k].xy;
+                ivec2 t=ivec2(floor(q+.5));
+                int ix=indexOf(t,k);
+                vec2 r=vec2(t)-q;
+                float w=exp2(-fall*dot(r,r));
+                vec3 observation=rgb(records[ix].x);
+                complete+=vec4(observation,1.)*w;
+            }
+            fixedColor=complete.rgb/max(complete.w,.0001);
+            packed=encode(fixedColor);
         }
-        vec3 fixedColor=complete.rgb/max(complete.w,.0001);
-        still[(area-readBase)+ti]=uvec2(encode(fixedColor),(floatBitsToUint(z)&0xfffffc00u)|135u);
+        still[(area-readBase)+ti]=uvec2(packed,(floatBitsToUint(z)&0xfffffc00u)|lockBits);
         storeResolved(id,ti,target,center,fixedColor);
         return;
     }
@@ -81,7 +107,33 @@ void main(){
                 (1.-smoothstep(.01,.55,risk));
     if(trust<.05)count=min(count,5);
 #endif
-    if(detail<.035&&!edge&&hint.a<.02)count=min(count,1);
+    bool flatPatch=detail<.035&&!edge&&hint.a<.02;
+    if(flatPatch)count=min(count,1);
+#ifdef LOW_SCALE
+    // Skip tracing only when both reprojected grids agree with the uniform footprint.
+    if(flatPatch&&frame>0&&!fixedPixel&&all(equal(lo,hi))){
+        vec2 oldPoint=vec2(id)+mv/pc.timeParams.zw;
+        ivec2 t1=ivec2(floor(locate(target+mv,1)+.5));
+        if(validAt(t1,1)&&all(greaterThanEqual(oldPoint,vec2(0.)))&&all(lessThan(oldPoint,vec2(dim-1)))){
+            uint packed=records[center].x;
+            int nearest=tiled2D(ivec2(floor(oldPoint+.5)),dim.x);
+            if(still[readBase+nearest].x==packed&&records[indexOf(t1,1)].x==packed){
+                still[(area-readBase)+ti]=uvec2(packed,(floatBitsToUint(z)&0xfffffc00u)|64u);
+                storeResolved(id,ti,target,center,lo);
+                return;
+            }
+        }
+    }
+    // Fade out before handing off to the regular Quality kernel at 64%.
+    float lowWeight=(1.-smoothstep(.50,.64,max(pc.timeParams.z,pc.timeParams.w)));
+    float freeMotion=(1.-smoothstep(.045,0.36,speed))*(1.-smoothstep(.045,0.49,divergence));
+    float reliability=lowWeight*freeMotion*(1.-max(mask,.65*hint.x));
+    float sharpEdge=smoothstep(.04,.55,detail);
+    float lightSafe=1.-lighting*(1.-0.82*sharpEdge);
+    reliability*=lightSafe;
+    if(frame<2||fixedPixel)reliability=0.;
+    sigma-=.012*reliability;
+#endif
     if(fixedPixel&&frame>0)count=0;
     if(speed>3.)count=min(count,3);
     if(speed>12.)count=min(count,1);
@@ -109,7 +161,7 @@ void main(){
 #endif
         float best=0.;
         int chosen=0;
-        for(int t=0;t<TAPS;t++){
+        UNROLL_TAPS for(int t=0;t<TAPS;t++){
             ivec2 u=tap+t*stepDir;
             vec2 delta=(vec2(u)-q)/scale;
             float w=age*exp2(-movingFall*dot(delta,delta));
@@ -151,6 +203,10 @@ void main(){
     if(fixedPixel&&frame>0){
         uvec2 prior=still[readBase+ti];
         float prevMass=float(prior.y&1016u)*(1./64.);
+#ifdef QUALITY
+        // The first mixed-size frame can still read a low-scale lock tag.
+        if((prior.y&7u)==7u)prevMass=2.;
+#endif
         vec3 histColor=rgb(prior.x);
         float lumDiff=abs(dot(histColor-base,vec3(.2126,.7152,.0722)));
         float shift=length(histColor-clamp(histColor,lo,hi))/(.25+length(hi));
@@ -164,8 +220,23 @@ void main(){
     }else if(frame>0&&all(greaterThanEqual(old,vec2(0.)))&&all(lessThan(old,vec2(dim-1)))){
         ivec2 prior=ivec2(floor(old));
         vec4 history=vec4(0.);
-        for(int j=0;j<4;j++){
+#ifdef LOW_SCALE
+        vec3 rawHistory=vec3(0.),amin=vec3(1.e9),amax=vec3(0.);
+        float depthMatch=0.;
+        vec2 subpos=fract(old);
+        vec2 curvature=subpos*(1.-subpos);
+#ifdef REUSE_TAPS
+        ivec2 side=ivec2(greaterThanEqual(subpos,vec2(.5)));
+        ivec2 stepXY=1-2*side,anchor=prior+side;
+        vec3 hc=vec3(0.),hx=vec3(0.),hy=vec3(0.);
+#endif
+#endif
+        UNROLL_TAPS for(int j=0;j<4;j++){
+#ifdef REUSE_TAPS
+            ivec2 u=anchor+stepXY*ivec2(j&1,j>>1);
+#else
             ivec2 u=prior+ivec2(j&1,j>>1);
+#endif
             vec2 bw=1.-abs(vec2(u)-old);
             uvec2 h=still[readBase+tiled2D(u,dim.x)];
             float dz=abs(uintBitsToFloat(h.y&0xfffffc00u)*depthInv-1.);
@@ -173,7 +244,18 @@ void main(){
             // Allow a geometry transition only when the two trajectories agree.
             float aligned=(1.-smoothstep(.02,.28,divergence))*(1.-smoothstep(.6,2.4,speed));
             float w=max(g,aligned*.55)*bw.x*bw.y;
-            history+=vec4(rgb(h.x),1.)*w;
+            vec3 hist=rgb(h.x);
+            history+=vec4(hist,1.)*w;
+#ifdef LOW_SCALE
+            depthMatch+=g*bw.x*bw.y;
+            amin=min(amin,hist);amax=max(amax,hist);
+            rawHistory+=hist*(bw.x*bw.y);
+#ifdef REUSE_TAPS
+            if(j==0)hc=hist;
+            if(j==1)hx=hist;
+            if(j==2)hy=hist;
+#endif
+#endif
         }
         vec3 prev=history.rgb/max(.0001,history.w);
         vec3 historyLo=min(lo,col),historyHi=max(hi,col);
@@ -184,7 +266,51 @@ void main(){
         float detailWeight=1.-.12*smoothstep(.55,1.,detail)*smoothstep(.8,3.,speed);
         blend*=detailWeight;
         blend*=1.-.62*smoothstep(.4,1.8,divergence);
-        col=mix(col,clamp(prev,historyLo-cushion,historyHi+cushion),blend);
+        vec3 baseline=mix(col,clamp(prev,historyLo-cushion,historyHi+cushion),blend);
+#ifdef LOW_SCALE
+        float carry=reliability*(1.-.53*danger);
+        if(carry>.001){
+            // Compensate bilinear blur with a bounded second difference.
+            float hole=1.-smoothstep(.10,1.4,sum.w);
+#ifdef REUSE_TAPS
+            vec3 cx=hc-hx,cy=hc-hy;
+            vec3 ox=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(stepXY.x,0),ivec2(0),dim-1),dim.x)].x);
+            vec3 oy=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(0,stepXY.y),ivec2(0),dim-1),dim.x)].x);
+            cx+=hc-ox;cy+=hc-oy;
+            vec3 correction=cx*curvature.x+cy*curvature.y;
+#else
+            ivec2 c=ivec2(floor(old+.5));
+            vec3 sx=rgb(still[readBase+tiled2D(min(c+ivec2(1,0),dim-1),dim.x)].x)+rgb(still[readBase+tiled2D(max(c-ivec2(1,0),ivec2(0)),dim.x)].x);
+            vec3 sy=rgb(still[readBase+tiled2D(min(c+ivec2(0,1),dim-1),dim.x)].x)+rgb(still[readBase+tiled2D(max(c-ivec2(0,1),ivec2(0)),dim.x)].x);
+            vec3 centerCol=rgb(still[readBase+tiled2D(c,dim.x)].x);
+            vec3 correction=(2.*centerCol-sx)*curvature.x+(2.*centerCol-sy)*curvature.y;
+#endif
+            rawHistory=clamp(rawHistory+.55*correction,amin,amax);
+            float outlier=length(rawHistory-clamp(rawHistory,historyLo,historyHi))/(.13+length(max(rawHistory,historyHi)));
+            vec3 h0=clamp(rawHistory,historyLo-cushion,historyHi+cushion);
+            float keep=1.-0.25*smoothstep(.10,.65,outlier);
+            float amount=0.54*mix(keep,0.,0.81*smoothstep(.40,1.0,outlier)*(1.-sharpEdge));
+            vec3 improved=mix(h0,rawHistory,amount);
+            float discontinuity=smoothstep(.045,.40,outlier);
+            carry*=1.-0.67*discontinuity;
+            carry*=1.-lighting*discontinuity*.85;
+            // Test for genuine change in the opposite direction to history clamping.
+            // New evidence can lie outside all four prior reconstructed colors.
+            vec3 surprise=col-clamp(col,amin,amax);
+            float novel=length(surprise)/(.16+length(max(amax,col)));
+            float noDepth=1.-smoothstep(.02,.62,depthMatch);
+            float change=smoothstep(0.07,0.32,novel);
+            float newDepth=1.-smoothstep(.01,.42,depthMatch);
+            float localGuard=max(0.9*noDepth*mix(0.1,1.,change),
+                              0.86*change*max(lighting,newDepth));
+            carry*=1.-localGuard;
+            float strength=clamp(0.825+(s-.5)*.29+0.08*(hole-.5),.2,.94);
+            float gate=mix(1.,smoothstep(.04,.7,history.w),0.2);
+            float mixNew=clamp(carry*gate,0.,1.);
+            baseline=mix(baseline,mix(col,improved,strength),mixNew);
+        }
+#endif
+        col=baseline;
     }
     uint meta=(floatBitsToUint(z)&0xfffffc00u)|(uint(clamp(round(mass*8.),0.,127.))<<3u)|staticAge;
     still[(area-readBase)+ti]=uvec2(encode(col),meta);

@@ -52,7 +52,7 @@ struct Pipelines {
  Config key;
  ComPtr<ID3D12RootSignature> root;
  static constexpr unsigned echoBase=14; // Includes reserved audit slots 10 through 13.
- static constexpr unsigned presetCount=6; // Fixed and variable input extents for each preset.
+ static constexpr unsigned presetCount=7; // Three fixed/variable pairs and the low-scale Quality specialization.
  ComPtr<ID3D12PipelineState> states[echoBase+presetCount];
 };
 struct Context {
@@ -134,7 +134,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
 #endif
     },
    };
-   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2),BC(qualityFixed2),BC(quality2)};
+   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2),BC(qualityFixed2),BC(quality2),BC(qualityLowFixed2)};
   #undef BC
    for(unsigned j=0;j<Context::pipelineCount;j++){
    #ifndef PL_DX12_AUDIT
@@ -291,7 +291,9 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  run(varying?1:5,w,h);
  mark(3);
  int pass=varying?2:6;
- if(echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+int(varying);
+ if(f.kernel==K::Quality&&!varying&&std::max(pc.time[2],pc.time[3])<.64f)
+  pass=Pipelines::echoBase+Pipelines::presetCount-1;
+ else if(echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+int(varying);
  else if(guard)pass=varying?8:9;
  else if(!varying&&d.hdr&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=7;
  else if(!varying&&f.kernel!=K::Reference&&f.automatic==Reactive::Off&&!f.reactive.image&&!f.composition.image){

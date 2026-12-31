@@ -195,6 +195,21 @@ func check_presets():
 			verify(current.mode == mode and current.active and current.external_exposure and current.sharpness > 0, "Mixed extent dispatch failed")
 			verify(current.allocations == stats.allocations and current.resets == stats.resets, "Mixed extents lost history")
 			verify(vp.get_texture().get_image().get_pixel(480, 430).b > 0.1, "Invalid sharpened result")
+		if mode == 6:
+			# Cross the low-scale threshold with a locked history, wait for the
+			# mixed-size window to drain, then change an unquantized setting.
+			for scale in [0.5, 0.64, 0.625, 0.667, 0.5]:
+				vp.scaling_3d_scale = scale
+				vp.nekosr_stability = 0.5
+				for i in range(24):
+					await RenderingServer.frame_post_draw
+				vp.nekosr_stability = 0.373
+				await RenderingServer.frame_post_draw
+				var settled := vp.get_nekosr_stats()
+				verify(settled.active and settled.mode == 6 and is_equal_approx(settled.stability, 0.373), "Quality stability change failed")
+				verify(settled.allocations == stats.allocations and settled.resets == stats.resets, "Quality scale change lost history")
+				verify(vp.get_texture().get_image().get_pixel(480, 430).b > 0.1, "Invalid Quality result after scale change")
+			print("QUALITY_SCALE_CHECK completed")
 		vp.reset_nekosr_history()
 		await RenderingServer.frame_post_draw
 		verify(vp.get_nekosr_stats().resets == stats.resets + 1, "Missing explicit reset")
