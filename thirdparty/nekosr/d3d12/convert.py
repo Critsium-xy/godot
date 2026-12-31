@@ -8,8 +8,8 @@ env=dict(os.environ,PL_SPV=str(tmp))
 subprocess.run(['node',str(out.parent/'compile.cjs')],env=env,check=True)
 with (out/'dxil.inl').open('w', newline='\n') as f:
  for e in [0,2]:
-  for stage in ['input','light','resolve','sharpen','meter','lightFixed','resolveFixed','fastFullFixed','guard','guardFixed','plainFixed','fastFixed','pairMaskFixed','fastMaskFixed','echoFixed','echo','pulseFixed','pulse']:
-   if e==0 and stage.startswith(('echo','pulse')):continue
+  for stage in ['input','light','resolve','sharpen','meter','lightFixed','resolveFixed','fastFullFixed','guard','guardFixed','plainFixed','fastFixed','pairMaskFixed','fastMaskFixed','echoFixed','echo','pulseFixed','pulse','qualityFixed','quality']:
+   if e==0 and stage.startswith(('echo','pulse','quality')):continue
    if stage=='plainFixed':f.write('#ifdef PL_DX12_AUDIT\n')
    if e==0 and stage=='pairMaskFixed':f.write('#endif\n')
    n=stage+str(e)

@@ -56,9 +56,9 @@ struct Dispatch {
     VkBuffer exposureResult{};
     bool displayMotion=false; // Motion texture and post-scale units both use output resolution.
  // Pair only. Reference keeps the generic 6.9 shader. Fast uses shorter split tracks.
- enum class Kernel : unsigned { Auto, Reference, Fast, Echo, Pulse };
+ enum class Kernel : unsigned { Auto, Reference, Fast, Echo, Pulse, Quality };
  Kernel kernel=Kernel::Auto;
- float stability=0.5f; // Echo and Pulse only, [0,1].
+ float stability=0.5f; // Echo, Pulse and Quality, [0,1].
 };
 struct Context;
 VkResult create(const CreateInfo&,Context**) noexcept;

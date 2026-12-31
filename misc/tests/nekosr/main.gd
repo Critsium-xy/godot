@@ -93,7 +93,7 @@ func check_features():
 	panel.layers = 4
 	var solid := box(Vector3(-3, 0, 0), Vector3(1.5, 2, 0.1), Color(1, 0.3, 0.1))
 	solid.layers = 4
-	for mode in [2, 0, 3, 4, 5, 1]:
+	for mode in [2, 0, 3, 4, 5, 6, 1]:
 		overlay.nekosr_mode = mode
 		if mode == 4:
 			overlay.msaa_3d = Viewport.MSAA_2X
@@ -112,7 +112,7 @@ func check_features():
 	cam.projection = Camera3D.PROJECTION_ORTHOGONAL
 	cam.size = 7.5
 	overlay.msaa_3d = Viewport.MSAA_4X
-	for mode in [1, 4, 5]:
+	for mode in [1, 4, 5, 6]:
 		panel.visible = true
 		overlay.nekosr_mode = mode
 		overlay.nekosr_stability = 0.75
@@ -146,20 +146,28 @@ func check_features():
 	await RenderingServer.frame_post_draw
 	verify(vp.get_nekosr_stats().mode == 3, "Project default not restored")
 
-func check_echo():
+func check_presets():
 	var vp := get_viewport()
-	verify(ProjectSettings.property_get_revert("rendering/scaling_3d/nekosr_mode") == 4, "Expected Echo as the engine default")
+	verify(ProjectSettings.property_get_revert("rendering/scaling_3d/nekosr_mode") == 4, "Unexpected engine preset")
+	var mode_hint := ""
+	for property in vp.get_property_list():
+		if property.name == "nekosr_mode":
+			mode_hint = property.hint_string
+	verify(mode_hint == "Use Project Setting:-1,Default:4,Performance:5,Quality:6", "Unexpected viewport preset list")
+	verify(vp.nekosr_sharpness == -1.0, "Expected inherited sharpening")
+	vp.nekosr_sharpness = -0.1
+	verify(vp.nekosr_sharpness == -1.0, "Negative sharpening should select inheritance")
 	var attrs := CameraAttributesPractical.new()
 	attrs.auto_exposure_enabled = true
 	camera.attributes = attrs
-	for mode in [4, 5]:
+	for mode in [4, 5, 6]:
 		vp.nekosr_mode = mode
 		vp.nekosr_stability = 0.5
 		vp.fsr_sharpness = 2.0
 		for i in range(24):
 			await RenderingServer.frame_post_draw
 		var stats := vp.get_nekosr_stats()
-		verify(stats.active and stats.mode == mode and stats.external_exposure, "Missing Echo/Pulse dispatch or exposure")
+		verify(stats.active and stats.mode == mode and stats.external_exposure, "Missing preset dispatch or exposure")
 		# The same static scene should change with the reconstruction filter.
 		# Sample the same jitter phase, with output sharpening disabled.
 		var samples: Array[PackedByteArray] = []
@@ -171,6 +179,13 @@ func check_echo():
 			verify(tuned.stability == value and tuned.resets == stats.resets, "Stability change lost history")
 			samples.append(vp.get_texture().get_image().get_data())
 		verify(samples[0] != samples[1], "Stability did not change the output")
+		vp.nekosr_sharpness = 0.2
+		await RenderingServer.frame_post_draw
+		var sharpened := vp.get_nekosr_stats()
+		verify(is_equal_approx(sharpened.sharpness, 0.162) and vp.fsr_sharpness == 2.0, "Independent sharpening failed")
+		vp.nekosr_sharpness = -1.0
+		await RenderingServer.frame_post_draw
+		verify(vp.get_nekosr_stats().sharpness == 0, "Legacy sharpening fallback failed")
 		vp.fsr_sharpness = 0.2
 		for scale in [0.71, 0.6, 0.75, 0.5]:
 			vp.scaling_3d_scale = scale
@@ -183,8 +198,20 @@ func check_echo():
 		vp.reset_nekosr_history()
 		await RenderingServer.frame_post_draw
 		verify(vp.get_nekosr_stats().resets == stats.resets + 1, "Missing explicit reset")
-		print("ECHO_CHECK mode=", mode, " stability, exposure, DRS and reset checked")
+		print("PRESET_CHECK mode=", mode, " stability, exposure, DRS and reset checked")
 	camera.attributes = null
+	vp.scaling_3d_scale = 1.0
+	vp.nekosr_stability = 0.5
+	ProjectSettings.set_setting("rendering/scaling_3d/nekosr_mode", 6)
+	vp.nekosr_mode = -1
+	for mode in [6, 4, 5]:
+		if mode != 6:
+			vp.nekosr_mode = mode
+		for i in range(24):
+			await RenderingServer.frame_post_draw
+		var native := vp.get_nekosr_stats()
+		verify(native.active and native.mode == mode and native.capacity == Vector2i(vp.get_visible_rect().size), "Native AA dispatch failed")
+		verify(vp.get_texture().get_image().get_pixel(480, 430).b > 0.1, "Invalid native AA output")
 
 func _ready():
 	add_child(camera)
@@ -286,7 +313,7 @@ func _ready():
 			if sample.b < .2 or (frame in [68, 119, 131] and sample.g < .6):
 				failed = true
 	await check_features()
-	await check_echo()
+	await check_presets()
 	# Callback references must not keep an explicitly disabled render loop alive.
 	RenderingServer.render_loop_enabled = false
 	for i in range(12):

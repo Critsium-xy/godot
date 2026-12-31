@@ -52,7 +52,8 @@ struct Pipelines {
  Config key;
  ComPtr<ID3D12RootSignature> root;
  static constexpr unsigned echoBase=14; // Includes reserved audit slots 10 through 13.
- ComPtr<ID3D12PipelineState> states[echoBase+4];
+ static constexpr unsigned presetCount=6; // Fixed and variable input extents for each preset.
+ ComPtr<ID3D12PipelineState> states[echoBase+presetCount];
 };
 struct Context {
  Config cfg;
@@ -133,7 +134,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
 #endif
     },
    };
-   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2)};
+   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2),BC(qualityFixed2),BC(quality2)};
   #undef BC
    for(unsigned j=0;j<Context::pipelineCount;j++){
    #ifndef PL_DX12_AUDIT
@@ -144,7 +145,8 @@ HRESULT create(const Config& d,Context** out) noexcept {
     check(dev->CreateComputePipelineState(&state,IID_PPV_ARGS(&c->shared->states[j])));
    }
    if(d.hdr){
-    for(unsigned j=0;j<4;j++){
+    static_assert(sizeof(echoPrograms)/sizeof(*echoPrograms)==Pipelines::presetCount);
+    for(unsigned j=0;j<Pipelines::presetCount;j++){
      D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
      state.pRootSignature=c->shared->root.Get();
      state.CS=echoPrograms[j];
@@ -195,10 +197,10 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
     !addHeap(f.restoreSamplers,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)||!std::isfinite(f.reactiveGain)||f.reactiveGain<0)return E_INVALIDARG;
  using K=Frame::Kernel;
  bool guard=f.automatic==Reactive::Guard;
- bool echo=f.kernel==K::Echo||f.kernel==K::Pulse;
+ bool echo=f.kernel>=K::Echo&&f.kernel<=K::Quality;
  if(echo&&(!d.hdr||d.history!=8||f.reactive.image||f.automatic!=Reactive::Off||
            !(f.stability>=0&&f.stability<=1)))return E_INVALIDARG;
- if(unsigned(f.kernel)>unsigned(K::Pulse)||(guard&&f.kernel!=K::Auto)||
+ if(unsigned(f.kernel)>unsigned(K::Quality)||(guard&&f.kernel!=K::Auto)||
     (f.kernel==K::Fast&&f.automatic!=Reactive::Off))return E_INVALIDARG;
  if(!w||!h||w>d.maxWidth||h>d.maxHeight||f.slot>=d.framesInFlight||unsigned(f.automatic)>3||
     (f.autoExposure&&f.exposure.image)||!(f.preExposure>0)||(!d.hdr&&f.preExposure!=1)||
@@ -289,7 +291,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  run(varying?1:5,w,h);
  mark(3);
  int pass=varying?2:6;
- if(echo)pass=Pipelines::echoBase+2*int(f.kernel==K::Pulse)+int(varying);
+ if(echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+int(varying);
  else if(guard)pass=varying?8:9;
  else if(!varying&&d.hdr&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=7;
  else if(!varying&&f.kernel!=K::Reference&&f.automatic==Reactive::Off&&!f.reactive.image&&!f.composition.image){

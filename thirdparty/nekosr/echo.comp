@@ -1,4 +1,4 @@
-// Echo and Pulse reconstruct fractional coverage along a dilated
+// Default, Performance and Quality reconstruct fractional coverage along a dilated
 // foreground track. Treat background taps on the same ray as coverage rather
 // than rejecting the whole history when jitter lands on a different surface.
 void main(){
@@ -45,9 +45,14 @@ void main(){
     int area=tiledArea(dim),readBase=(pc.meta.x&1)*area;
     uint staticAge=0u;
     if(!variableSize&&fixedPixel&&(pc.flags.x&131072)!=0&&repeated!=0u)staticAge=min(7u,(still[readBase+ti].y&7u)+1u);
-    // Equal weight across all eight jitter phases. A phase leaving the
+    // Reconstruct all eight jitter phases. A phase leaving the
     // window is replaced by the identical phase, including at thin wires.
     if(!variableSize&&staticAge>=7u&&frame>=7){
+        // As input approaches native resolution, approximate pixel coverage
+        // with a broader kernel. Use the smaller axis for rounded extents.
+        float nativeWeight=smoothstep(.80,1.,min(pc.timeParams.z,pc.timeParams.w));
+        float fixedSigma=mix(sigma,mix(.47,.53,s),nativeWeight);
+        fall=.72134752/(fixedSigma*fixedSigma);
         vec4 complete=vec4(0.);
         for(int k=0;k<8;k++){
             vec2 q=target-positions[k].xy;
@@ -69,6 +74,13 @@ void main(){
     // Route static and flat areas around the multi-frame trajectory.
     float detail=clamp(dot(hi-lo,vec3(.2126,.7152,.0722))/(.12+dot(hi,vec3(.2126,.7152,.0722))),0.,1.);
     int count=min(frame,STEPS);
+#ifdef QUALITY
+    // Only extend a coherent trajectory. Exposure changes, disocclusions
+    // and divergent motion should not collect two more stale samples.
+    float trust=(1.-smoothstep(.065,.60,speed))*(1.-smoothstep(.08,.50,divergence))*
+                (1.-smoothstep(.01,.55,risk));
+    if(trust<.05)count=min(count,5);
+#endif
     if(detail<.035&&!edge&&hint.a<.02)count=min(count,1);
     if(fixedPixel&&frame>0)count=0;
     if(speed>3.)count=min(count,3);
@@ -87,7 +99,14 @@ void main(){
         vec2 r=vec2(tap)-q;
         bool xMajor=abs(r.x)>abs(r.y);
         ivec2 stepDir=xMajor?ivec2(r.x>0.?-1:1,0):ivec2(0,r.y>0.?-1:1);
-        float age=exp2(-float(k)*mix(.13,.012,s))*(1.-risk);
+        float decay=mix(.13,.012,s);
+#ifdef QUALITY
+        decay*=1.-trust;
+#endif
+        float age=exp2(-float(k)*decay)*(1.-risk);
+#ifdef QUALITY
+        if(k>5)age*=smoothstep(.05,.35,trust);
+#endif
         float best=0.;
         int chosen=0;
         for(int t=0;t<TAPS;t++){

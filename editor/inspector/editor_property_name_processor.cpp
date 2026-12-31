@@ -248,6 +248,7 @@ EditorPropertyNameProcessor::EditorPropertyNameProcessor() {
 	// Not used for now as AudioEffectReverb has a `msec` property.
 	//capitalize_string_remaps["msec"] = "(msec)"; // Unit.
 	capitalize_string_remaps["navmesh"] = "NavMesh";
+	capitalize_string_remaps["nekosr"] = "NekoSR";
 	capitalize_string_remaps["nfc"] = "NFC";
 	capitalize_string_remaps["ogv"] = "OGV";
 	capitalize_string_remaps["oidn"] = "OIDN";

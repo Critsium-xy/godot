@@ -322,6 +322,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 
 			p_viewport->render_buffers->nekosr.mode = p_viewport->nekosr_mode;
 			p_viewport->render_buffers->nekosr.stability = p_viewport->nekosr_stability;
+			p_viewport->render_buffers->nekosr.sharpness_override = p_viewport->nekosr_sharpness;
 			p_viewport->render_buffers->nekosr.max_scale = p_viewport->nekosr_max_scale;
 			p_viewport->render_buffers->nekosr.measure = p_viewport->measure_render_time;
 			p_viewport->render_buffers->configure(&rb_config);
@@ -1149,7 +1150,7 @@ void RendererViewport::viewport_set_frame_generation(RID p_viewport, bool p_fram
 void RendererViewport::viewport_set_nekosr_mode(RID p_viewport, int p_mode) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
-	ERR_FAIL_COND(p_mode < -1 || p_mode > 5);
+	ERR_FAIL_COND(p_mode < -1 || p_mode > 6);
 	viewport->nekosr_mode = p_mode;
 	if (viewport->render_buffers.is_valid()) {
 		viewport->render_buffers->nekosr.mode = p_mode;
@@ -1163,6 +1164,20 @@ void RendererViewport::viewport_set_nekosr_stability(RID p_viewport, float p_sta
 	viewport->nekosr_stability = p_stability;
 	if (viewport->render_buffers.is_valid()) {
 		viewport->render_buffers->nekosr.stability = p_stability;
+	}
+}
+
+void RendererViewport::viewport_set_nekosr_sharpness(RID p_viewport, float p_sharpness) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND(!Math::is_finite(p_sharpness) || p_sharpness > 2.0f);
+	// The inspector allows values below the slider minimum to restore inheritance.
+	if (p_sharpness < 0.0f) {
+		p_sharpness = -1.0f;
+	}
+	viewport->nekosr_sharpness = p_sharpness;
+	if (viewport->render_buffers.is_valid()) {
+		viewport->render_buffers->nekosr.sharpness_override = p_sharpness;
 	}
 }
 

@@ -10,24 +10,23 @@ Only when modifying shaders, regenerate both shaders.inl and d3d12/dxil.inl. Set
 
 ## Runtime
 
-Use Forward+ with Vulkan or Direct3D 12. The D3D12 native callback requires enhanced barriers. Select Viewport.SCALING_3D_MODE_NEKOSR (7). On Windows set rendering/scaling_3d/mode.windows to 7 too. The project default rendering/scaling_3d/nekosr_mode is Echo (4). Existing explicit mode values keep their meaning. Projects that used the implicit Pair6 default can set mode 0 to retain it. Set viewport.nekosr_mode to -1 to follow that default, or select a mode independently for each viewport.
+Use Forward+ with Vulkan or Direct3D 12. The D3D12 native callback requires enhanced barriers. Select Viewport.SCALING_3D_MODE_NEKOSR (7). On Windows set rendering/scaling_3d/mode.windows to 7 too. Set rendering/scaling_3d/nekosr_mode for the project or viewport.nekosr_mode per viewport. Use -1 on a viewport to inherit the project setting.
 
-| Value | Mode | Behavior |
+| Value | Preset | Motion reconstruction |
 | --- | --- | --- |
-| 0 | Pair6 | Six scene-linear HDR samples with paired motion tracking |
-| 1 | Layer6 | Accumulates the opaque scene and restores the current transparent layer |
-| 2 | Guard6 | Constrains history to the local color envelope |
-| 3 | Fast6 | Reduces sampling near moving depth boundaries |
-| 4 | Echo | Up to five prior motion samples with two taps each |
-| 5 | Pulse | Up to four prior motion samples with one tap each |
+| 4 | Default | Up to five previous frames with two taps per frame |
+| 5 | Performance | Up to four previous frames with one tap per frame |
+| 6 | Quality | Up to seven previous frames with two taps per frame for coherent slow motion |
 
-Echo and Pulse reuse the existing eight-slot history and output cache. The input pass compares the outgoing slot before overwriting it, only when the old dimensions and jitter match. A matching neighborhood over consecutive frames enables reconstruction from all eight phases. The low depth bit marks a match on opaque backgrounds. Bit 8 serves the same purpose when bits 0 to 7 store coverage. Mixed input sizes use a specialized kernel that reprojects into each historical grid. Both paths share the coverage and sharpening outputs with the earlier modes. PT uses direct motion and a zero composition hint when the optional mask is absent.
+Earlier projects can still load Pair6 (0), Layer6 (1), Guard6 (2) and Fast6 (3). These compatibility paths are hidden from new selections. The project default remains 4.
+
+All three presets reuse the existing eight-slot history and output cache. The input pass compares the outgoing slot before overwriting it, only when the old dimensions and jitter match. A matching neighborhood over consecutive frames enables reconstruction from all eight phases. The low depth bit marks a match on opaque backgrounds. Bit 8 serves the same purpose when bits 0 to 7 store coverage. The static kernel broadens smoothly from 80% to 100% input scale to approximate pixel coverage at native resolution. Mixed input sizes use a specialized kernel that reprojects into each historical grid. Both paths share the coverage and sharpening outputs with the earlier modes. PT uses direct motion and a zero composition hint when the optional mask is absent.
 
 Set viewport.nekosr_stability between 0 (detail) and 1 (stability). New viewports take the project value rendering/scaling_3d/nekosr_stability, initially 0.5. This control changes filter width and history weights without invalidating the history. Modes 0 to 3 ignore it.
 
 Layer6 takes a snapshot after PRE_TRANSPARENT. Raster MSAA resolves its multisampled scene into a dedicated texture. PT uses its single-sample output directly. Any later composition, including clouds drawn after MSAA resolve, enters the current layer. Raster motion decoding fills missing camera vectors. PT supplies its own motion.
 
-A full, single-view RGBA16F scene supports perspective and orthographic reverse Z. The orthographic path converts depth with an affine mapping. The raster and PT paths supply reactive alpha on opaque-background viewports. Transparent backgrounds use alpha for coverage instead. Coverage occupies the low eight depth mantissa bits in history. The resolve follows up to four coverage samples and bounds them by the current footprint. A separate sharpening pass preserves alpha. The Viewport.fsr_sharpness range from 0 to 2 maps to a limited strength from 0.18 to 0. The last adapted camera luminance and exposure scale drive contrast classification when available. The SDK uses internal metering otherwise. Tonemapping remains in the engine.
+A full, single-view RGBA16F scene supports perspective and orthographic reverse Z. The orthographic path converts depth with an affine mapping. The raster and PT paths supply reactive alpha on opaque-background viewports. Transparent backgrounds use alpha for coverage instead. Coverage occupies the low eight depth mantissa bits in history. The resolve follows up to four coverage samples and bounds them by the current footprint. A separate sharpening pass preserves alpha. Set Viewport.nekosr_sharpness to -1 to follow Viewport.fsr_sharpness (default). An explicit range from 0 to 2 maps to a limited strength from 0.18 to 0. The last adapted camera luminance and exposure scale drive contrast classification when available. The SDK uses internal metering otherwise. Tonemapping remains in the engine.
 
 Partial regions, multiview, unsupported devices and failed resource validation use the existing Forward+ FSR2 fallback. Editor and game builds must use matching custom export templates.
 
@@ -41,6 +40,7 @@ Camera or scenario switches, skipped frames, mode changes, MSAA changes, project
     vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_NEKOSR
     vp.nekosr_mode = 4
     vp.nekosr_stability = 0.5
+    vp.nekosr_sharpness = 0.2
     vp.nekosr_max_scale = 0.75
     vp.scaling_3d_scale = 0.5
     RenderingServer.viewport_set_measure_render_time(vp.get_viewport_rid(), true)

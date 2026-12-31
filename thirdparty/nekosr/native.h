@@ -3,7 +3,8 @@
 
 // Narrow interface: no engine, Windows or graphics headers in the public types.
 namespace nekosr {
-enum Mode { PAIR, LAYERS, GUARD, FAST, ECHO, PULSE };
+// Keep 0..3 loadable for previously serialized projects.
+enum Mode { PAIR, LAYERS, GUARD, FAST, ECHO, PULSE, QUALITY };
 struct Config {
 	uint64_t device, physical;
 	uint32_t w, h, out_w, out_h, slots;

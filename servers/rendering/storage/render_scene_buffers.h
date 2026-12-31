@@ -113,6 +113,7 @@ public:
 	// Per-viewport settings and counters live across internal-size changes.
 	struct NekoSRState {
 		float stability = 0.5f;
+		float sharpness_override = -1.0f;
 		int mode = -1;
 		float max_scale = 0.0f;
 		bool measure = false;

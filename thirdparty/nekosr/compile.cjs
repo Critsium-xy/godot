@@ -21,8 +21,8 @@ for(const [i,defs] of ['','#define COMPACT 1','#define HDR 1'].entries()){
  }
 }
 // HDR only. Variable input extents use specialization constant 0.
-for(const [name,steps,taps] of [['echo',5,2],['pulse',4,1]]){
- const flags='#version 450\n#define HDR 1\n#define STEPS '+steps+'\n#define TAPS '+taps+'\n'
+for(const [name,steps,taps] of [['echo',5,2],['pulse',4,1],['quality',7,2]]){
+ const flags='#version 450\n#define HDR 1\n#define STEPS '+steps+'\n#define TAPS '+taps+'\n'+(name==='quality'?'#define QUALITY 1\n':'')
  emit(name+'2',flags+read('common.glsl')+'\n'+read('resolve_output.glsl')+'\n'+read('echo.comp'))
 }
 // DXIL-only alternatives. Keep the Vulkan table and dispatch policy unchanged.

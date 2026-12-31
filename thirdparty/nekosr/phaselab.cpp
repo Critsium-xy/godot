@@ -23,7 +23,7 @@ static void sync(VkCommandBuffer cb,VkPipelineStageFlags from,VkPipelineStageFla
 // immutable pipelines and cannot keep a retired device alive.
 struct Pipelines {
     CreateInfo key{};
-    static constexpr unsigned echoBase=11,count=echoBase+4;
+    static constexpr unsigned echoBase=11,count=echoBase+6;
     VkPipeline pipeline[count]{};
     ~Pipelines(){for(auto handle:pipeline)if(handle)vkDestroyPipeline(key.device,handle,nullptr);}
 };
@@ -148,6 +148,7 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
             {stages[1][e],true},{stages[2][e],true},{stages[3][e],true},{PL_SHADER(meter0),true},
             {stages[4][e],false},{stages[5][e],false},{stages[6][e],false},{stages[6][e],true},
             {PL_SHADER(echo2),false},{PL_SHADER(echo2),true},{PL_SHADER(pulse2),false},{PL_SHADER(pulse2),true},
+            {PL_SHADER(quality2),false},{PL_SHADER(quality2),true},
         };
         #undef PL_SHADER
         static_assert(sizeof(passes)/sizeof(Pass)==Pipelines::count);
@@ -188,10 +189,10 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     if(f.sharpness>0&&!d.allowSharpening)return VK_ERROR_FEATURE_NOT_PRESENT;
     using K=Dispatch::Kernel;
     bool guard=f.automatic==Reactive::Guard;
-    bool echo=f.kernel==K::Echo||f.kernel==K::Pulse;
+    bool echo=f.kernel>=K::Echo&&f.kernel<=K::Quality;
     if(echo&&(d.encoding!=Encoding::Hdr9e5||d.history!=8||f.reactive.view||f.automatic!=Reactive::Off||
               !(f.stability>=0&&f.stability<=1)))return VK_ERROR_INITIALIZATION_FAILED;
-    if(unsigned(f.kernel)>unsigned(K::Pulse)||((guard||f.kernel!=K::Auto)&&d.mode!=Mode::Pair)||
+    if(unsigned(f.kernel)>unsigned(K::Quality)||((guard||f.kernel!=K::Auto)&&d.mode!=Mode::Pair)||
        (guard&&f.kernel!=K::Auto)||(f.kernel==K::Fast&&f.automatic!=Reactive::Off))return VK_ERROR_INITIALIZATION_FAILED;
     if(unsigned(f.automatic)>3||f.autoExposure&&f.exposure.view||
        (f.exposure.view&&(!valid(f.exposure)||f.exposure.view==f.output))||
@@ -266,7 +267,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
     for(int i=0;i<3;i++){
         auto extent=i==2?o:r;
         int pass=i+(varying&&i>0?2:0);
-        if(i==2&&echo)pass=Pipelines::echoBase+2*int(f.kernel==K::Pulse)+varying;
+        if(i==2&&echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+varying;
         else if(i==2&&guard)pass=9+varying;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=8;
         else if(i==2&&!varying&&d.mode==Mode::Pair&&f.kernel!=K::Reference&&

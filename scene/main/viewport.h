@@ -346,6 +346,7 @@ private:
 	bool frame_generation = false;
 	int nekosr_mode = -1;
 	float nekosr_stability = 0.5f;
+	float nekosr_sharpness = -1.0f;
 	float nekosr_max_scale = 0.0f;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
@@ -639,7 +640,9 @@ public:
 	void set_nekosr_mode(int p_mode);
 	int get_nekosr_mode() const;
 	void set_nekosr_stability(float p_stability);
+	void set_nekosr_sharpness(float p_sharpness);
 	float get_nekosr_stability() const;
+	float get_nekosr_sharpness() const;
 	void set_nekosr_max_scale(float p_scale);
 	float get_nekosr_max_scale() const;
 	void reset_nekosr_history();

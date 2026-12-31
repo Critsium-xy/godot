@@ -2885,6 +2885,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_frame_generation", "viewport", "frame_generation"), &RenderingServer::viewport_set_frame_generation);
 	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_mode", "viewport", "mode"), &RenderingServer::viewport_set_nekosr_mode);
 	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_stability", "viewport", "stability"), &RenderingServer::viewport_set_nekosr_stability);
+	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_sharpness", "viewport", "sharpness"), &RenderingServer::viewport_set_nekosr_sharpness);
 	ClassDB::bind_method(D_METHOD("viewport_set_nekosr_max_scale", "viewport", "scale"), &RenderingServer::viewport_set_nekosr_max_scale);
 	ClassDB::bind_method(D_METHOD("viewport_reset_nekosr_history", "viewport"), &RenderingServer::viewport_reset_nekosr_history);
 	ClassDB::bind_method(D_METHOD("viewport_get_nekosr_stats", "viewport"), &RenderingServer::viewport_get_nekosr_stats);
@@ -3887,8 +3888,9 @@ void RenderingServer::init() {
 		// DLSS is only available through NVIDIA Streamline, which is Windows-only.
 		GLOBAL_DEF_NOVAL(PropertyInfo(Variant::INT, "rendering/scaling_3d/mode.windows", PROPERTY_HINT_ENUM, mode_hints_dlss), 0);
 	}
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/scaling_3d/nekosr_mode", PROPERTY_HINT_ENUM, "Pair6,Layer6,Guard6,Fast6,Echo,Pulse"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/scaling_3d/nekosr_mode", PROPERTY_HINT_ENUM, "Default:4,Performance:5,Quality:6"), 4);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/nekosr_stability", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.5f);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/nekosr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01,or_less"), -1.0f);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/scale", PROPERTY_HINT_RANGE, "0.1,2.0,0.0001"), 1.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/scaling_3d/fsr_sharpness", PROPERTY_HINT_RANGE, "0,2,0.01"), 0.2f);
 

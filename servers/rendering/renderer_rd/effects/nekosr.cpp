@@ -11,7 +11,7 @@ namespace RendererRD {
 #if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED)
 static nekosr::Mode nekosr_mode() {
 	int mode = GLOBAL_GET("rendering/scaling_3d/nekosr_mode");
-	return static_cast<nekosr::Mode>(CLAMP(mode, 0, int(nekosr::PULSE)));
+	return mode >= 0 && mode <= int(nekosr::QUALITY) ? static_cast<nekosr::Mode>(mode) : nekosr::ECHO;
 }
 
 // Small zoom and clip-plane changes are already covered by reprojection.
@@ -259,7 +259,8 @@ bool NekoSR::enqueue(const RenderDataRD *p_data, RID p_motion, RID p_exposure, f
 	args.transparent = p_data->transparent_bg;
 	args.reactive = !args.transparent;
 	// Godot sharpness is inverse, from 0 (strongest) to 2 (off).
-	args.sharpness = 0.18f * CLAMP(1.0f - rb->get_fsr_sharpness() * 0.5f, 0.0f, 1.0f);
+	const float sharpness = rb->nekosr.sharpness_override < 0.0f ? rb->get_fsr_sharpness() : rb->nekosr.sharpness_override;
+	args.sharpness = 0.18f * CLAMP(1.0f - sharpness * 0.5f, 0.0f, 1.0f);
 	args.slot = rd->get_recording_frame_slot();
 	Vector2 jitter = cam->taa_jitter * Vector2(size) * 0.5f;
 	args.jitter_x = jitter.x;
