@@ -1,4 +1,4 @@
-#ifdef REUSE_TAPS
+#ifdef STABLE_QUALITY
 #define UNROLL_TAPS [[unroll]]
 #else
 #define UNROLL_TAPS
@@ -53,7 +53,7 @@ void main(){
     // Reconstruct all eight jitter phases. A phase leaving the
     // window is replaced by the identical phase, including at thin wires.
     if(!variableSize&&staticAge>=7u&&frame>=7){
-#ifdef LOW_SCALE
+#ifdef STABLE_QUALITY
         // Age 7 implies a fixed mass of 2. Store the stability setting in
         // those seven spare bits. Non-hundredth settings always recompute.
         uvec2 saved=still[readBase+ti];
@@ -65,7 +65,7 @@ void main(){
 #endif
         uint packed;
         vec3 fixedColor;
-#ifdef LOW_SCALE
+#ifdef STABLE_QUALITY
         if(cacheable&&(saved.y&1023u)==lockBits){
             packed=saved.x;
             fixedColor=rgb(packed);
@@ -100,7 +100,10 @@ void main(){
     // Route static and flat areas around the multi-frame trajectory.
     float detail=clamp(dot(hi-lo,vec3(.2126,.7152,.0722))/(.12+dot(hi,vec3(.2126,.7152,.0722))),0.,1.);
     int count=min(frame,STEPS);
-#ifdef QUALITY
+#ifdef STABLE_QUALITY
+    bool opaqueNow=(pc.flags.x&262144)!=0&&mask<=.025;
+    bool uncovered=false;
+#elif defined(QUALITY)
     // Only extend a coherent trajectory. Exposure changes, disocclusions
     // and divergent motion should not collect two more stale samples.
     float trust=(1.-smoothstep(.065,.60,speed))*(1.-smoothstep(.08,.50,divergence))*
@@ -109,7 +112,7 @@ void main(){
 #endif
     bool flatPatch=detail<.035&&!edge&&hint.a<.02;
     if(flatPatch)count=min(count,1);
-#ifdef LOW_SCALE
+#ifdef STABLE_QUALITY
     // Skip tracing only when both reprojected grids agree with the uniform footprint.
     if(flatPatch&&frame>0&&!fixedPixel&&all(equal(lo,hi))){
         vec2 oldPoint=vec2(id)+mv/pc.timeParams.zw;
@@ -124,15 +127,17 @@ void main(){
             }
         }
     }
-    // Fade out before handing off to the regular Quality kernel at 64%.
-    float lowWeight=(1.-smoothstep(.50,.64,max(pc.timeParams.z,pc.timeParams.w)));
-    float freeMotion=(1.-smoothstep(.045,0.36,speed))*(1.-smoothstep(.045,0.49,divergence));
-    float reliability=lowWeight*freeMotion*(1.-max(mask,.65*hint.x));
-    float sharpEdge=smoothstep(.04,.55,detail);
-    float lightSafe=1.-lighting*(1.-0.82*sharpEdge);
-    reliability*=lightSafe;
-    if(frame<2||fixedPixel)reliability=0.;
-    sigma-=.012*reliability;
+    // Motion coherence, not agreement with this jittered footprint alone,
+    // determines how much of the reprojected detail we can keep.
+    float motionTrust=(1.-smoothstep(.55,2.,speed))*(1.-smoothstep(.15,1.1,divergence));
+    float carry=motionTrust*(1.-mask)*smoothstep(0.,.5,s);
+    if(frame<2||fixedPixel)carry=0.;
+    sigma-=.012*carry;
+    // A high contrast edge can trip the tile's lighting detector each
+    // phase. Let it vote, then test for actual lighting changes per pixel.
+    float phaseRisk=lighting*(1.-.95*smoothstep(.02,.5,detail));
+    float sampleWeight=1.-max(mask,mix(phaseRisk,risk,smoothstep(1.9,5.,speed)));
+    float stable=smoothstep(.5,1.,s);
 #endif
     if(fixedPixel&&frame>0)count=0;
     if(speed>3.)count=min(count,3);
@@ -151,6 +156,9 @@ void main(){
         vec2 r=vec2(tap)-q;
         bool xMajor=abs(r.x)>abs(r.y);
         ivec2 stepDir=xMajor?ivec2(r.x>0.?-1:1,0):ivec2(0,r.y>0.?-1:1);
+#ifdef STABLE_QUALITY
+        float age=sampleWeight;
+#else
         float decay=mix(.13,.012,s);
 #ifdef QUALITY
         decay*=1.-trust;
@@ -158,6 +166,7 @@ void main(){
         float age=exp2(-float(k)*decay)*(1.-risk);
 #ifdef QUALITY
         if(k>5)age*=smoothstep(.05,.35,trust);
+#endif
 #endif
         float best=0.;
         int chosen=0;
@@ -167,6 +176,15 @@ void main(){
             float w=age*exp2(-movingFall*dot(delta,delta));
             int ix=indexOf(u,k);
             uvec2 h=records[ix];
+#ifdef STABLE_QUALITY
+            // A translucent layer can disappear without changing depth.
+            // Discard covered observations and release the recursive history
+            // if the nearest tap in the previous frame was covered.
+            if(opaqueNow&&(h.y&2u)!=0u){
+                if(k==1&&t==0)uncovered=true;
+                w=0.;
+            }
+#endif
             float d=unpackZ(h.y);
             float dz=d*depthInv-1.;
             bool same=abs(dz)<.05+.025*rotation;
@@ -203,36 +221,52 @@ void main(){
     if(fixedPixel&&frame>0){
         uvec2 prior=still[readBase+ti];
         float prevMass=float(prior.y&1016u)*(1./64.);
-#ifdef QUALITY
-        // The first mixed-size frame can still read a low-scale lock tag.
+#if defined(QUALITY) && !defined(STABLE_QUALITY)
+        // Only mixed input grids can reuse a lock as a regular weight.
         if((prior.y&7u)==7u)prevMass=2.;
+#endif
+#ifdef STABLE_QUALITY
+        if(opaqueNow){
+            ivec2 t=ivec2(floor(locate(target+mv,1)+.5));
+            if((records[indexOf(t,1)].y&2u)!=0u)prevMass=0.;
+        }
 #endif
         vec3 histColor=rgb(prior.x);
         float lumDiff=abs(dot(histColor-base,vec3(.2126,.7152,.0722)));
         float shift=length(histColor-clamp(histColor,lo,hi))/(.25+length(hi));
         float lightReset=lighting*smoothstep(.012,.08,lumDiff);
+#ifdef STABLE_QUALITY
+        // A stopped camera needs several phases before the static lock
+        // becomes valid. Retain detail through the intervening jitter, but
+        // release a broken lock immediately when its phase no longer matches.
+        float stale=smoothstep(.12,.55,shift);
+        float soften=.87*(1.-stale);
+        float weight=max(prevMass,2.5)*(1.-max(mask,max(.12*hint.x,lightReset*(1.-soften))));
+        weight=min(weight,mix(2.4,9.,s));
+        if(!edge&&detail<.01&&lighting>.2)weight*=.08;
+        if(prevMass==0.||(prior.y&7u)==7u)weight=0.;
+#else
         float weight=min(prevMass,mix(2.4,9.,s))*(1.-max(lightReset,max(mask,.65*hint.x)));
         // Let a jitter phase miss a cable; cut on coherent changes.
         if(shift>.25&&lighting>.18)weight*=.04;
+#endif
         mass=weight+sum.w;
         col=(sum.rgb+weight*histColor)/max(.0001,mass);
         col=mix(col,base,mask);
     }else if(frame>0&&all(greaterThanEqual(old,vec2(0.)))&&all(lessThan(old,vec2(dim-1)))){
         ivec2 prior=ivec2(floor(old));
         vec4 history=vec4(0.);
-#ifdef LOW_SCALE
+#ifdef STABLE_QUALITY
         vec3 rawHistory=vec3(0.),amin=vec3(1.e9),amax=vec3(0.);
         float depthMatch=0.;
         vec2 subpos=fract(old);
         vec2 curvature=subpos*(1.-subpos);
-#ifdef REUSE_TAPS
         ivec2 side=ivec2(greaterThanEqual(subpos,vec2(.5)));
         ivec2 stepXY=1-2*side,anchor=prior+side;
         vec3 hc=vec3(0.),hx=vec3(0.),hy=vec3(0.);
 #endif
-#endif
         UNROLL_TAPS for(int j=0;j<4;j++){
-#ifdef REUSE_TAPS
+#ifdef STABLE_QUALITY
             ivec2 u=anchor+stepXY*ivec2(j&1,j>>1);
 #else
             ivec2 u=prior+ivec2(j&1,j>>1);
@@ -246,15 +280,13 @@ void main(){
             float w=max(g,aligned*.55)*bw.x*bw.y;
             vec3 hist=rgb(h.x);
             history+=vec4(hist,1.)*w;
-#ifdef LOW_SCALE
+#ifdef STABLE_QUALITY
             depthMatch+=g*bw.x*bw.y;
             amin=min(amin,hist);amax=max(amax,hist);
             rawHistory+=hist*(bw.x*bw.y);
-#ifdef REUSE_TAPS
             if(j==0)hc=hist;
             if(j==1)hx=hist;
             if(j==2)hy=hist;
-#endif
 #endif
         }
         vec3 prev=history.rgb/max(.0001,history.w);
@@ -267,47 +299,40 @@ void main(){
         blend*=detailWeight;
         blend*=1.-.62*smoothstep(.4,1.8,divergence);
         vec3 baseline=mix(col,clamp(prev,historyLo-cushion,historyHi+cushion),blend);
-#ifdef LOW_SCALE
-        float carry=reliability*(1.-.53*danger);
-        if(carry>.001){
+#ifdef STABLE_QUALITY
+        if(uncovered){
+            baseline=col;
+        }else if(carry>.001){
             // Compensate bilinear blur with a bounded second difference.
-            float hole=1.-smoothstep(.10,1.4,sum.w);
-#ifdef REUSE_TAPS
             vec3 cx=hc-hx,cy=hc-hy;
             vec3 ox=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(stepXY.x,0),ivec2(0),dim-1),dim.x)].x);
             vec3 oy=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(0,stepXY.y),ivec2(0),dim-1),dim.x)].x);
             cx+=hc-ox;cy+=hc-oy;
             vec3 correction=cx*curvature.x+cy*curvature.y;
-#else
-            ivec2 c=ivec2(floor(old+.5));
-            vec3 sx=rgb(still[readBase+tiled2D(min(c+ivec2(1,0),dim-1),dim.x)].x)+rgb(still[readBase+tiled2D(max(c-ivec2(1,0),ivec2(0)),dim.x)].x);
-            vec3 sy=rgb(still[readBase+tiled2D(min(c+ivec2(0,1),dim-1),dim.x)].x)+rgb(still[readBase+tiled2D(max(c-ivec2(0,1),ivec2(0)),dim.x)].x);
-            vec3 centerCol=rgb(still[readBase+tiled2D(c,dim.x)].x);
-            vec3 correction=(2.*centerCol-sx)*curvature.x+(2.*centerCol-sy)*curvature.y;
-#endif
-            rawHistory=clamp(rawHistory+.55*correction,amin,amax);
-            float outlier=length(rawHistory-clamp(rawHistory,historyLo,historyHi))/(.13+length(max(rawHistory,historyHi)));
-            vec3 h0=clamp(rawHistory,historyLo-cushion,historyHi+cushion);
-            float keep=1.-0.25*smoothstep(.10,.65,outlier);
-            float amount=0.54*mix(keep,0.,0.81*smoothstep(.40,1.0,outlier)*(1.-sharpEdge));
-            vec3 improved=mix(h0,rawHistory,amount);
-            float discontinuity=smoothstep(.045,.40,outlier);
-            carry*=1.-0.67*discontinuity;
-            carry*=1.-lighting*discontinuity*.85;
-            // Test for genuine change in the opposite direction to history clamping.
-            // New evidence can lie outside all four prior reconstructed colors.
-            vec3 surprise=col-clamp(col,amin,amax);
-            float novel=length(surprise)/(.16+length(max(amax,col)));
-            float noDepth=1.-smoothstep(.02,.62,depthMatch);
-            float change=smoothstep(0.07,0.32,novel);
-            float newDepth=1.-smoothstep(.01,.42,depthMatch);
-            float localGuard=max(0.9*noDepth*mix(0.1,1.,change),
-                              0.86*change*max(lighting,newDepth));
-            carry*=1.-localGuard;
-            float strength=clamp(0.825+(s-.5)*.29+0.08*(hole-.5),.2,.94);
-            float gate=mix(1.,smoothstep(.04,.7,history.w),0.2);
-            float mixNew=clamp(carry*gate,0.,1.);
-            baseline=mix(baseline,mix(col,improved,strength),mixNew);
+            rawHistory=clamp(rawHistory+mix(.57,.50,stable)*correction,amin,amax);
+            // Limit the feedback to the reconstructed envelope while retaining
+            // weak subpixel detail that was absent in the latest phase.
+            vec3 error=rawHistory-clamp(rawHistory,historyLo,historyHi);
+            float outlier=length(error)/(.13+length(max(rawHistory,historyHi)));
+            vec3 bounded=clamp(rawHistory,historyLo-cushion,historyHi+cushion);
+            vec3 retained=mix(rawHistory,bounded,mix(.82,.69,stable));
+            float attenuation=.08*smoothstep(.08,.45,outlier);
+            float disocclusion=.10*(1.-smoothstep(.03,.62,depthMatch));
+            float weight=mix(.93,.955,stable)*(1.-max(attenuation,disocclusion));
+
+            // Test both directions. A stale highlight leaves the current
+            // neighborhood. A new light can instead exceed all four history taps.
+            vec3 off=rawHistory-clamp(rawHistory,lo,hi);
+            float gap=length(off)/(.115+length(max(rawHistory,hi)));
+            float lost=1.-smoothstep(.02,.45,depthMatch);
+            float stale=smoothstep(.08,mix(.31,.37,stable),gap)*max(risk,.8*lost);
+            const vec3 luma=vec3(.2126,.7152,.0722);
+            float now=dot(luma,base),before=dot(luma,amax);
+            float rise=smoothstep(.4422,.66,(now-before)/(.12+now));
+            float burst=smoothstep(.1,.4,dot(luma,hi)-before)*rise*lighting;
+            float reset=max(stale,burst);
+            vec3 fresh=mix(col,base,reset*.88);
+            baseline=mix(baseline,mix(fresh,retained,weight*(1.-reset)),carry);
         }
 #endif
         col=baseline;

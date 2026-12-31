@@ -44,6 +44,12 @@ void main(){
     }
     uint packedColor=encode(c);
 #if HDR
+    // Quality with scene reactivity uses bit 1 for transparent-layer
+    // history. Never touch the low coverage byte of an alpha viewport.
+    if((pc.flags.x&262144)!=0){
+        float reactiveAlpha=texelFetch(inColor,p,0).a;
+        z=(z&~2u)|(reactiveAlpha>.025?2u:0u);
+    }
     // The CPU verifies the outgoing slot's dimensions and jitter before
     // allowing this in-place comparison. Each invocation owns one record.
     if((pc.flags.x&131072)!=0){

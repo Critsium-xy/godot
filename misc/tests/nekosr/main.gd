@@ -196,7 +196,7 @@ func check_presets():
 			verify(current.allocations == stats.allocations and current.resets == stats.resets, "Mixed extents lost history")
 			verify(vp.get_texture().get_image().get_pixel(480, 430).b > 0.1, "Invalid sharpened result")
 		if mode == 6:
-			# Cross the low-scale threshold with a locked history, wait for the
+			# Switch input grids with a locked history, wait for the
 			# mixed-size window to drain, then change an unquantized setting.
 			for scale in [0.5, 0.64, 0.625, 0.667, 0.5]:
 				vp.scaling_3d_scale = scale

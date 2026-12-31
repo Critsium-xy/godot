@@ -26,13 +26,9 @@ for(const [name,steps,taps] of [['echo',5,2],['pulse',4,1],['quality',7,2]]){
  const body=read('common.glsl')+'\n'+read('resolve_output.glsl')+'\n'+read('echo.comp')
  emit(name+'2',flags+body)
  if(name==='quality'){
-  const low=flags+'#define LOW_SCALE 1\n'
-  emit('qualityLow2',low+body)
-  if(process.env.PL_SPV){
-   // DXIL uses the closest bilinear tap as the origin of the correction stencil.
-   const words=glsl.compileGLSL(low+'#extension GL_EXT_control_flow_attributes : require\n#define REUSE_TAPS 1\n'+body,'compute')
-   fs.writeFileSync(path.join(process.env.PL_SPV,'qualityMatch2.spv'),Buffer.from(words.buffer,words.byteOffset,words.byteLength))
-  }
+  const fixed=flags+'#define STABLE_QUALITY 1\n'
+  const taps='#extension GL_EXT_control_flow_attributes : require\n'
+  emit('qualityStable2',fixed+taps+body)
  }
 }
 // DXIL-only alternatives. Keep the Vulkan table and dispatch policy unchanged.

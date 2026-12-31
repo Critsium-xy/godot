@@ -52,7 +52,7 @@ struct Pipelines {
  Config key;
  ComPtr<ID3D12RootSignature> root;
  static constexpr unsigned echoBase=14; // Includes reserved audit slots 10 through 13.
- static constexpr unsigned presetCount=7; // Three fixed/variable pairs and the low-scale Quality specialization.
+ static constexpr unsigned presetCount=6; // Three fixed/variable pairs.
  ComPtr<ID3D12PipelineState> states[echoBase+presetCount];
 };
 struct Context {
@@ -134,7 +134,7 @@ HRESULT create(const Config& d,Context** out) noexcept {
 #endif
     },
    };
-   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2),BC(qualityFixed2),BC(quality2),BC(qualityLowFixed2)};
+   const D3D12_SHADER_BYTECODE echoPrograms[]={BC(echoFixed2),BC(echo2),BC(pulseFixed2),BC(pulse2),BC(qualityFixed2),BC(quality2)};
   #undef BC
    for(unsigned j=0;j<Context::pipelineCount;j++){
    #ifndef PL_DX12_AUDIT
@@ -264,6 +264,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
    (f.autoExposure?512:0)|(f.exposure.image?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,1,0}};
  if(echo)pc.response[0]=f.stability;
  if(repeatPhase)pc.flags[0]|=131072;
+ if(f.kernel==K::Quality&&f.sceneReactive&&!f.coverage)pc.flags[0]|=262144;
  pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
  if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
  for(int k=0;k<=c->count;k++)s.offset[k]=((c->sequence-k)%pc.meta[1])*pc.meta[2];
@@ -291,9 +292,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
  run(varying?1:5,w,h);
  mark(3);
  int pass=varying?2:6;
- if(f.kernel==K::Quality&&!varying&&std::max(pc.time[2],pc.time[3])<.64f)
-  pass=Pipelines::echoBase+Pipelines::presetCount-1;
- else if(echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+int(varying);
+ if(echo)pass=Pipelines::echoBase+2*(unsigned(f.kernel)-unsigned(K::Echo))+int(varying);
  else if(guard)pass=varying?8:9;
  else if(!varying&&d.hdr&&f.kernel==K::Fast&&f.automatic==Reactive::Off)pass=7;
  else if(!varying&&f.kernel!=K::Reference&&f.automatic==Reactive::Off&&!f.reactive.image&&!f.composition.image){
