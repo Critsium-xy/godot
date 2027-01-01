@@ -142,12 +142,12 @@ VkResult create(const CreateInfo& in,Context** result) noexcept{
         };
         const unsigned e=unsigned(in.encoding);
         struct Pass {Shader shader; bool variable;};
-        // Fixed and mixed-extent kernels use the same module with different specialization constants.
+        // Each current preset has separate fixed-grid and mixed-extent resolve kernels.
         const Pass passes[]={
             {stages[0][e],false},{stages[1][e],false},{stages[2][e],false},
             {stages[1][e],true},{stages[2][e],true},{stages[3][e],true},{PL_SHADER(meter0),true},
             {stages[4][e],false},{stages[5][e],false},{stages[6][e],false},{stages[6][e],true},
-            {PL_SHADER(echo2),false},{PL_SHADER(echo2),true},{PL_SHADER(pulse2),false},{PL_SHADER(pulse2),true},
+            {PL_SHADER(echoStable2),false},{PL_SHADER(echo2),true},{PL_SHADER(pulseStable2),false},{PL_SHADER(pulse2),true},
             {PL_SHADER(qualityStable2),false},{PL_SHADER(quality2),true},
         };
         #undef PL_SHADER
@@ -244,7 +244,7 @@ VkResult dispatch(Context* c,const Dispatch& f,bool validateOnly) noexcept{
         {int(f.depthMode)|(f.reactive.view?8:0)|(f.dualLayer?0:16)|(f.staticCache?0:32)|(f.adaptiveWindow?0:64)|(f.displayMotion?128:0)|(f.composition.view?256:0)|(f.autoExposure?512:0)|(f.exposure.view?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,varying,0}};
     if(echo)pc.response[0]=f.stability;
     if(repeatPhase)pc.flags[0]|=131072;
-    if(f.kernel==K::Quality&&f.sceneReactive&&!f.coverage)pc.flags[0]|=262144;
+    if(echo&&f.sceneReactive&&!f.coverage)pc.flags[0]|=262144;
     pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
     if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
     c->count=std::min(c->count+1,int(d.history)-1);

@@ -14,7 +14,7 @@ with (out/'dxil.inl').open('w', newline='\n') as f:
    if e==0 and stage=='pairMaskFixed':f.write('#endif\n')
    n=stage+str(e)
    h=tmp/(n+'.hlsl');obj=tmp/(n+'.dxil')
-   source='qualityStable2' if stage=='qualityFixed' else n.replace('Fixed','')
+   source=n.replace('Fixed','Stable') if stage in ('echoFixed','pulseFixed','qualityFixed') else n.replace('Fixed','')
    subprocess.run([str(tmp/'translate.exe'),str(tmp/(source+'.spv')),str(h)],check=True)
    text=h.read_text().replace('cbuffer Config\n','cbuffer Config : register(b0)\n')
    h.write_text(text)

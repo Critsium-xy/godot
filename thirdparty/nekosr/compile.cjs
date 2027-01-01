@@ -20,16 +20,19 @@ for(const [i,defs] of ['','#define COMPACT 1','#define HDR 1'].entries()){
   emit(pass+i,code)
  }
 }
-// HDR only. Variable input extents use specialization constant 0.
-for(const [name,steps,taps] of [['echo',5,2],['pulse',4,1],['quality',7,2]]){
- const flags='#version 450\n#define HDR 1\n#define STEPS '+steps+'\n#define TAPS '+taps+'\n'+(name==='quality'?'#define QUALITY 1\n':'')
+// Fixed grids share the same history checks. Motion budgets are in prior
+// frames. Each fast Quality step can fetch a second tap.
+for(const [name,steps,taps,slowSteps,fastSteps,fastTaps] of [
+ ['echo',5,2,5,3,1],
+ ['pulse',4,1,3,2,1],
+ ['quality',7,2,7,4,2],
+]){
+ const flags=(n,t)=>'#version 450\n#define HDR 1\n#define STEPS '+n+'\n#define TAPS '+t+'\n'+(name==='quality'?'#define QUALITY 1\n':'')
  const body=read('common.glsl')+'\n'+read('resolve_output.glsl')+'\n'+read('echo.comp')
- emit(name+'2',flags+body)
- if(name==='quality'){
-  const fixed=flags+'#define STABLE_QUALITY 1\n'
-  const taps='#extension GL_EXT_control_flow_attributes : require\n'
-  emit('qualityStable2',fixed+taps+body)
- }
+ // Keep the mixed-extent specialization for resolution changes.
+ emit(name+'2',flags(steps,taps)+body)
+ const fixed=flags(slowSteps,fastTaps)+'#define FIXED_HISTORY 1\n#define FAST_STEPS '+fastSteps+'\n'
+ emit(name+'Stable2',fixed+'#extension GL_EXT_control_flow_attributes : require\n'+body)
 }
 // DXIL-only alternatives. Keep the Vulkan table and dispatch policy unchanged.
 if(process.env.PL_SPV)for(const i of [0,2]){

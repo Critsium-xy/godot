@@ -264,7 +264,7 @@ HRESULT dispatch(Context* c,const Frame& f,bool validateOnly) noexcept {
    (f.autoExposure?512:0)|(f.exposure.image?1024:0)|(f.automatic==Reactive::Mask?2048:f.automatic==Reactive::Layers?4096:0),c->count,1,0}};
  if(echo)pc.response[0]=f.stability;
  if(repeatPhase)pc.flags[0]|=131072;
- if(f.kernel==K::Quality&&f.sceneReactive&&!f.coverage)pc.flags[0]|=262144;
+ if(echo&&f.sceneReactive&&!f.coverage)pc.flags[0]|=262144;
  pc.flags[0]|=(f.orthogonal?8192:0)|(f.coverage?16384:0)|(f.sceneReactive?32768:0)|(f.cameraScale>0?65536:0);
  if(f.sharpness>0)std::memcpy(&pc.flags[3],&f.sharpness,4);
  for(int k=0;k<=c->count;k++)s.offset[k]=((c->sequence-k)%pc.meta[1])*pc.meta[2];

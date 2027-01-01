@@ -1,4 +1,4 @@
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
 #define UNROLL_TAPS [[unroll]]
 #else
 #define UNROLL_TAPS
@@ -87,7 +87,7 @@ void main(){
     // Reconstruct all eight jitter phases. A phase leaving the
     // window is replaced by the identical phase, including at thin wires.
     if(!variableSize&&staticAge>=7u&&frame>=7){
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         // Age 7 implies a fixed mass of 2. Store the stability setting in
         // those seven spare bits. Non-hundredth settings always recompute.
         uvec2 saved=still[readBase+ti];
@@ -99,7 +99,7 @@ void main(){
 #endif
         uint packed;
         vec3 fixedColor;
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         if(cacheable&&(saved.y&1023u)==lockBits){
             packed=saved.x;
             fixedColor=rgb(packed);
@@ -134,7 +134,7 @@ void main(){
     float blocked=0.;
     // Route static and flat areas around the multi-frame trajectory.
     int count=min(frame,STEPS);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
     bool opaqueNow=(pc.flags.x&262144)!=0&&mask<=.025;
     bool uncovered=false;
 #elif defined(QUALITY)
@@ -145,7 +145,7 @@ void main(){
     if(trust<.05)count=min(count,5);
 #endif
     bool flatPatch=detail<.035&&!edge&&hint.a<.02;
-#ifndef STABLE_QUALITY
+#ifndef FIXED_HISTORY
     if(flatPatch)count=min(count,1);
 #else
     // With subpixel motion one phase can miss a thin foreground feature
@@ -180,8 +180,8 @@ void main(){
     // The complete static window above is reserved for exact repeats. The
     // recursive update below can still smooth noise one observation at a time.
     if(fixedPixel)count=0;
-#ifdef STABLE_QUALITY
-    if(!slow)count=min(count,4);
+#ifdef FIXED_HISTORY
+    if(!slow)count=min(count,FAST_STEPS);
     int firstHit=STEPS+1;
     // Keep the short estimate for gaps that cannot be verified. A turn
     // or a solid foreground may invalidate the longer track even though
@@ -191,7 +191,7 @@ void main(){
 #endif
     if(speed>3.)count=min(count,3);
     if(speed>12.)count=min(count,1);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
     float sigmaMove=mix(sigma,.253,rotation);
 #else
     float lowScale=1.-smoothstep(.62,.95,min(pc.timeParams.z,pc.timeParams.w));
@@ -210,7 +210,7 @@ void main(){
         vec2 r=vec2(tap)-q;
         bool xMajor=abs(r.x)>abs(r.y);
         ivec2 stepDir=xMajor?ivec2(r.x>0.?-1:1,0):ivec2(0,r.y>0.?-1:1);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         float age=sampleWeight;
 #else
         float decay=mix(.13,.012,s);
@@ -225,9 +225,8 @@ void main(){
         float best=0.;
         int chosen=0;
         UNROLL_TAPS for(int t=0;t<TAPS;t++){
-#ifdef STABLE_QUALITY
-            // A slow track uses the current velocity and one nearest tap per
-            // phase. Retain both taps and the velocity chain at higher speeds.
+#ifdef FIXED_HISTORY
+            // Only Quality uses a second tap on faster trajectories.
             if(t!=0&&slow)break;
 #endif
             ivec2 u=tap+t*stepDir;
@@ -235,7 +234,7 @@ void main(){
             float w=age*exp2(-movingFall*dot(delta,delta));
             int ix=indexOf(u,k);
             uvec2 h=records[ix];
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
             // A translucent layer can disappear without changing depth.
             // Discard covered observations and release the recursive history
             // if the nearest tap in the previous frame was covered.
@@ -255,7 +254,7 @@ void main(){
                 vec2 dv=flowAt(ix)/scale-v;
                 valid=(1.-smoothstep(.004,.1,dot(dv,dv)))*(1.-rotation);
                 blocked+=w*(1.-valid);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
                 if(probe&&w>0.){
                     // Reject a different trajectory even if other taps agree.
                     firstHit=min(firstHit,k);
@@ -266,7 +265,7 @@ void main(){
                 vec2 dvBg=flowAt(ix)/scale-v;
                 valid*=1.-.85*smoothstep(.04,.35,dot(dvBg,dvBg));
             }
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
             else if(probe&&same&&w>0.&&h.x==firstPacked){
                 // The current footprint supplies the newer background.
                 // This matching phase must predate a nearer observation.
@@ -275,7 +274,7 @@ void main(){
 #endif
             sum+=vec4(rgb(h.x),1.)*(w*valid);
         }
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         if(k==1)shortEstimate=sum;
         if(slow)continue;
 #endif
@@ -286,7 +285,7 @@ void main(){
             v=seen;
         }
     }
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
     // A hit-count cutoff toggles the whole estimate when a moving line
     // alternates between adjacent coverage counts in the jitter cycle.
     // Require matching motion and a background on either side instead.
@@ -312,7 +311,7 @@ void main(){
         uvec2 prior=still[readBase+ti];
         // A previous lock encodes a tag, not a reusable history weight.
         float prevMass=(prior.y&7u)==7u?0.:float(prior.y&1016u)*(1./64.);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         if(opaqueNow){
             ivec2 t=ivec2(floor(locate(target+mv,1)+.5));
             if((records[indexOf(t,1)].y&2u)!=0u)prevMass=0.;
@@ -322,7 +321,7 @@ void main(){
         float lumDiff=abs(dot(histColor-base,luma));
         float shift=length(histColor-clamp(histColor,lo,hi))/(.12+length(hi));
         float lightReset=lighting*smoothstep(.012,.08,lumDiff);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         // A stopped camera needs several phases before the static lock
         // becomes valid. Retain detail through the intervening jitter, but
         // release a broken lock immediately when its phase no longer matches.
@@ -347,7 +346,7 @@ void main(){
         ivec2 prior=ivec2(floor(old));
         vec4 history=vec4(0.);
         float depthMatch=0.;
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         vec3 rawHistory=vec3(0.),amin=vec3(1.e9),amax=vec3(0.);
         vec2 subpos=fract(old);
         vec2 curvature=subpos*(1.-subpos);
@@ -356,7 +355,7 @@ void main(){
         vec3 hc=vec3(0.),hx=vec3(0.),hy=vec3(0.);
 #endif
         UNROLL_TAPS for(int j=0;j<4;j++){
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
             ivec2 u=anchor+stepXY*ivec2(j&1,j>>1);
 #else
             ivec2 u=prior+ivec2(j&1,j>>1);
@@ -371,7 +370,7 @@ void main(){
             vec3 hist=rgb(h.x);
             history+=vec4(hist,1.)*w;
             depthMatch+=g*bw.x*bw.y;
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
             amin=min(amin,hist);amax=max(amax,hist);
             rawHistory+=hist*(bw.x*bw.y);
             if(j==0)hc=hist;
@@ -392,7 +391,7 @@ void main(){
         blend*=1.-.62*smoothstep(.4,1.8,divergence);
         vec3 clampedPrev=clamp(prev,historyLo-cushion,historyHi+cushion);
         vec3 baseline=mix(col,clampedPrev,blend);
-#ifdef STABLE_QUALITY
+#ifdef FIXED_HISTORY
         if(uncovered){
             baseline=col;
         }else if(carry>.001){

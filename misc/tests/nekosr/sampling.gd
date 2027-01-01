@@ -20,7 +20,6 @@ func _ready():
 	var vp := get_viewport()
 	check(vp.get_visible_rect().size == Vector2(960, 540), "Run at 960 x 540")
 	vp.scaling_3d_scale = 0.5
-	vp.nekosr_mode = 6
 	vp.nekosr_stability = 0.5
 	vp.nekosr_sharpness = 0.2
 	vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_NEKOSR
@@ -43,6 +42,14 @@ func _ready():
 		line.position.y = -0.01 * line_offset(k)
 		wires.add_child(line)
 
+	for mode in [4, 5, 6]:
+		vp.nekosr_mode = mode
+		await check_motion(vp, cam, wires, quad, mode)
+	print("SAMPLING_CHECK failed=", failed)
+	get_tree().quit(1 if failed else 0)
+
+
+func check_motion(vp: Viewport, cam: Camera3D, wires: Node3D, quad: QuadMesh, mode: int):
 	# Travel an integer number of input pixels per eight jitter phases.
 	for test in [Vector3(1, -0.375, 0.5), Vector3(0, -0.375, 0.5), Vector3(0, 0.125, 1.0), Vector3(1, 0.375, 0.5)]:
 		var vertical: bool = test.x > 0.0
@@ -80,16 +87,14 @@ func _ready():
 				elif i >= FRAMES + 4:
 					tail += peak
 		var stats := vp.get_nekosr_stats()
-		check(stats.active and stats.mode == 6, "Quality did not run")
+		check(stats.active and stats.mode == mode, "Requested NekoSR preset did not run")
 		var worst := 0.0
 		for value in variation:
 			worst = maxf(worst, value)
 		worst /= FRAMES - 1
 		var contrast := float(total) / (LINES * FRAMES)
 		var residual := float(tail) / (LINES * 4)
-		print("SAMPLING case=", test, " worst=", worst, " contrast=", contrast, " tail=", residual)
+		print("SAMPLING case=", test, " mode=", mode, " worst=", worst, " contrast=", contrast, " tail=", residual)
 		check(worst < 26.0, "Excessive brightness variation on a moving line")
 		check(contrast > 32.0 * test.z, "Line contrast collapsed")
 		check(residual < 6.0, "Removed lines left a persistent trail")
-	print("SAMPLING_CHECK failed=", failed)
-	get_tree().quit(1 if failed else 0)
