@@ -145,8 +145,14 @@ void main(){
     if(trust<.05)count=min(count,5);
 #endif
     bool flatPatch=detail<.035&&!edge&&hint.a<.02;
+#ifndef STABLE_QUALITY
     if(flatPatch)count=min(count,1);
-#ifdef STABLE_QUALITY
+#else
+    // With subpixel motion one phase can miss a thin foreground feature
+    // entirely. Test the other phases before treating that gap as flat.
+    bool slow=speed<=.7;
+    bool probe=slow&&flatPatch&&uniform4&&!fixedPixel&&mask<=.025&&lighting<=.2;
+    if(flatPatch&&!probe)count=min(count,1);
     // Skip tracing only when both reprojected grids agree with the uniform footprint.
     if(flatPatch&&frame>0&&!fixedPixel&&uniform4){
         vec2 oldPoint=vec2(id)+mv/pc.timeParams.zw;
@@ -175,7 +181,9 @@ void main(){
     // recursive update below can still smooth noise one observation at a time.
     if(fixedPixel)count=0;
 #ifdef STABLE_QUALITY
-    if(speed>.7)count=min(count,4);
+    if(!slow)count=min(count,4);
+    int nearHits=0,backgroundHits=0,firstHit=STEPS+1;
+    bool bracketed=false;
 #endif
     if(speed>3.)count=min(count,3);
     if(speed>12.)count=min(count,1);
@@ -213,6 +221,11 @@ void main(){
         float best=0.;
         int chosen=0;
         UNROLL_TAPS for(int t=0;t<TAPS;t++){
+#ifdef STABLE_QUALITY
+            // A slow track uses the current velocity and one nearest tap per
+            // phase. Retain both taps and the velocity chain at higher speeds.
+            if(t!=0&&slow)break;
+#endif
             ivec2 u=tap+t*stepDir;
             vec2 delta=(vec2(u)-q)/scale;
             float w=age*exp2(-movingFall*dot(delta,delta));
@@ -238,12 +251,30 @@ void main(){
                 vec2 dv=flowAt(ix)/scale-v;
                 valid=(1.-smoothstep(.004,.1,dot(dv,dv)))*(1.-rotation);
                 blocked+=w*(1.-valid);
+#ifdef STABLE_QUALITY
+                if(probe&&w>0.){
+                    // Reject a different trajectory even if other taps agree.
+                    firstHit=min(firstHit,k);
+                    nearHits=dot(dv,dv)<.025*.025?nearHits+1:STEPS+1;
+                }
+#endif
             }else if(dz>depthTol){
                 vec2 dvBg=flowAt(ix)/scale-v;
                 valid*=1.-.85*smoothstep(.04,.35,dot(dvBg,dvBg));
             }
+#ifdef STABLE_QUALITY
+            else if(probe&&same&&w>0.&&h.x==firstPacked){
+                backgroundHits++;
+                // Newest to oldest. Require the same background on both
+                // sides of a near observation, not just after a reveal.
+                bracketed=bracketed||nearHits>0;
+            }
+#endif
             sum+=vec4(rgb(h.x),1.)*(w*valid);
         }
+#ifdef STABLE_QUALITY
+        if(slow)continue;
+#endif
         if(best>0.){
             vec2 seen=flowAt(chosen)/scale;
             float jump=length(seen-v);
@@ -251,6 +282,16 @@ void main(){
             v=seen;
         }
     }
+#ifdef STABLE_QUALITY
+    // Require sparse foreground support and repeated matching background.
+    // An uncovered transparent layer must not revive older observations.
+    bool gapSupported=bracketed&&nearHits<=3&&backgroundHits>=2&&!uncovered;
+    // Fade from the newest foreground observation. The background alone
+    // cannot tell a missed wire from a removal. After four missing phases
+    // even a previously verified wire contributes no raw foreground color.
+    float freshness=gapSupported?max(0.,1.-.25*float(firstHit)):0.;
+    if(probe)sum.rgb=mix(base*sum.w,sum.rgb,freshness);
+#endif
     vec3 col=sum.rgb/max(.00001,sum.w);
     float mixCurrent=max(1.-smoothstep(.03,.33,sum.w),mask);
     if(frame==0)mixCurrent=1.;
@@ -373,11 +414,14 @@ void main(){
             vec3 off=rawHistory-clamp(rawHistory,lo,hi);
             float gap=length(off)/(.115+length(max(rawHistory,hi)));
             float lost=1.-smoothstep(.02,.45,depthMatch);
+            if(gapSupported)lost*=mix(.90,.75,freshness);
             float stale=smoothstep(.08,mix(.31,.37,stable),gap)*max(max(risk,signal),.8*lost);
             float now=dot(luma,base),before=dot(luma,amax);
             float rise=smoothstep(.4422,.66,(now-before)/(.08+now));
             float burst=smoothstep(.08,.35,hiL-before)*rise*max(lighting,signal);
             float reset=max(stale,burst);
+            // Age out recursive color as well as the raw observations.
+            if(gapSupported)reset=max(reset,.55*(1.-freshness));
             vec3 fresh=mix(col,base,reset*.88);
             baseline=mix(baseline,mix(fresh,retained,weight*(1.-reset)),carry);
         }
