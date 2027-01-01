@@ -1,0 +1,2 @@
+﻿#pragma once
+#include "scene/resources/packed_scene.h"

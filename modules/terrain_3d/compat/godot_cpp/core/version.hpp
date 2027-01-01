@@ -1,0 +1,13 @@
+#pragma once
+
+#include "core/version.h"
+
+#ifndef GODOT_VERSION_MAJOR
+#define GODOT_VERSION_MAJOR VERSION_MAJOR
+#endif
+#ifndef GODOT_VERSION_MINOR
+#define GODOT_VERSION_MINOR VERSION_MINOR
+#endif
+#ifndef GODOT_VERSION_PATCH
+#define GODOT_VERSION_PATCH VERSION_PATCH
+#endif

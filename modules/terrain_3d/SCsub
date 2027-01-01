@@ -1,0 +1,48 @@
+#!/usr/bin/env python
+Import("env")
+Import("env_modules")
+
+env_terrain3d = env_modules.Clone()
+
+module_path = Dir(".").srcnode().abspath
+
+# Prepend compat/ so #include <godot_cpp/...> resolves to our internal adapter headers.
+env_terrain3d.Prepend(
+    CPPPATH=[
+        "%s/compat" % module_path,
+        "%s/upstream/src" % module_path,
+        "%s/nekodot" % module_path,
+    ]
+)
+
+env_terrain3d.Append(CPPDEFINES=["GODOT_MODULE", "NEKODOT_MODULE"])
+if env_terrain3d.msvc:
+    env_terrain3d.Append(CXXFLAGS=['/FI"%s/compat/nekodot_compat.h"' % module_path])
+else:
+    env_terrain3d.Append(CXXFLAGS=["-include", "%s/compat/nekodot_compat.h" % module_path])
+env_terrain3d.disable_warnings()
+
+# Collect upstream sources excluding register_types.cpp and unit_testing.cpp
+upstream_sources = [
+    "upstream/src/generated_texture.cpp",
+    "upstream/src/terrain_3d.cpp",
+    "upstream/src/terrain_3d_assets.cpp",
+    "upstream/src/terrain_3d_collision.cpp",
+    "upstream/src/terrain_3d_data.cpp",
+    "upstream/src/terrain_3d_editor.cpp",
+    "upstream/src/terrain_3d_instancer.cpp",
+    "upstream/src/terrain_3d_material.cpp",
+    "upstream/src/terrain_3d_mesh_asset.cpp",
+    "upstream/src/terrain_3d_mesher.cpp",
+    "upstream/src/terrain_3d_region.cpp",
+    "upstream/src/terrain_3d_texture_asset.cpp",
+    "upstream/src/terrain_3d_util.cpp",
+]
+
+env_terrain3d.add_source_files(env.modules_sources, "register_types.cpp")
+env_terrain3d.add_source_files(env.modules_sources, "nekodot/terrain_3d_rt_proxy.cpp")
+env_terrain3d.add_source_files(env.modules_sources, upstream_sources)
+
+if env.editor_build:
+    env_terrain3d.Append(CPPPATH=["%s/editor" % module_path])
+    env_terrain3d.add_source_files(env.modules_sources, "editor/*.cpp")
