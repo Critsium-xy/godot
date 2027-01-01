@@ -285,9 +285,9 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			}
 
 			uint32_t jitter_phase_count = 0;
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR && p_viewport->view_count == 1) {
-				// Lock jitter period to NekoSR's 8-frame ring buffer so every sliding window
-				// forms an exact 8-rooks stratified Halton(2, 3) set with no phase gaps.
+			p_viewport->render_buffers->nekosr.use_phase_order = scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR && p_viewport->view_count == 1;
+			if (p_viewport->render_buffers->nekosr.use_phase_order) {
+				// The period must match the ring for same-phase validation.
 				jitter_phase_count = 8;
 			} else if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.

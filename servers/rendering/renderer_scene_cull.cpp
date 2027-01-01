@@ -2811,8 +2811,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 			}
 		}
 
-		jitter = camera_jitter_array[RSG::rasterizer->get_frame_number() % p_jitter_phase_count] / p_viewport_size;
-		taa_frame_count = float(RSG::rasterizer->get_frame_number() % p_jitter_phase_count);
+		const uint32_t phase = RSG::rasterizer->get_frame_number() % p_jitter_phase_count;
+		uint32_t sample_index = phase;
+		if (p_jitter_phase_count == 8 && p_render_buffers.is_valid() && p_render_buffers->nekosr.use_phase_order) {
+			// Preserve the eight Halton positions and their repeat period, but
+			// spread reprojected samples at near-axis subpixel pan velocities.
+			static constexpr uint8_t phase_order[8] = { 0, 2, 1, 7, 6, 3, 4, 5 };
+			sample_index = phase_order[phase];
+		}
+		jitter = camera_jitter_array[sample_index] / p_viewport_size;
+		taa_frame_count = float(phase);
 	}
 
 	RendererSceneRender::CameraData camera_data;

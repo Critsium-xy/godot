@@ -57,23 +57,11 @@ void main(){
         bool alpha=(pc.flags.x&16384)!=0;
         uint mask=alpha?0xfffffcffu:0xfffffc00u;
         uint bit=alpha?256u:1u;
-        float oldD=uintBitsToFloat(old.y&mask),curD=uintBitsToFloat(z&mask);
-        bool depthSame=abs(curD-oldD)<=max(1.e-5,.0025*max(curD,oldD));
-        if(alpha)depthSame=depthSame&&abs(int(old.y&255u)-int(z&255u))<=2;
-        if((pc.flags.x&262144)!=0)depthSame=depthSame&&((old.y^z)&2u)==0u;
-        if((pc.flags.x&32768)!=0)depthSame=depthSame&&texelFetch(inColor,p,0).a<=.025;
-        bool colorSame=old.x==packedColor;
-        if(depthSame&&!colorSame){
-            float e=internalExposure();
-            const vec3 luma=vec3(.2126,.7152,.0722);
-            vec3 tc=c/(1.+max(0.,dot(c,luma))*e);
-            vec3 oc=rgb(old.x);
-            vec3 to=oc/(1.+max(0.,dot(oc,luma))*e);
-            vec3 dc=abs(tc-to);
-            float peak=max(max(tc.r,max(tc.g,tc.b)),max(to.r,max(to.g,to.b)));
-            colorSame=max(dc.r,max(dc.g,dc.b))<=.007+.022*peak;
-        }
-        bool same=depthSame&&colorSame;
+        // Equality is a cache contract, not a perceptual threshold. An
+        // unchanged transparent layer may lock. Coverage and layer transitions
+        // invalidate the phase even when the opaque RGB happens to match.
+        if((pc.flags.x&262144)!=0)mask|=2u;
+        bool same=old.x==packedColor&&((old.y^z)&mask)==0u;
         z=(z&~bit)|(same?bit:0u);
     }
 #endif

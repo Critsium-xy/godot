@@ -117,6 +117,7 @@ public:
 		int mode = -1;
 		float max_scale = 0.0f;
 		bool measure = false;
+		bool use_phase_order = false;
 		bool active = false;
 		int effective_mode = -1;
 		Size2i capacity;

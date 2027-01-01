@@ -10,3 +10,12 @@ Require exit code zero and SUMMARY effect=true clean=6 failed=false. Verify the 
 The scene compares two independent views before and after removing a translucent object. Frames 30 through 35 must match byte for byte in RGB8. It exercises camera cuts, continuous zoom, orthographic projection, MSAA, FSR2 switching and viewport destruction. The additional checks cover per-view mode selection, explicit reset, sharpening, pipeline reuse, delayed GPU timestamps, memory, dynamic resolution, camera exposure and allocation growth. A transparent SubViewport checks clear, translucent and solid coverage, including a moving orthographic camera with legacy Layer6 and all three presets under MSAA. Require PRESET_CHECK for modes 4, 5 and 6. The checks cover stability, external exposure, the independent sharpening override and legacy fallback, mixed input sizes and an explicit history reset. At native scale, the project selects Quality and per-viewport overrides select Default and Performance. Finally the test disables rendering and requires zero draws during 24 idle process frames after pending work drains.
 
 Require QUALITY_SCALE_CHECK completed. This exercises transitions between fixed and mixed input grids, including static history, non-hundredth stability values, sharpening and auto-exposure without a history reset or reallocation.
+
+## History and radiance
+
+Run the dedicated history scene with the same 960 by 540 viewport.
+
+    godot --path misc/tests/nekosr --rendering-driver d3d12 --fixed-fps 60 --verbose res://history.tscn
+    godot --path misc/tests/nekosr --rendering-driver vulkan --fixed-fps 60 --verbose res://history.tscn
+
+Require exit code zero, the expected NekoSR HDR backend, three HISTORY lines for modes 4 through 6, and HISTORY_CHECK failed=false. With no camera motion, white half-pixel lines against black should stay visible, their appearance through a stationary transparent layer should repeat, and a removed bright panel should leave no persistent signal on the dark background. The script checks the first three frames after removal, including the first frame.
