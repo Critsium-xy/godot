@@ -212,7 +212,7 @@ void main() {
 			bool hit = facing_camera ? (t <= depth_t) : (depth_t <= edge_t);
 			int mip_offset = hit ? -1 : +1;
 
-			if (cur_level == 0) {
+			if (hit && cur_level == 0) {
 				float z0 = linearize_depth(cell_depth);
 				float z1 = linearize_depth(cur_screen_pos.z);
 
@@ -235,75 +235,68 @@ void main() {
 		}
 
 		vec3 cur_screen_pos = screen_pos + screen_ray_dir * t;
-
-		vec4 reprojected_pos;
-		reprojected_pos.xy = cur_screen_pos.xy * 2.0 - 1.0;
-		reprojected_pos.z = cur_screen_pos.z;
-		reprojected_pos.w = 1.0;
-		reprojected_pos = scene_data.reprojection[params.view_index] * reprojected_pos;
-		reprojected_pos.xy = reprojected_pos.xy / reprojected_pos.w * 0.5 + 0.5;
-
-		// Instead of hard rejecting samples, write sample validity to the alpha channel.
-		// This allows invalid samples to write mip levels to let valid samples have smoother roughness transitions.
-		float validity = 1.0;
+		float ray_len = length(screen_ray_dir.xy * t);
 
 		// Hit validation logic is referenced from here:
 		// https://github.com/GPUOpen-Effects/FidelityFX-SSSR/blob/master/ffx-sssr/ffx_sssr.h
+		if (t < t_max) {
+			ivec2 cur_pixel_pos = ivec2(cur_screen_pos.xy * params.screen_size);
+			float hit_depth = texelFetch(source_hiz, cur_pixel_pos, 0).x;
+			if (hit_depth != 0.0) {
+				float validity = 1.0;
 
-		ivec2 cur_pixel_pos = ivec2(cur_screen_pos.xy * params.screen_size);
+				if (all(lessThan(abs(screen_ray_dir.xy * t), 2.0 / params.screen_size))) {
+					vec3 hit_normal = texelFetch(source_normal_roughness, cur_pixel_pos, 0).xyz * 2.0 - 1.0;
+					if (dot(ray_dir, hit_normal) >= 0.0) {
+						validity = 0.0;
+					}
+				}
 
-		float hit_depth = texelFetch(source_hiz, cur_pixel_pos, 0).x;
-		if (t >= t_max || hit_depth == 0.0) {
-			validity = 0.0;
-		}
+				if (validity > 0.0) {
+					vec3 cur_pos = compute_view_pos(cur_screen_pos);
+					vec3 hit_pos = compute_view_pos(vec3(cur_screen_pos.xy, hit_depth));
 
-		if (all(lessThan(abs(screen_ray_dir.xy * t), 2.0 / params.screen_size))) {
-			vec3 hit_normal = texelFetch(source_normal_roughness, cur_pixel_pos, 0).xyz * 2.0 - 1.0;
-			if (dot(ray_dir, hit_normal) >= 0.0) {
-				validity = 0.0;
+					float delta = length(cur_pos - hit_pos);
+					float confidence = 1.0 - smoothstep(0.0, params.depth_tolerance, delta);
+					validity *= clamp(confidence * confidence, 0.0, 1.0);
+				}
+
+				if (validity > 0.0) {
+					vec4 reprojected_pos;
+					reprojected_pos.xy = cur_screen_pos.xy * 2.0 - 1.0;
+					reprojected_pos.z = cur_screen_pos.z;
+					reprojected_pos.w = 1.0;
+					reprojected_pos = scene_data.reprojection[params.view_index] * reprojected_pos;
+					reprojected_pos.xy = reprojected_pos.xy / reprojected_pos.w * 0.5 + 0.5;
+
+					vec2 reprojected_pixel_pos = reprojected_pos.xy * params.screen_size;
+					vec2 margin = vec2((params.screen_size.x + params.screen_size.y) * 0.05); // Make a uniform margin.
+					vec2 margin_grad = mix(params.screen_size - reprojected_pixel_pos, reprojected_pixel_pos, lessThan(reprojected_pixel_pos, params.screen_size * 0.5));
+					float margin_blend = smoothstep(0.0, margin.x * margin.y, margin_grad.x * margin_grad.y);
+
+					// Fade In / Fade Out
+					float grad = ray_len;
+					float fade_in = params.curve_fade_in == 0.0 ? 1.0 : pow(clamp(grad, 0.0, 1.0), params.curve_fade_in);
+					float fade_out = params.distance_fade == 0.0 ? 1.0 : pow(clamp(1.0 - grad, 0.0, 1.0), params.distance_fade);
+					float fade = fade_in * fade_out;
+
+					// Ensure that precision errors do not introduce any fade. Even if it is just slightly below 1.0,
+					// strong specular light can leak through the reflection.
+					if (fade > 0.999) {
+						fade = 1.0;
+					}
+
+					validity *= fade * margin_blend;
+
+					if (validity > 0.0) {
+						color = vec4(textureLod(source_last_frame, reprojected_pos.xy, 0).xyz, 1.0) * validity;
+
+						// Tone map the SSR color to have smoother roughness filtering across samples with varying luminance.
+						const vec3 rec709_luminance_weights = vec3(0.2126, 0.7152, 0.0722);
+						color.rgb /= 1.0 + dot(color.rgb, rec709_luminance_weights);
+					}
+				}
 			}
-		}
-
-		vec3 cur_pos = compute_view_pos(cur_screen_pos);
-		vec3 hit_pos = compute_view_pos(vec3(cur_screen_pos.xy, hit_depth));
-
-		float delta = length(cur_pos - hit_pos);
-		float confidence = 1.0 - smoothstep(0.0, params.depth_tolerance, delta);
-		validity *= clamp(confidence * confidence, 0.0, 1.0);
-
-		float margin_blend = 1.0;
-		vec2 reprojected_pixel_pos = reprojected_pos.xy * params.screen_size;
-
-		vec2 margin = vec2((params.screen_size.x + params.screen_size.y) * 0.05); // Make a uniform margin.
-		{
-			// Blend fading out towards inner margin.
-			// 0.5 = midpoint of reflection
-			vec2 margin_grad = mix(params.screen_size - reprojected_pixel_pos, reprojected_pixel_pos, lessThan(reprojected_pixel_pos, params.screen_size * 0.5));
-			margin_blend = smoothstep(0.0, margin.x * margin.y, margin_grad.x * margin_grad.y);
-		}
-
-		float ray_len = length(screen_ray_dir.xy * t);
-
-		// Fade In / Fade Out
-		float grad = ray_len;
-		float fade_in = params.curve_fade_in == 0.0 ? 1.0 : pow(clamp(grad, 0.0, 1.0), params.curve_fade_in);
-		float fade_out = params.distance_fade == 0.0 ? 1.0 : pow(clamp(1.0 - grad, 0.0, 1.0), params.distance_fade);
-		float fade = fade_in * fade_out;
-
-		// Ensure that precision errors do not introduce any fade. Even if it is just slightly below 1.0,
-		// strong specular light can leak through the reflection.
-		if (fade > 0.999) {
-			fade = 1.0;
-		}
-
-		validity *= fade * margin_blend;
-
-		if (validity > 0.0) {
-			color = vec4(textureLod(source_last_frame, reprojected_pos.xy, 0).xyz, 1.0) * validity;
-
-			// Tone map the SSR color to have smoother roughness filtering across samples with varying luminance.
-			const vec3 rec709_luminance_weights = vec3(0.2126, 0.7152, 0.0722);
-			color.rgb /= 1.0 + dot(color.rgb, rec709_luminance_weights);
 		}
 
 		if (roughness > 0.001) {

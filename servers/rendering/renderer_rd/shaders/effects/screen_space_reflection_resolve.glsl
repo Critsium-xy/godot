@@ -22,6 +22,11 @@ params;
 
 void get_sample(float depth, vec3 normal, float roughness, ivec2 pixel_pos, out vec4 color, out float weight) {
 	float sample_depth = texelFetch(source_depth_half, pixel_pos, 0).x;
+	if (sample_depth == 0.0) {
+		color = vec4(0.0);
+		weight = 0.0;
+		return;
+	}
 	vec4 sample_normal_roughness = texelFetch(source_normal_roughness_half, pixel_pos, 0);
 	vec3 sample_normal = normalize(sample_normal_roughness.xyz * 2.0 - 1.0);
 	float sample_roughness = sample_normal_roughness.w;
@@ -63,13 +68,23 @@ void main() {
 	}
 
 	float depth = texelFetch(source_depth, pixel_pos, 0).x;
+	if (depth == 0.0) {
+		imageStore(output_color, pixel_pos, vec4(0.0));
+		return;
+	}
+
 	vec4 normal_roughness = texelFetch(source_normal_roughness, pixel_pos, 0);
-	vec3 normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 	float roughness = normal_roughness.w;
 	if (roughness > 0.5) {
 		roughness = 1.0 - roughness;
 	}
 	roughness /= (127.0 / 255.0);
+	if (roughness >= 0.7) {
+		imageStore(output_color, pixel_pos, vec4(0.0));
+		return;
+	}
+
+	vec3 normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 
 	vec2 half_tex_coord = (pixel_pos + 0.5) * 0.5;
 	vec2 bilinear_weights = fract(half_tex_coord);
