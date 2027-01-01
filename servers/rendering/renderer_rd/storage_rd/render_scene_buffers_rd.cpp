@@ -107,7 +107,14 @@ void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 void RenderSceneBuffersRD::update_samplers() {
 	float computed_mipmap_bias = texture_mipmap_bias;
 
-	if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS)) {
+	if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEKOSR) {
+		// RendererViewport already supplies log2(scaling_3d_scale) to align texture LOD with the output grid.
+		// NekoSR uses a fixed 8-phase Halton window, so adding -0.5 at low render scales overshoots the 8-phase
+		// Nyquist limit on distant textures; only add a mild sharpness bias as render scale approaches native 1.0x.
+		const float scale_ratio = target_size.x > 0 ? CLAMP(float(internal_size.x) / float(target_size.x), 0.0f, 1.0f) : 1.0f;
+		const float native_t = CLAMP((scale_ratio - 0.67f) / 0.33f, 0.0f, 1.0f);
+		computed_mipmap_bias -= 0.2f * native_t;
+	} else if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_DLSS)) {
 		// Use negative mipmap LOD bias when TAA, FSR2 or MetalFX Temporal is enabled to compensate for loss of sharpness.
 		// DLSS already receives log2(scaling_3d_scale) from RendererViewport (e.g. -1.0 at 0.5x); subtracting an extra -0.5
 		// over-biases distant textures and increases high-frequency shimmering at low render scales.

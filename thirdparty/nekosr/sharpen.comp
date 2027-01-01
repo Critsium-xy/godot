@@ -27,13 +27,22 @@ void main(){
     float coverage=cw.a;
     vec3 a=sSharp[center+1].rgb,b=sSharp[center-1].rgb;
     vec3 d=sSharp[center+10].rgb,e=sSharp[center-10].rgb;
-    vec3 lo=min(c,min(min(a,b),min(d,e))),hi=max(c,max(max(a,b),max(d,e)));
-    vec3 diff=c-.25*(a+b+d+e);
-    vec3 range=hi-lo;
+    vec3 nw=sSharp[center-11].rgb,ne=sSharp[center-9].rgb;
+    vec3 sw=sSharp[center+9].rgb,se=sSharp[center+11].rgb;
+    vec3 lo4=min(min(a,b),min(d,e)),hi4=max(max(a,b),max(d,e));
+    vec3 lo8=min(lo4,min(min(nw,ne),min(sw,se)));
+    vec3 hi8=max(hi4,max(max(nw,ne),max(sw,se)));
+    vec3 lo=min(c,lo4),hi=max(c,hi4);
+    vec3 diff=c-(2.*(a+b+d+e)+(nw+ne+sw+se))*(1./12.);
+    vec3 range=hi8-min(c,lo8);
     float strength=intBitsToFloat(pc.flags.w);
-    // Limit boost near high contrast boundaries without ringing overshoot.
-    float rel=dot(range,vec3(.2126,.7152,.0722))/max(.00001,dot(hi+lo,vec3(.2126,.7152,.0722)));
-    vec3 outc=c+diff*(strength*clamp(1.-1.15*rel,0.,1.));
+    const vec3 luma=vec3(.2126,.7152,.0722);
+    float rangeL=dot(range,luma);
+    // Limit boost near high contrast boundaries and damp 1px Nyquist checkerboard shimmer.
+    float rel=rangeL/max(.00001,dot(hi8+min(c,lo8),luma));
+    float osc=abs(dot(c-.25*(a+b+d+e),luma))/max(.00001,rangeL);
+    float antiShimmer=1.-.72*smoothstep(.42,.80,osc);
+    vec3 outc=c+diff*(strength*clamp(1.-1.15*rel,0.,1.)*antiShimmer);
     outc=coverage>0.?clamp(outc,lo,hi):vec3(0.);
 #if HDR
     imageStore(colorOut,id,vec4(clamp(outc,0.,65504.),coverage));

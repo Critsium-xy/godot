@@ -3,12 +3,42 @@
 #else
 #define UNROLL_TAPS
 #endif
+vec3 tm(vec3 c,float e){
+    float y=max(0.,dot(c,vec3(.2126,.7152,.0722)))*e;
+    return c/(1.+y);
+}
+vec3 untm(vec3 c,float e){
+    float y=max(0.,dot(c,vec3(.2126,.7152,.0722)))*e;
+    return c/max(1.-y,1.5e-4);
+}
+vec3 toYCoCg(vec3 c){
+    return vec3(.25*c.r+.5*c.g+.25*c.b,.5*c.r-.5*c.b,-.25*c.r+.5*c.g-.25*c.b);
+}
+vec3 fromYCoCg(vec3 y){
+    float t=y.x-y.z;
+    return max(vec3(0.),vec3(t+y.y,y.x+y.z,t-y.y));
+}
+float sampleLighting(vec2 pIn){
+    ivec2 grid=(low+7)/8;
+    vec2 g=(pIn+.5)*.125-.5;
+    ivec2 b0=ivec2(floor(g));
+    vec2 f=fract(g);
+    ivec2 b1=clamp(b0+1,ivec2(0),grid-1);
+    b0=clamp(b0,ivec2(0),grid-1);
+    float v00=uintBitsToFloat(jobs[1+b0.y*grid.x+b0.x]);
+    float v10=uintBitsToFloat(jobs[1+b0.y*grid.x+b1.x]);
+    float v01=uintBitsToFloat(jobs[1+b1.y*grid.x+b0.x]);
+    float v11=uintBitsToFloat(jobs[1+b1.y*grid.x+b1.x]);
+    return mix(mix(v00,v10,f.x),mix(v01,v11,f.x),f.y);
+}
 // Default, Performance and Quality reconstruct fractional coverage along a dilated
 // foreground track. Treat background taps on the same ray as coverage rather
 // than rejecting the whole history when jitter lands on a different surface.
 void main(){
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(id,dim)))return;
+    const vec3 luma=vec3(.2126,.7152,.0722);
+    float expVal=internalExposure();
     float s=clamp(pc.response.x,0.,1.);
     vec2 target=(vec2(id)+.5)*pc.timeParams.zw-.5;
     vec2 p=target-positions[0].xy;
@@ -17,7 +47,7 @@ void main(){
     // PT provides direct motion with no composition texture.
     vec4 hint=(pc.flags.x&256)!=0?texelFetch(composition,n,0):vec4(0.);
     float mask=engineReactive(n);
-    float lighting=uintBitsToFloat(jobs[1+(n.y/8)*((low.x+7)/8)+n.x/8]);
+    float lighting=sampleLighting(p);
     float sigma=mix(.193,.247,s);
     float fall=.72134752/(sigma*sigma);
     float centerZ=unpackZ(records[center].y),z=centerZ,farZ=z;
@@ -25,13 +55,17 @@ void main(){
     vec3 lo=vec3(1.e9),hi=vec3(0.),base=vec3(0.);
     vec4 sum=vec4(0.);
     uint repeated=(pc.flags.x&16384)!=0?256u:1u;
+    uint firstPacked=0u;
+    bool uniform4=true;
     UNROLL_TAPS for(int j=0;j<4;j++){
         ivec2 u=b+ivec2(j&1,j>>1);
         int ix=indexOf(u,0);
         uvec2 rec=records[ix];
+        if(j==0)firstPacked=rec.x;
+        else uniform4=uniform4&&(rec.x==firstPacked);
         repeated&=rec.y;
         float d=unpackZ(rec.y);
-        vec3 c=rgb(rec.x);
+        vec3 c=tm(rgb(rec.x),expVal);
         vec2 r=vec2(u)-p,w=1.-abs(r);
         base+=c*w.x*w.y;lo=min(lo,c);hi=max(hi,c);
         sum+=vec4(c,1.)*exp2(-fall*dot(r,r));
@@ -42,7 +76,15 @@ void main(){
     float speed=length(v);
     float divergence=length(backV-v);
     bool edge=farZ>1.04*z;
-    float risk=max(mask,max(.65*hint.x,lighting));
+    float hiL=dot(hi,luma),loL=dot(lo,luma);
+    float detail=clamp((hiL-loL)/(.06+hiL),0.,1.);
+    // High-frequency distant edges/textures trip the 8x8 tile's cross-phase lighting vote
+    // every frame due to subpixel aliasing. Suppress false tile votes on subpixel detail
+    // while keeping full sensitivity on flat/smooth lighting transitions.
+    float subpixelAlias=max(smoothstep(.03,.36,detail),.85*hint.a);
+    float phaseLighting=lighting*(1.-.92*subpixelAlias);
+    float specHint=.60*hint.x*(1.-.45*smoothstep(.18,.65,detail)*(1.-smoothstep(.5,2.5,speed)));
+    float risk=max(mask,max(specHint,phaseLighting));
     float rotation=smoothstep(2.,10.,speed);
     float staticWeight=1.-smoothstep(.001,.03,max(speed,divergence));
     bool fixedPixel=staticWeight>.998;
@@ -66,7 +108,7 @@ void main(){
         uint packed;
         vec3 fixedColor;
 #ifdef STABLE_QUALITY
-        if(cacheable&&(saved.y&1023u)==lockBits){
+        if(cacheable&&(saved.y&1023u)==lockBits&&((pc.meta.x&3)!=0)){
             packed=saved.x;
             fixedColor=rgb(packed);
         }else
@@ -84,10 +126,10 @@ void main(){
                 int ix=indexOf(t,k);
                 vec2 r=vec2(t)-q;
                 float w=exp2(-fall*dot(r,r));
-                vec3 observation=rgb(records[ix].x);
+                vec3 observation=tm(rgb(records[ix].x),expVal);
                 complete+=vec4(observation,1.)*w;
             }
-            fixedColor=complete.rgb/max(complete.w,.0001);
+            fixedColor=untm(complete.rgb/max(complete.w,.0001),expVal);
             packed=encode(fixedColor);
         }
         still[(area-readBase)+ti]=uvec2(packed,(floatBitsToUint(z)&0xfffffc00u)|lockBits);
@@ -95,10 +137,11 @@ void main(){
         return;
     }
     float depthInv=1./max(z,.00001);
+    float coherentSlope=(1.-smoothstep(.04,.28,divergence))*clamp(farZ*depthInv-1.,0.,.30);
+    float depthTol=.05+.025*rotation+.65*coherentSlope;
     vec2 pos=target;
     float blocked=0.;
     // Route static and flat areas around the multi-frame trajectory.
-    float detail=clamp(dot(hi-lo,vec3(.2126,.7152,.0722))/(.12+dot(hi,vec3(.2126,.7152,.0722))),0.,1.);
     int count=min(frame,STEPS);
 #ifdef STABLE_QUALITY
     bool opaqueNow=(pc.flags.x&262144)!=0&&mask<=.025;
@@ -114,7 +157,7 @@ void main(){
     if(flatPatch)count=min(count,1);
 #ifdef STABLE_QUALITY
     // Skip tracing only when both reprojected grids agree with the uniform footprint.
-    if(flatPatch&&frame>0&&!fixedPixel&&all(equal(lo,hi))){
+    if(flatPatch&&frame>0&&!fixedPixel&&uniform4){
         vec2 oldPoint=vec2(id)+mv/pc.timeParams.zw;
         ivec2 t1=ivec2(floor(locate(target+mv,1)+.5));
         if(validAt(t1,1)&&all(greaterThanEqual(oldPoint,vec2(0.)))&&all(lessThan(oldPoint,vec2(dim-1)))){
@@ -122,7 +165,7 @@ void main(){
             int nearest=tiled2D(ivec2(floor(oldPoint+.5)),dim.x);
             if(still[readBase+nearest].x==packed&&records[indexOf(t1,1)].x==packed){
                 still[(area-readBase)+ti]=uvec2(packed,(floatBitsToUint(z)&0xfffffc00u)|64u);
-                storeResolved(id,ti,target,center,lo);
+                storeResolved(id,ti,target,center,rgb(packed));
                 return;
             }
         }
@@ -133,16 +176,17 @@ void main(){
     float carry=motionTrust*(1.-mask)*smoothstep(0.,.5,s);
     if(frame<2||fixedPixel)carry=0.;
     sigma-=.012*carry;
-    // A high contrast edge can trip the tile's lighting detector each
-    // phase. Let it vote, then test for actual lighting changes per pixel.
-    float phaseRisk=lighting*(1.-.95*smoothstep(.02,.5,detail));
-    float sampleWeight=1.-max(mask,mix(phaseRisk,risk,smoothstep(1.9,5.,speed)));
+    float sampleWeight=1.-max(mask,mix(phaseLighting,risk,smoothstep(1.9,5.,speed)));
     float stable=smoothstep(.5,1.,s);
 #endif
-    if(fixedPixel&&frame>0)count=0;
+    // Keep multi-phase trajectory coverage even on unlocked stationary pixels so
+    // slight GI/shadow micro-noise never drops back to single-phase sawtooth jitter.
+    if(fixedPixel&&frame>0&&!flatPatch)count=min(frame,min(STEPS,4));
     if(speed>3.)count=min(count,3);
     if(speed>12.)count=min(count,1);
-    float sigmaMove=mix(sigma,.253,rotation);
+    float lowScale=1.-smoothstep(.62,.95,min(pc.timeParams.z,pc.timeParams.w));
+    float antiShimmerSigma=mix(.238,.295,s);
+    float sigmaMove=mix(sigma,max(sigma,antiShimmerSigma),max(rotation,subpixelAlias*(.55+.45*lowScale)));
     float movingFall=.72134752/(sigmaMove*sigmaMove);
     for(int k=1;k<=STEPS;k++){
         if(k>count)break;
@@ -187,17 +231,20 @@ void main(){
 #endif
             float d=unpackZ(h.y);
             float dz=d*depthInv-1.;
-            bool same=abs(dz)<.05+.025*rotation;
+            bool same=abs(dz)<depthTol;
             if(same&&w>best){best=w;chosen=ix;}
             // A closer observation can be a thin surface missed this phase.
             // Permit it only if it shares the local trajectory.
             float valid=1.;
-            if(dz<-.045){
+            if(dz<-(.045+.45*coherentSlope)){
                 vec2 dv=flowAt(ix)/scale-v;
                 valid=(1.-smoothstep(.004,.1,dot(dv,dv)))*(1.-rotation);
                 blocked+=w*(1.-valid);
+            }else if(dz>depthTol){
+                vec2 dvBg=flowAt(ix)/scale-v;
+                valid*=1.-.85*smoothstep(.04,.35,dot(dvBg,dvBg));
             }
-            sum+=vec4(rgb(h.x),1.)*(w*valid);
+            sum+=vec4(tm(rgb(h.x),expVal),1.)*(w*valid);
         }
         if(best>0.){
             vec2 seen=flowAt(chosen)/scale;
@@ -210,8 +257,8 @@ void main(){
     float mixCurrent=max(1.-smoothstep(.03,.33,sum.w),mask);
     if(frame==0)mixCurrent=1.;
     float danger=clamp(blocked/(.2+sum.w),0.,1.);
-    float pad=.01+.015*min(5.,dot(hi,vec3(.333)));
-    vec3 cushion=pad+.07*(hi-lo);
+    float pad=.008+.015*min(1.,hiL);
+    vec3 cushion=pad+.08*(hi-lo);
     vec3 safe=clamp(col,lo-cushion,hi+cushion);
     col=mix(col,safe,max(rotation,max(danger,risk)));
     col=mix(col,base,mixCurrent);
@@ -231,10 +278,10 @@ void main(){
             if((records[indexOf(t,1)].y&2u)!=0u)prevMass=0.;
         }
 #endif
-        vec3 histColor=rgb(prior.x);
-        float lumDiff=abs(dot(histColor-base,vec3(.2126,.7152,.0722)));
-        float shift=length(histColor-clamp(histColor,lo,hi))/(.25+length(hi));
-        float lightReset=lighting*smoothstep(.012,.08,lumDiff);
+        vec3 histColor=tm(rgb(prior.x),expVal);
+        float lumDiff=abs(dot(histColor-base,luma));
+        float shift=length(histColor-clamp(histColor,lo,hi))/(.12+length(hi));
+        float lightReset=phaseLighting*smoothstep(.012,.08,lumDiff);
 #ifdef STABLE_QUALITY
         // A stopped camera needs several phases before the static lock
         // becomes valid. Retain detail through the intervening jitter, but
@@ -243,22 +290,23 @@ void main(){
         float soften=.87*(1.-stale);
         float weight=max(prevMass,2.5)*(1.-max(mask,max(.12*hint.x,lightReset*(1.-soften))));
         weight=min(weight,mix(2.4,9.,s));
-        if(!edge&&detail<.01&&lighting>.2)weight*=.08;
+        if(!edge&&detail<.02&&lighting>.2)weight*=.08;
         if(prevMass==0.||(prior.y&7u)==7u)weight=0.;
 #else
-        float weight=min(prevMass,mix(2.4,9.,s))*(1.-max(lightReset,max(mask,.65*hint.x)));
-        // Let a jitter phase miss a cable; cut on coherent changes.
-        if(shift>.25&&lighting>.18)weight*=.04;
+        float weight=min(prevMass,mix(2.4,9.,s))*(1.-max(lightReset,max(mask,specHint)));
+        // Let a jitter phase miss a cable/distant branch; cut only on coherent low-detail changes.
+        if(shift>.25&&lighting>.18&&subpixelAlias<.35)weight*=.04;
 #endif
-        mass=weight+sum.w;
-        col=(sum.rgb+weight*histColor)/max(.0001,mass);
+        float curW=min(sum.w,1.35);
+        mass=weight+curW;
+        col=(col*curW+weight*histColor)/max(.0001,mass);
         col=mix(col,base,mask);
     }else if(frame>0&&all(greaterThanEqual(old,vec2(0.)))&&all(lessThan(old,vec2(dim-1)))){
         ivec2 prior=ivec2(floor(old));
         vec4 history=vec4(0.);
+        float depthMatch=0.;
 #ifdef STABLE_QUALITY
         vec3 rawHistory=vec3(0.),amin=vec3(1.e9),amax=vec3(0.);
-        float depthMatch=0.;
         vec2 subpos=fract(old);
         vec2 curvature=subpos*(1.-subpos);
         ivec2 side=ivec2(greaterThanEqual(subpos,vec2(.5)));
@@ -274,14 +322,14 @@ void main(){
             vec2 bw=1.-abs(vec2(u)-old);
             uvec2 h=still[readBase+tiled2D(u,dim.x)];
             float dz=abs(uintBitsToFloat(h.y&0xfffffc00u)*depthInv-1.);
-            float g=1.-smoothstep(.025,.085,dz);
+            float g=1.-smoothstep(.028+.75*coherentSlope,.09+1.5*coherentSlope,dz);
             // Allow a geometry transition only when the two trajectories agree.
             float aligned=(1.-smoothstep(.02,.28,divergence))*(1.-smoothstep(.6,2.4,speed));
             float w=max(g,aligned*.55)*bw.x*bw.y;
-            vec3 hist=rgb(h.x);
+            vec3 hist=tm(rgb(h.x),expVal);
             history+=vec4(hist,1.)*w;
-#ifdef STABLE_QUALITY
             depthMatch+=g*bw.x*bw.y;
+#ifdef STABLE_QUALITY
             amin=min(amin,hist);amax=max(amax,hist);
             rawHistory+=hist*(bw.x*bw.y);
             if(j==0)hc=hist;
@@ -291,31 +339,41 @@ void main(){
         }
         vec3 prev=history.rgb/max(.0001,history.w);
         vec3 historyLo=min(lo,col),historyHi=max(hi,col);
-        float mixIIR=mix(.30,.875,s);
+        float coh=smoothstep(.15,.65,depthMatch)*(1.-smoothstep(.75,3.,speed))*
+                  (1.-smoothstep(.12,.75,divergence))*(1.-risk)*(1.-danger)*(1.-rotation);
+        float mixIIR=mix(mix(.30,.875,s),mix(.54,.91,s),coh*(.45+.55*subpixelAlias));
         // Carry motion-compensated evidence on low-speed edges when depth
-        // passes. Leave the current neighborhood and reject masks unchanged.
+        // passes. Use YCoCg chroma-tight, luma-cushioned clamping to stabilize
+        // distant subpixel detail across the 8-phase window without chroma ghosting.
         float blend=mixIIR*smoothstep(.025,.48,history.w)*(1.-risk)*(1.-danger)*(1.-rotation);
-        float detailWeight=1.-.12*smoothstep(.55,1.,detail)*smoothstep(.8,3.,speed);
+        float detailWeight=1.-.10*smoothstep(.55,1.,detail)*smoothstep(1.2,3.5,speed);
         blend*=detailWeight;
         blend*=1.-.62*smoothstep(.4,1.8,divergence);
-        vec3 baseline=mix(col,clamp(prev,historyLo-cushion,historyHi+cushion),blend);
+        vec3 yLo0=toYCoCg(historyLo),yHi0=toYCoCg(historyHi),yCol=toYCoCg(col);
+        vec3 yLo=min(min(yLo0,yHi0),yCol),yHi=max(max(yLo0,yHi0),yCol);
+        vec3 ySpan=max(vec3(0.),yHi-yLo);
+        vec2 cPad=vec2(.006)+.08*ySpan.yz;
+        float lPad=(.008+.015*yHi.x+.09*ySpan.x)+coh*(.020+.26*ySpan.x+.045*hint.a);
+        vec3 yPad=vec3(lPad,cPad);
+        vec3 clampedPrev=fromYCoCg(clamp(toYCoCg(prev),yLo-yPad,yHi+yPad));
+        vec3 baseline=mix(col,clampedPrev,blend);
 #ifdef STABLE_QUALITY
         if(uncovered){
             baseline=col;
         }else if(carry>.001){
             // Compensate bilinear blur with a bounded second difference.
             vec3 cx=hc-hx,cy=hc-hy;
-            vec3 ox=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(stepXY.x,0),ivec2(0),dim-1),dim.x)].x);
-            vec3 oy=rgb(still[readBase+tiled2D(clamp(anchor-ivec2(0,stepXY.y),ivec2(0),dim-1),dim.x)].x);
+            vec3 ox=tm(rgb(still[readBase+tiled2D(clamp(anchor-ivec2(stepXY.x,0),ivec2(0),dim-1),dim.x)].x),expVal);
+            vec3 oy=tm(rgb(still[readBase+tiled2D(clamp(anchor-ivec2(0,stepXY.y),ivec2(0),dim-1),dim.x)].x),expVal);
             cx+=hc-ox;cy+=hc-oy;
             vec3 correction=cx*curvature.x+cy*curvature.y;
-            rawHistory=clamp(rawHistory+mix(.57,.50,stable)*correction,amin,amax);
+            rawHistory=clamp(rawHistory+mix(.55,.48,stable)*correction,amin,amax);
             // Limit the feedback to the reconstructed envelope while retaining
             // weak subpixel detail that was absent in the latest phase.
             vec3 error=rawHistory-clamp(rawHistory,historyLo,historyHi);
             float outlier=length(error)/(.13+length(max(rawHistory,historyHi)));
-            vec3 bounded=clamp(rawHistory,historyLo-cushion,historyHi+cushion);
-            vec3 retained=mix(rawHistory,bounded,mix(.82,.69,stable));
+            vec3 bounded=fromYCoCg(clamp(toYCoCg(rawHistory),yLo-yPad,yHi+yPad));
+            vec3 retained=mix(rawHistory,bounded,mix(.74,.58,stable));
             float attenuation=.08*smoothstep(.08,.45,outlier);
             float disocclusion=.10*(1.-smoothstep(.03,.62,depthMatch));
             float weight=mix(.93,.955,stable)*(1.-max(attenuation,disocclusion));
@@ -326,10 +384,9 @@ void main(){
             float gap=length(off)/(.115+length(max(rawHistory,hi)));
             float lost=1.-smoothstep(.02,.45,depthMatch);
             float stale=smoothstep(.08,mix(.31,.37,stable),gap)*max(risk,.8*lost);
-            const vec3 luma=vec3(.2126,.7152,.0722);
             float now=dot(luma,base),before=dot(luma,amax);
-            float rise=smoothstep(.4422,.66,(now-before)/(.12+now));
-            float burst=smoothstep(.1,.4,dot(luma,hi)-before)*rise*lighting;
+            float rise=smoothstep(.4422,.66,(now-before)/(.08+now));
+            float burst=smoothstep(.08,.35,hiL-before)*rise*lighting;
             float reset=max(stale,burst);
             vec3 fresh=mix(col,base,reset*.88);
             baseline=mix(baseline,mix(fresh,retained,weight*(1.-reset)),carry);
@@ -337,7 +394,8 @@ void main(){
 #endif
         col=baseline;
     }
+    vec3 outLin=untm(col,expVal);
     uint meta=(floatBitsToUint(z)&0xfffffc00u)|(uint(clamp(round(mass*8.),0.,127.))<<3u)|staticAge;
-    still[(area-readBase)+ti]=uvec2(encode(col),meta);
-    storeResolved(id,ti,target,center,col);
+    still[(area-readBase)+ti]=uvec2(encode(outLin),meta);
+    storeResolved(id,ti,target,center,outLin);
 }
