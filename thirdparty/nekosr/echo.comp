@@ -182,8 +182,12 @@ void main(){
     if(fixedPixel)count=0;
 #ifdef STABLE_QUALITY
     if(!slow)count=min(count,4);
-    int nearHits=0,backgroundHits=0,firstHit=STEPS+1;
-    bool bracketed=false;
+    int firstHit=STEPS+1;
+    // Keep the short estimate for gaps that cannot be verified. A turn
+    // or a solid foreground may invalidate the longer track even though
+    // its first step is still usable.
+    vec4 shortEstimate=sum;
+    bool bracketed=false,motionMatches=true;
 #endif
     if(speed>3.)count=min(count,3);
     if(speed>12.)count=min(count,1);
@@ -255,7 +259,7 @@ void main(){
                 if(probe&&w>0.){
                     // Reject a different trajectory even if other taps agree.
                     firstHit=min(firstHit,k);
-                    nearHits=dot(dv,dv)<.025*.025?nearHits+1:STEPS+1;
+                    motionMatches=motionMatches&&dot(dv,dv)<.025*.025;
                 }
 #endif
             }else if(dz>depthTol){
@@ -264,15 +268,15 @@ void main(){
             }
 #ifdef STABLE_QUALITY
             else if(probe&&same&&w>0.&&h.x==firstPacked){
-                backgroundHits++;
-                // Newest to oldest. Require the same background on both
-                // sides of a near observation, not just after a reveal.
-                bracketed=bracketed||nearHits>0;
+                // The current footprint supplies the newer background.
+                // This matching phase must predate a nearer observation.
+                bracketed=bracketed||firstHit<=STEPS;
             }
 #endif
             sum+=vec4(rgb(h.x),1.)*(w*valid);
         }
 #ifdef STABLE_QUALITY
+        if(k==1)shortEstimate=sum;
         if(slow)continue;
 #endif
         if(best>0.){
@@ -283,14 +287,14 @@ void main(){
         }
     }
 #ifdef STABLE_QUALITY
-    // Require sparse foreground support and repeated matching background.
-    // An uncovered transparent layer must not revive older observations.
-    bool gapSupported=bracketed&&nearHits<=3&&backgroundHits>=2&&!uncovered;
-    // Fade from the newest foreground observation. The background alone
-    // cannot tell a missed wire from a removal. After four missing phases
-    // even a previously verified wire contributes no raw foreground color.
-    float freshness=gapSupported?max(0.,1.-.25*float(firstHit)):0.;
-    if(probe)sum.rgb=mix(base*sum.w,sum.rgb,freshness);
+    // A hit-count cutoff toggles the whole estimate when a moving line
+    // alternates between adjacent coverage counts in the jitter cycle.
+    // Require matching motion and a background on either side instead.
+    bool gapSupported=bracketed&&motionMatches&&!uncovered;
+    // Only the last two missed phases can borrow raw foreground color.
+    float freshness=gapSupported?max(0.,1.-.375*float(firstHit)):0.;
+    if(probe&&!gapSupported)sum=shortEstimate;
+    else if(probe)sum.rgb=mix(base*sum.w,sum.rgb,freshness);
 #endif
     vec3 col=sum.rgb/max(.00001,sum.w);
     float mixCurrent=max(1.-smoothstep(.03,.33,sum.w),mask);
@@ -421,7 +425,7 @@ void main(){
             float burst=smoothstep(.08,.35,hiL-before)*rise*max(lighting,signal);
             float reset=max(stale,burst);
             // Age out recursive color as well as the raw observations.
-            if(gapSupported)reset=max(reset,.55*(1.-freshness));
+            if(gapSupported)reset=max(reset,.25*(1.-freshness));
             vec3 fresh=mix(col,base,reset*.88);
             baseline=mix(baseline,mix(fresh,retained,weight*(1.-reset)),carry);
         }

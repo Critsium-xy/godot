@@ -19,3 +19,10 @@ Run the dedicated history scene with the same 960 by 540 viewport.
     godot --path misc/tests/nekosr --rendering-driver vulkan --fixed-fps 60 --verbose res://history.tscn
 
 Require exit code zero, the expected NekoSR HDR backend, three HISTORY lines for modes 4 through 6, and HISTORY_CHECK failed=false. With no camera motion, white half-pixel lines against black should stay visible, their appearance through a stationary transparent layer should repeat, and a removed bright panel should leave no persistent signal on the dark background. The script checks the first three frames after removal, including the first frame.
+
+## Moving lines
+
+    godot --path misc/tests/nekosr --rendering-driver d3d12 --fixed-fps 60 --verbose res://sampling.tscn
+    godot --path misc/tests/nekosr --rendering-driver vulkan --fixed-fps 60 --verbose res://sampling.tscn
+
+Require exit code zero, the requested NekoSR HDR backend, four SAMPLING case lines and SAMPLING_CHECK failed=false. At 50% input scale the camera travels one or three input pixels per eight phases. After 32 warmup frames the test tracks 32 line positions over 32 frames. The largest per-line mean absolute change in peak contrast catches periodic dropouts that disappear in the scene average. The test also checks average contrast to catch over-blurring and measures residual contrast over frames five through eight after removal.
