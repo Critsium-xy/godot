@@ -112,6 +112,17 @@ void RendererSceneRenderRD::volumetric_cloud_set_parameters(RID p_cloud, const R
 	volumetric_clouds.set_parameters(p_cloud, p_params);
 }
 
+float RendererSceneRenderRD::render_buffers_sample_cloud_shadow(const Ref<RenderSceneBuffers> &p_render_buffers, const Vector3 &p_world_position) const {
+	if (!is_volumetric_supported()) {
+		return 1.0f;
+	}
+	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	if (rb.is_null()) {
+		return 1.0f;
+	}
+	return volumetric_clouds.sample_cloud_shadow(rb, p_world_position);
+}
+
 RID RendererSceneRenderRD::local_volume_allocate() {
 	if (!is_volumetric_supported()) {
 		return RID();

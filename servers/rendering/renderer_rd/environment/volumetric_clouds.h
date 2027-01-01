@@ -47,6 +47,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_baked.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_sky_octmap.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/volumetric_cloud_temporal.glsl.gen.h"
+#include "core/os/mutex.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -66,6 +67,11 @@ class VolumetricCloudsRD {
 public:
 	struct CloudData : public RenderingServerTypes::VolumetricCloudParams {
 		uint64_t version = 1;
+		mutable double accum_wind_x = 0.0;
+		mutable double accum_wind_y = 0.0;
+		mutable double accum_detail_wind_x = 0.0;
+		mutable double accum_detail_wind_y = 0.0;
+		mutable double last_wind_time = -1.0;
 	};
 
 	static constexpr int MAX_LOCAL_VOLUMES = 32;
@@ -245,14 +251,61 @@ public:
 		TiledOctmapCache sky_baked;
 		bool sky_baked_fast_preview = false;
 		bool sky_baked_refine_fast = false;
+		int sky_baked_tiles_per_frame = 1;
+		int sky_baked_fast_sun_frames = 0;
+		double sky_baked_last_tile_wall_time = -1e9;
+		double sky_baked_last_frame_wall_time = -1.0;
+
+		// Frozen per-cycle snapshot for Sky-Baked strided tile coherence (prevents wind/camera/sun shear seams).
+		int sky_baked_cycle_grid_dim = 0;
+		float sky_baked_cycle_cam_pos[3] = { 0.0f, 0.0f, 0.0f };
+		float sky_baked_cycle_wind_offset[2] = { 0.0f, 0.0f };
+		float sky_baked_cycle_detail_wind_offset[2] = { 0.0f, 0.0f };
+		float sky_baked_cycle_time = 0.0f;
+		float sky_baked_cycle_sun_dir[3] = { 0.0f, 0.707f, 0.707f };
+		float sky_baked_cycle_sun_color[3] = { 1.0f, 1.0f, 1.0f };
+		float sky_baked_cycle_sun_energy = 1.0f;
+		float sky_baked_cycle_sec_dir[3] = { 0.0f, -1.0f, 0.0f };
+		float sky_baked_cycle_sec_color[3] = { 0.0f, 0.0f, 0.0f };
+		float sky_baked_cycle_sec_energy = 0.0f;
+		float sky_baked_cycle_ambient_color[3] = { 0.0f, 0.0f, 0.0f };
+
+		// Sky-Baked half-resolution God Rays buffers (allocated lazily when god rays are active).
+		Size2i sky_baked_god_rays_size;
+		RID sky_baked_god_rays;
+		RID sky_baked_god_rays_depth;
 
 		// 2D World-Space Sky Cloud Shadow Map (R16F) & 3D Height-Sliced LocalVolume3D Shadow Volume (R16F).
+		static constexpr int SHADOW_READBACK_SIZE = 32;
 		int shadow_map_size = 0;
 		int vol_shadow_size = 0;
 		int vol_shadow_slices = 0;
 		RID shadow_map;
 		RID vol_shadow_map;
+		RID shadow_readback_buf;
+		bool shadow_readback_in_flight = false;
+		uint64_t shadow_readback_generation = 0;
+		mutable Mutex shadow_readback_mutex;
+		bool shadow_readback_valid = false;
+		Vector<float> shadow_readback_samples;
+		Vector2 shadow_readback_center_xz;
+		float shadow_readback_inv_size = 0.0f;
+		float shadow_readback_cloud_floor = 0.0f;
+		float shadow_readback_cloud_ceiling = 0.0f;
+		Vector3 shadow_readback_sun_dir = Vector3(0.0f, 1.0f, 0.0f);
 		CloudShadowParams shadow_params;
+
+		// Time-gated 2D sky shadow map state (avoids redundant 512x512 full dispatches at high FPS).
+		bool shadow_map_valid = false;
+		bool shadow_dispatched_this_frame = false;
+		Vector2 shadow_last_center_xz;
+		float shadow_last_radius = 0.0f;
+		float shadow_last_strength = -1.0f;
+		Vector3 shadow_last_sun_dir = Vector3(0.0f, 0.0f, 0.0f);
+		RID shadow_last_cloud_rid;
+		uint64_t shadow_last_cloud_version = 0;
+		double shadow_last_update_wall_time = -1e9;
+		double shadow_last_sim_time = -1e9;
 
 		uint32_t frame_index = 0;
 		int last_render_mode = -1;
@@ -262,14 +315,20 @@ public:
 
 		void ensure_volumetric_buffers(const Size2i &p_size);
 		void free_volumetric_buffers();
+		void ensure_sky_baked_god_rays_buffers(const Size2i &p_size);
+		void free_sky_baked_god_rays_buffers();
 		void free_sky_baked_buffers();
 		void ensure_shadow_map(int p_size);
 		void free_shadow_map();
+		void invalidate_shadow_readback();
 		void ensure_vol_shadow_map(int p_size, int p_slices);
 		void free_vol_shadow_map();
 		void free_buffers();
 
-		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override { free_volumetric_buffers(); }
+		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override {
+			free_volumetric_buffers();
+			free_sky_baked_god_rays_buffers();
+		}
 		virtual void free_data() override { free_buffers(); }
 
 		~VolumetricCloudBuffers() { free_buffers(); }
@@ -405,6 +464,8 @@ private:
 		float rt_gi_energy;
 		float rt_gi_dir_inv_pi; // 1/PI in physical light units (lux -> diffuse radiance), 1.0 in non-physical (already pre-divided)
 		uint32_t local_volume_quality[4]; // x = max_raymarch_steps, y = sun_shadow_steps, z = local_light_shadow_steps, w = temporal_clip_gamma * 1000
+		int32_t sky_baked_tile_stride[2]; // 8x8 workgroup block stride for strided Sky-Baked / reflection octmap updates
+		int32_t god_rays_size[2]; // Half-res Sky-Baked god rays buffer size (0 = disabled/fallback)
 	};
 
 	mutable RID_Owner<CloudData, true> cloud_owner;
@@ -443,11 +504,11 @@ private:
 
 	VolumetricCloudCompositeShaderRD composite_shader;
 	RID composite_shader_version;
-	RID composite_pipelines[2]; // 0 = SKY_BAKED, 1 = VOLUMETRIC
+	RID composite_pipelines[3]; // 0 = SKY_BAKED, 1 = VOLUMETRIC, 2 = SKY_BAKED_GOD_RAYS
 
 	VolumetricCloudShadowShaderRD shadow_shader;
 	RID shadow_shader_version;
-	RID shadow_pipelines[2]; // 0 = SKY_2D, 1 = VOLUME_3D
+	RID shadow_pipelines[3]; // 0 = SKY_2D, 1 = VOLUME_3D, 2 = SKY_READBACK
 
 	VolumetricCloudSkyOctmapShaderRD sky_octmap_shader;
 	RID sky_octmap_shader_version;
@@ -492,8 +553,17 @@ private:
 		float last_secondary_energy = -1.0f;
 		Vector3 cycle_cam_pos;
 		double cycle_time = 0.0;
+		float cycle_wind_offset[2] = { 0.0f, 0.0f };
+		float cycle_detail_wind_offset[2] = { 0.0f, 0.0f };
+		Vector3 cycle_sun_dir = Vector3(0.0f, 0.707f, 0.707f);
+		Color cycle_primary_color = Color(1.0f, 1.0f, 1.0f);
+		float cycle_primary_energy = 1.0f;
+		Vector3 cycle_secondary_dir = Vector3(0.0f, -1.0f, 0.0f);
+		Color cycle_secondary_color = Color(0.0f, 0.0f, 0.0f);
+		float cycle_secondary_energy = 0.0f;
 		Vector3 last_cam_pos;
-		uint32_t dirty_counter = 0;
+		double last_tile_wall_time = -1e9;
+		double last_sky_dirty_wall_time = -1e9;
 	};
 	HashMap<RID, ReflectionCacheEntry> refl_caches;
 
@@ -517,10 +587,10 @@ private:
 	void _free_volume_baked_textures(LocalVolumeData *p_vd);
 	ResolvedCloudTextures _resolve_cloud_textures(const CloudData *p_cd) const;
 	void _fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, double p_time) const;
-	void _dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height);
+	void _dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_wg_x, int p_wg_y);
 	int _gather_local_volumes(const RenderDataRD *p_render_data, double p_time, bool p_for_shadow, bool &r_has_shadow_volumes, LocalVector<AABB> *r_out_aabbs = nullptr, float p_max_shadow_distance = 0.0f, RID *r_custom_ad = nullptr, RID *r_custom_em = nullptr, bool p_use_hwrt_gi = false, LocalVector<ProbeJobGPU> *r_probe_jobs = nullptr);
 	void _gather_local_lights(const RenderDataRD *p_render_data, const LocalVector<AABB> &p_vol_aabbs, const Vector3 &p_cam_pos, VolumetricCloudUBO &r_u) const;
-	void _render_sky_baked(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, const Vector3 &p_sun_dir, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, VolumetricCloudUBO &r_u);
+	void _render_sky_baked(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, RID p_sky_rid, const Vector3 &p_sun_dir, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, VolumetricCloudUBO &r_u);
 	void _render_volumetric(Ref<VolumetricCloudBuffers> &p_cb, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_cloud_rid, bool p_has_sky_cloud, int p_volume_count, bool p_use_hwrt_shadows, const LocalVector<ProbeJobGPU> &p_probe_jobs, const RTShadowSettings *p_rt_shadows, const GISettings &p_gi, RID p_full_color, RID p_full_depth, const Size2i &p_full_size, const Size2i &p_low_size, RID p_sky_lut_rd, RID p_trans_lut_rd, RID p_vfog_rd, RID p_cloud_shadow_rd, const RID *p_custom_ad, const RID *p_custom_em, RID p_dir_shadow_rd, RID p_dir_light_buf, RID p_shadow_atlas_rd, RID p_omni_light_buf, RID p_spot_light_buf, RID p_area_light_buf, RID p_area_atlas_rd, VolumetricCloudUBO &r_u);
 	static void _store_matrix(const Projection &p_mat, float *r_out);
 	static void _store_transform(const Transform3D &p_xform, float *r_out);
@@ -567,8 +637,11 @@ public:
 		RID depth_tex; // r = weighted cloud_dist (m), g = scene_dist (m)
 	};
 
+	static void _on_shadow_readback(const PackedByteArray &p_data, Ref<VolumetricCloudBuffers> p_cb, Vector2 p_center_xz, float p_inv_size, float p_cloud_floor, float p_cloud_ceiling, Vector3 p_sun_dir, uint64_t p_generation);
+
 	void render_shadow_map(const RenderDataRD *p_render_data, RID p_cloud_rid, double p_time);
 	CloudShadowParams get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	float sample_cloud_shadow(const Ref<RenderSceneBuffersRD> &p_render_buffers, const Vector3 &p_world_pos) const;
 	RID get_shadow_volume_ssbo() const { return shadow_volume_ssbo; }
 	TransparentOcclusionData get_transparent_occlusion_data(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 

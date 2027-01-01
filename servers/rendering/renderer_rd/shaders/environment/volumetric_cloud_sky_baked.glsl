@@ -25,12 +25,12 @@ float vc_hash12(vec2 p) {
 }
 
 void main() {
-	ivec2 local_px = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(local_px, vc.tile_size))) {
-		return;
-	}
-
-	ivec2 px = vc.tile_offset + local_px;
+	// 8x8 micro-tile striding: each compute workgroup writes a coherent 8x8 pixel block
+	// while striding uniformly across the octahedral sky so horizon-band rays are evenly
+	// distributed across every frame (eliminating single-frame horizon tile spikes).
+	ivec2 stride = max(vc.sky_baked_tile_stride, ivec2(1));
+	ivec2 block_coord = ivec2(gl_WorkGroupID.xy) * stride + vc.tile_offset;
+	ivec2 px = block_coord * 8 + ivec2(gl_LocalInvocationID.xy);
 	if (any(greaterThanEqual(px, vc.sky_baked_size))) {
 		return;
 	}
@@ -38,8 +38,8 @@ void main() {
 	vec2 uv = (vec2(px) + 0.5) / vec2(vc.sky_baked_size);
 	vec3 rd = vc_oct_to_dir(uv);
 
-	// Skip below-horizon texels when camera is below the cloud deck.
-	if (rd.y < -0.05 && vc.cam_pos.y < vc.cloud_floor) {
+	// Skip below-horizon texels where horizon_fade == 0.0 when camera is below the cloud deck.
+	if (rd.y <= -0.01 && vc.cam_pos.y < vc.cloud_floor) {
 		imageStore(sky_baked_out, px, vec4(0.0, 0.0, 0.0, 1.0));
 		return;
 	}

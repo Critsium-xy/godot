@@ -4,7 +4,9 @@
 
 #VERSION_DEFINES
 
+#ifndef MODE_SKY_READBACK
 #include "volumetric_cloud_inc.glsl"
+#endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -223,3 +225,37 @@ void main() {
 }
 
 #endif // MODE_VOLUME_3D
+
+#ifdef MODE_SKY_READBACK
+
+layout(set = 0, binding = 0) uniform sampler2D shadow_map_in;
+layout(set = 0, binding = 1, std430) restrict writeonly buffer ShadowReadbackOut {
+	float values[];
+}
+readback_out;
+
+layout(push_constant, std430) uniform ReadbackPushConstant {
+	int out_size;
+	float inv_out_size;
+	float _pad0;
+	float _pad1;
+}
+rp;
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	if (px.x >= rp.out_size || px.y >= rp.out_size) {
+		return;
+	}
+
+	// 2x2 bilinear box filter over the cell footprint to prevent single-texel aliasing on CPU readback.
+	vec2 uv_center = (vec2(px) + 0.5) * rp.inv_out_size;
+	vec2 q = vec2(0.25 * rp.inv_out_size);
+	float s0 = textureLod(shadow_map_in, uv_center + vec2(-q.x, -q.y), 0.0).r;
+	float s1 = textureLod(shadow_map_in, uv_center + vec2(q.x, -q.y), 0.0).r;
+	float s2 = textureLod(shadow_map_in, uv_center + vec2(-q.x, q.y), 0.0).r;
+	float s3 = textureLod(shadow_map_in, uv_center + vec2(q.x, q.y), 0.0).r;
+	readback_out.values[px.y * rp.out_size + px.x] = clamp((s0 + s1 + s2 + s3) * 0.25, 0.0, 1.0);
+}
+
+#endif // MODE_SKY_READBACK

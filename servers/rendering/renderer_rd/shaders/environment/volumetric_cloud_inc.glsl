@@ -133,6 +133,8 @@ layout(set = 0, binding = 0, std140) uniform VolumetricCloudParams {
 	float rt_gi_energy;
 	float rt_gi_dir_inv_pi;
 	uvec4 local_volume_quality; // x = max_raymarch_steps, y = sun_shadow_steps, z = local_light_shadow_steps, w = temporal_clip_gamma * 1000
+	ivec2 sky_baked_tile_stride; // 8x8 workgroup block stride for strided Sky-Baked / reflection octmap updates
+	ivec2 god_rays_size; // Half-res Sky-Baked god rays buffer size (0 = disabled/fallback)
 }
 vc;
 
@@ -790,7 +792,7 @@ vec4 vc_march_cloud(
 				transmittance *= step_trans;
 			} else {
 				empty_fine_steps++;
-				if (empty_fine_steps >= 6) {
+				if (empty_fine_steps >= 4) {
 					in_cloud = false;
 				}
 			}
@@ -855,9 +857,10 @@ vec4 vc_march_god_rays(
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 
-	const int SHAFT_STEPS = 24;
+	const int SHAFT_STEPS = 18;
 	float inv_steps = 1.0 / float(SHAFT_STEPS);
 	float dy = max(vc.sun_direction.y, 0.12);
+	vec2 sun_slope_xz = vc.sun_direction.xz / dy;
 	float h_scale = max(vc.cloud_floor * 1.35, 900.0);
 	float thr_lo = clamp(vc.god_rays_threshold, 0.0, 0.85);
 	float thr_hi = min(thr_lo + 0.58, 0.98);
@@ -878,8 +881,7 @@ vec4 vc_march_god_rays(
 			continue;
 		}
 
-		float t_plane = (vc.cloud_floor - pos.y) / dy;
-		vec2 hit_xz = pos.xz + vc.sun_direction.xz * t_plane;
+		vec2 hit_xz = pos.xz + sun_slope_xz * (vc.cloud_floor - pos.y);
 		vec2 uv = (hit_xz - vc.shadow_map_bounds.xy) * vc.shadow_map_bounds.z + 0.5;
 		// Keep samples inside the inscribed circle (r <= 0.42) so god rays never sample the 8%
 		// border fade-to-1.0 in volumetric_cloud_shadow.glsl and never produce rectangular step rings.

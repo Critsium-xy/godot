@@ -1241,6 +1241,7 @@ public:
 	PASS1(volumetric_cloud_initialize, RID)
 	PASS2(volumetric_cloud_set_parameters, RID, const RenderingServerTypes::VolumetricCloudParams &)
 	PASS2(environment_set_volumetric_cloud, RID, RID)
+	PASS2RC(float, render_buffers_sample_cloud_shadow, const Ref<RenderSceneBuffers> &, const Vector3 &)
 
 	PASS0R(RID, local_volume_allocate)
 	PASS1(local_volume_initialize, RID)

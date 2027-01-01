@@ -8,6 +8,44 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+#ifdef MODE_SKY_BAKED_GOD_RAYS
+
+layout(rgba16f, set = 0, binding = 1) uniform restrict writeonly image2D god_rays_out;
+layout(r32f, set = 0, binding = 2) uniform restrict writeonly image2D god_rays_depth_out;
+layout(set = 0, binding = 3) uniform sampler2D full_depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D cloud_shadow_map;
+layout(set = 0, binding = 5) uniform sampler2D transmittance_lut;
+
+void main() {
+	ivec2 hpx = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(hpx, vc.god_rays_size))) {
+		return;
+	}
+
+	ivec2 full_px = min(hpx * 2, vc.full_size - ivec2(1));
+	float full_z = texelFetch(full_depth_tex, full_px, 0).r;
+	vec2 uv = (vec2(full_px) + 0.5) / vec2(vc.full_size);
+	vec2 ndc = uv * 2.0 - 1.0;
+
+	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+	view_far.xyz /= view_far.w;
+	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
+
+	float full_dist = 200000.0;
+	if (full_z > 1e-6) {
+		vec4 view_p = vc.inv_projection * vec4(ndc, full_z, 1.0);
+		view_p.xyz /= view_p.w;
+		full_dist = length(view_p.xyz);
+	}
+
+	float shaft_jitter = fract(52.9829189 * fract(dot(vec2(hpx), vec2(0.06711056, 0.00583715))));
+	vec4 shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+	imageStore(god_rays_out, hpx, shafts);
+	imageStore(god_rays_depth_out, hpx, vec4(full_dist, 0.0, 0.0, 0.0));
+}
+
+#else
+
 layout(rgba16f, set = 0, binding = 1) uniform image2D scene_color_io;
 layout(set = 0, binding = 2) uniform sampler2D full_depth_tex;
 #ifdef MODE_SKY_BAKED
@@ -15,6 +53,8 @@ layout(set = 0, binding = 3) uniform sampler2D sky_baked_from_tex;
 layout(set = 0, binding = 4) uniform sampler2D sky_baked_to_tex;
 layout(set = 0, binding = 6) uniform sampler2D cloud_shadow_map;
 layout(set = 0, binding = 7) uniform sampler2D transmittance_lut;
+layout(set = 0, binding = 8) uniform sampler2D god_rays_tex;
+layout(set = 0, binding = 9) uniform sampler2D god_rays_depth_tex;
 
 // Ringing-free 4-tap cubic B-spline filter (shared UVs/weights when cross-fading two octahedral snapshots).
 void vc_bicubic_coords(vec2 uv, vec2 tex_size, out vec2 tc0, out vec2 tc1, out vec2 g1) {
@@ -89,13 +129,18 @@ void main() {
 	}
 
 	vec2 ndc = uv * 2.0 - 1.0;
-	vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
-	view_far.xyz /= view_far.w;
-	vec3 rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
+	vec3 rd = vec3(0.0, 1.0, 0.0);
+	bool rd_computed = false;
 
 	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
 	float cloud_view_z = 200000.0;
 	if (is_sky) {
+		vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+		view_far.xyz /= view_far.w;
+		vec3 view_dir = normalize(view_far.xyz);
+		rd = normalize(mat3(vc.cam_transform) * view_dir);
+		rd_computed = true;
+
 		vec2 oct_uv = vc_dir_to_oct(rd);
 		vec2 baked_sz = vec2(max(vc.sky_baked_size, ivec2(1)));
 		vec2 tc0, tc1, g1;
@@ -115,7 +160,7 @@ void main() {
 		if (vc.volumetric_fog_enabled > 0.5) {
 			float t_start, t_end;
 			if (vc_intersect_cloud_layer(vc.cam_pos, rd, 200000.0, t_start, t_end)) {
-				cloud_view_z = t_start * abs(normalize(view_far.xyz).z);
+				cloud_view_z = t_start * abs(view_dir.z);
 			}
 		}
 	}
@@ -128,8 +173,60 @@ void main() {
 			view_p.xyz /= view_p.w;
 			full_dist = length(view_p.xyz);
 		}
-		float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
-		shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+		if (vc.god_rays_size.x > 0 && vc.god_rays_size.y > 0) {
+			// Depth-aware 2x2 bilateral upsample of half-res god rays (exact center alignment at even pixels).
+			vec2 half_coord = vec2(px) * 0.5;
+			ivec2 base_hp = ivec2(floor(half_coord));
+			vec2 frac_hp = clamp(half_coord - vec2(base_hp), vec2(0.0), vec2(1.0));
+			const ivec2 OFF2[4] = ivec2[](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+			float bil_w[4] = float[](
+					(1.0 - frac_hp.x) * (1.0 - frac_hp.y),
+					frac_hp.x * (1.0 - frac_hp.y),
+					(1.0 - frac_hp.x) * frac_hp.y,
+					frac_hp.x * frac_hp.y);
+
+			vec4 accum = vec4(0.0);
+			float wsum = 0.0;
+			for (int k = 0; k < 4; ++k) {
+				ivec2 hp = clamp(base_hp + OFF2[k], ivec2(0), vc.god_rays_size - ivec2(1));
+				float h_dist = texelFetch(god_rays_depth_tex, hp, 0).r;
+				bool h_is_sky = h_dist > VC_SKY_DIST_THRESHOLD;
+				if (is_sky != h_is_sky) {
+					continue;
+				}
+				float depth_w = 1.0;
+				if (!is_sky) {
+					float rel_err = abs(full_dist - h_dist) / max(min(full_dist, h_dist), 5.0);
+					depth_w = exp(-rel_err * 12.0);
+				}
+				float w = (bil_w[k] + 1e-4) * depth_w;
+				if (w <= 1e-6) {
+					continue;
+				}
+				accum += texelFetch(god_rays_tex, hp, 0) * w;
+				wsum += w;
+			}
+			if (wsum > 1e-5) {
+				shafts = accum / wsum;
+			} else if (full_dist > 10.0) {
+				// Rare 1px silhouette fallback where all 4 half-res neighbors sit on the opposite side of a depth edge.
+				if (!rd_computed) {
+					vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+					view_far.xyz /= view_far.w;
+					rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
+				}
+				float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+				shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+			}
+		} else {
+			if (!rd_computed) {
+				vec4 view_far = vc.inv_projection * vec4(ndc, 0.0, 1.0);
+				view_far.xyz /= view_far.w;
+				rd = normalize(mat3(vc.cam_transform) * normalize(view_far.xyz));
+			}
+			float shaft_jitter = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+			shafts = vc_march_god_rays(vc.cam_pos, rd, full_dist, shaft_jitter, transmittance_lut, cloud_shadow_map);
+		}
 	}
 
 	if (cloud.a >= 0.999 && shafts.a >= 0.999 && dot(shafts.rgb, vec3(1.0)) <= 1e-4) {
@@ -233,3 +330,4 @@ void main() {
 	imageStore(scene_color_io, px, scene);
 #endif
 }
+#endif // !MODE_SKY_BAKED_GOD_RAYS

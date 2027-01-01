@@ -212,6 +212,7 @@ public:
 	virtual RID volumetric_cloud_allocate() override;
 	virtual void volumetric_cloud_initialize(RID p_rid) override;
 	virtual void volumetric_cloud_set_parameters(RID p_cloud, const RenderingServerTypes::VolumetricCloudParams &p_params) override;
+	virtual float render_buffers_sample_cloud_shadow(const Ref<RenderSceneBuffers> &p_render_buffers, const Vector3 &p_world_position) const override;
 
 	virtual RID local_volume_allocate() override;
 	virtual void local_volume_initialize(RID p_rid) override;

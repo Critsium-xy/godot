@@ -1751,6 +1751,14 @@ int RendererViewport::viewport_get_render_info(RID p_viewport, RSE::ViewportRend
 	return viewport->render_info.info[p_type][p_info];
 }
 
+float RendererViewport::viewport_sample_cloud_shadow(RID p_viewport, const Vector3 &p_world_position) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	if (!viewport || viewport->render_buffers.is_null() || !RSG::scene) {
+		return 1.0f;
+	}
+	return RSG::scene->render_buffers_sample_cloud_shadow(viewport->render_buffers, p_world_position);
+}
+
 void RendererViewport::viewport_set_debug_draw(RID p_viewport, RSE::ViewportDebugDraw p_draw) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);

@@ -31,6 +31,8 @@
 #include "volumetric_clouds.h"
 
 #include "core/config/project_settings.h"
+#include "core/object/callable_mp.h"
+#include "core/os/os.h"
 #ifdef RAYTRACING_ENABLED
 #include "servers/rendering/renderer_rd/effects/hwrt_scene.h"
 #endif
@@ -154,10 +156,42 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::free_volumetric_buffers() {
 	last_checkerboard = false;
 }
 
+void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_sky_baked_god_rays_buffers(const Size2i &p_size) {
+	if (sky_baked_god_rays_size == p_size && sky_baked_god_rays.is_valid() && sky_baked_god_rays_depth.is_valid()) {
+		return;
+	}
+	free_sky_baked_god_rays_buffers();
+
+	sky_baked_god_rays_size = p_size;
+	RD *rd = RD::get_singleton();
+
+	RD::TextureFormat tf_col;
+	tf_col.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf_col.texture_type = RD::TEXTURE_TYPE_2D;
+	tf_col.width = p_size.x;
+	tf_col.height = p_size.y;
+	tf_col.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	sky_baked_god_rays = rd->texture_create(tf_col, RD::TextureView());
+
+	RD::TextureFormat tf_depth = tf_col;
+	tf_depth.format = RD::DATA_FORMAT_R32_SFLOAT;
+	sky_baked_god_rays_depth = rd->texture_create(tf_depth, RD::TextureView());
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::free_sky_baked_god_rays_buffers() {
+	_free_rd(sky_baked_god_rays);
+	_free_rd(sky_baked_god_rays_depth);
+	sky_baked_god_rays_size = Size2i();
+}
+
 void VolumetricCloudsRD::VolumetricCloudBuffers::free_sky_baked_buffers() {
 	sky_baked.free_textures();
+	free_sky_baked_god_rays_buffers();
 	sky_baked_fast_preview = false;
 	sky_baked_refine_fast = false;
+	sky_baked_last_tile_wall_time = -1e9;
+	sky_baked_last_frame_wall_time = -1.0;
+	sky_baked_cycle_grid_dim = 0;
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
@@ -174,11 +208,26 @@ void VolumetricCloudsRD::VolumetricCloudBuffers::ensure_shadow_map(int p_size) {
 	tf.height = p_size;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	shadow_map = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	shadow_readback_buf = RD::get_singleton()->storage_buffer_create(SHADOW_READBACK_SIZE * SHADOW_READBACK_SIZE * sizeof(float));
+	shadow_readback_in_flight = false;
+}
+
+void VolumetricCloudsRD::VolumetricCloudBuffers::invalidate_shadow_readback() {
+	shadow_readback_in_flight = false;
+	shadow_readback_generation++;
+	MutexLock lock(shadow_readback_mutex);
+	shadow_readback_valid = false;
 }
 
 void VolumetricCloudsRD::VolumetricCloudBuffers::free_shadow_map() {
 	_free_rd(shadow_map);
+	_free_rd(shadow_readback_buf);
 	shadow_map_size = 0;
+	shadow_map_valid = false;
+	shadow_dispatched_this_frame = false;
+	shadow_last_update_wall_time = -1e9;
+	shadow_last_sim_time = -1e9;
+	invalidate_shadow_readback();
 	shadow_params.active = false;
 	shadow_params.shadow_map = RID();
 	shadow_params.inv_size = 0.0f;
@@ -316,19 +365,19 @@ void VolumetricCloudsRD::init() {
 	}
 
 	{
-		Vector<String> shadow_modes = { "\n#define MODE_SKY_2D\n", "\n#define MODE_VOLUME_3D\n" };
+		Vector<String> shadow_modes = { "\n#define MODE_SKY_2D\n", "\n#define MODE_VOLUME_3D\n", "\n#define MODE_SKY_READBACK\n" };
 		shadow_shader.initialize(shadow_modes);
 		shadow_shader_version = shadow_shader.version_create();
-		for (int i = 0; i < 2; i++) {
+		for (int i = 0; i < 3; i++) {
 			shadow_pipelines[i] = rd->compute_pipeline_create(shadow_shader.version_get_shader(shadow_shader_version, i));
 		}
 	}
 
 	{
-		Vector<String> comp_modes = { "\n#define MODE_SKY_BAKED\n", "\n#define MODE_VOLUMETRIC\n" };
+		Vector<String> comp_modes = { "\n#define MODE_SKY_BAKED\n", "\n#define MODE_VOLUMETRIC\n", "\n#define MODE_SKY_BAKED_GOD_RAYS\n" };
 		composite_shader.initialize(comp_modes);
 		composite_shader_version = composite_shader.version_create();
-		for (int i = 0; i < 2; i++) {
+		for (int i = 0; i < 3; i++) {
 			composite_pipelines[i] = rd->compute_pipeline_create(composite_shader.version_get_shader(composite_shader_version, i));
 		}
 	}
@@ -388,8 +437,12 @@ void VolumetricCloudsRD::cleanup() {
 	_free_rd(sky_baked_pipeline);
 	for (int i = 0; i < 2; i++) {
 		_free_rd(raymarch_pipelines[i]);
-		_free_rd(shadow_pipelines[i]);
+	}
+	for (int i = 0; i < 3; i++) {
 		_free_rd(composite_pipelines[i]);
+	}
+	for (int i = 0; i < 3; i++) {
+		_free_rd(shadow_pipelines[i]);
 	}
 	_free_rd(temporal_pipeline);
 	_free_rd(denoise_pipeline);
@@ -576,11 +629,60 @@ void VolumetricCloudsRD::free_rid(RID p_rid) {
 	}
 }
 
+static bool _cloud_visual_params_changed(const RenderingServerTypes::VolumetricCloudParams &a, const RenderingServerTypes::VolumetricCloudParams &b) {
+	// Exclude animation / cadence-only parameters (wind_speed, detail_wind_speed, wind_direction,
+	// sky_baked_update_frames) so changing them at runtime (e.g. timelapse) never triggers a
+	// jarring full sky-baked re-init and low-step preview flash.
+	return a.enabled != b.enabled ||
+			a.render_mode != b.render_mode ||
+			a.coverage != b.coverage ||
+			a.density != b.density ||
+			a.sharpness != b.sharpness ||
+			a.cloud_floor != b.cloud_floor ||
+			a.cloud_ceiling != b.cloud_ceiling ||
+			a.cloud_scale != b.cloud_scale ||
+			a.weather_noise_scale != b.weather_noise_scale ||
+			a.shape_noise_scale != b.shape_noise_scale ||
+			a.detail_noise_scale != b.detail_noise_scale ||
+			a.vertical_noise_detail != b.vertical_noise_detail ||
+			a.detail_erosion != b.detail_erosion ||
+			a.detail_inversion_height != b.detail_inversion_height ||
+			a.coverage_density_influence != b.coverage_density_influence ||
+			a.curl_strength != b.curl_strength ||
+			a.cloud_type_influence != b.cloud_type_influence ||
+			a.cloud_type_scale != b.cloud_type_scale ||
+			a.cloud_type_bias != b.cloud_type_bias ||
+			a.cloud_type_contrast != b.cloud_type_contrast ||
+			a.weather_map_as_mask != b.weather_map_as_mask ||
+			a.weather_map_world_size != b.weather_map_world_size ||
+			a.light_absorption != b.light_absorption ||
+			a.powder_strength != b.powder_strength ||
+			a.anisotropy != b.anisotropy ||
+			a.back_anisotropy != b.back_anisotropy ||
+			a.multi_scatter_octaves != b.multi_scatter_octaves ||
+			a.ambient_occlusion_strength != b.ambient_occlusion_strength ||
+			a.silver_lining_intensity != b.silver_lining_intensity ||
+			a.ambient_color != b.ambient_color ||
+			a.ambient_sky_affect != b.ambient_sky_affect ||
+			a.aerial_perspective_distance != b.aerial_perspective_distance ||
+			a.sky_baked_resolution != b.sky_baked_resolution ||
+			a.max_steps != b.max_steps ||
+			a.light_steps != b.light_steps ||
+			a.weather_map != b.weather_map ||
+			a.height_profile_1 != b.height_profile_1 ||
+			a.height_profile_2 != b.height_profile_2 ||
+			a.shape_noise != b.shape_noise ||
+			a.detail_noise != b.detail_noise;
+}
+
 void VolumetricCloudsRD::set_parameters(RID p_rid, const RenderingServerTypes::VolumetricCloudParams &p_params) {
 	CloudData *cd = cloud_owner.get_or_null(p_rid);
 	ERR_FAIL_NULL(cd);
+	const bool visual_changed = _cloud_visual_params_changed(*cd, p_params);
 	static_cast<RenderingServerTypes::VolumetricCloudParams &>(*cd) = p_params;
-	cd->version++;
+	if (visual_changed) {
+		cd->version++;
+	}
 }
 
 RID VolumetricCloudsRD::allocate_volume_rid() {
@@ -787,6 +889,7 @@ void VolumetricCloudsRD::mark_inactive(const Ref<RenderSceneBuffersRD> &p_render
 		cb->shadow_params.vol_active = false;
 		cb->shadow_params.vol_inv_size = 0.0f;
 		cb->shadow_params.clear_local_vol_shadows();
+		cb->invalidate_shadow_readback();
 	}
 }
 
@@ -1218,6 +1321,75 @@ void VolumetricCloudsRD::_store_transform(const Transform3D &p_xform, float *r_o
 	_store_matrix(p, r_out);
 }
 
+void VolumetricCloudsRD::_on_shadow_readback(const PackedByteArray &p_data, Ref<VolumetricCloudBuffers> p_cb, Vector2 p_center_xz, float p_inv_size, float p_cloud_floor, float p_cloud_ceiling, Vector3 p_sun_dir, uint64_t p_generation) {
+	if (p_cb.is_null() || p_generation != p_cb->shadow_readback_generation) {
+		return;
+	}
+	p_cb->shadow_readback_in_flight = false;
+
+	const int count = VolumetricCloudBuffers::SHADOW_READBACK_SIZE * VolumetricCloudBuffers::SHADOW_READBACK_SIZE;
+	if (p_data.size() < count * (int)sizeof(float)) {
+		return;
+	}
+
+	MutexLock lock(p_cb->shadow_readback_mutex);
+	p_cb->shadow_readback_samples.resize(count);
+	memcpy(p_cb->shadow_readback_samples.ptrw(), p_data.ptr(), count * sizeof(float));
+	p_cb->shadow_readback_center_xz = p_center_xz;
+	p_cb->shadow_readback_inv_size = p_inv_size;
+	p_cb->shadow_readback_cloud_floor = p_cloud_floor;
+	p_cb->shadow_readback_cloud_ceiling = p_cloud_ceiling;
+	p_cb->shadow_readback_sun_dir = p_sun_dir;
+	p_cb->shadow_readback_valid = true;
+}
+
+float VolumetricCloudsRD::sample_cloud_shadow(const Ref<RenderSceneBuffersRD> &p_render_buffers, const Vector3 &p_world_pos) const {
+	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
+		return 1.0f;
+	}
+	Ref<VolumetricCloudBuffers> cb = p_render_buffers->get_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD);
+	if (cb.is_null()) {
+		return 1.0f;
+	}
+
+	MutexLock lock(cb->shadow_readback_mutex);
+	if (!cb->shadow_readback_valid || cb->shadow_readback_inv_size <= 0.0f || p_world_pos.y >= cb->shadow_readback_cloud_ceiling) {
+		return 1.0f;
+	}
+	const int res = VolumetricCloudBuffers::SHADOW_READBACK_SIZE;
+	if (cb->shadow_readback_samples.size() < res * res) {
+		return 1.0f;
+	}
+
+	const float dy = MAX(cb->shadow_readback_sun_dir.y, 0.12f);
+	const float t_plane = (cb->shadow_readback_cloud_floor - p_world_pos.y) / dy;
+	const Vector2 hit_xz(p_world_pos.x + cb->shadow_readback_sun_dir.x * t_plane, p_world_pos.z + cb->shadow_readback_sun_dir.z * t_plane);
+	const Vector2 uv = (hit_xz - cb->shadow_readback_center_xz) * cb->shadow_readback_inv_size + Vector2(0.5f, 0.5f);
+	if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
+		return 1.0f;
+	}
+
+	const float fx = CLAMP(uv.x * float(res) - 0.5f, 0.0f, float(res - 1));
+	const float fy = CLAMP(uv.y * float(res) - 0.5f, 0.0f, float(res - 1));
+	const int x0 = (int)Math::floor(fx);
+	const int y0 = (int)Math::floor(fy);
+	const int x1 = MIN(x0 + 1, res - 1);
+	const int y1 = MIN(y0 + 1, res - 1);
+	const float tx = fx - float(x0);
+	const float ty = fy - float(y0);
+
+	const float *data = cb->shadow_readback_samples.ptr();
+	const float s00 = data[y0 * res + x0];
+	const float s10 = data[y0 * res + x1];
+	const float s01 = data[y1 * res + x0];
+	const float s11 = data[y1 * res + x1];
+	const float sx0 = Math::lerp(s00, s10, tx);
+	const float sx1 = Math::lerp(s01, s11, tx);
+	const float s_sky = CLAMP(Math::lerp(sx0, sx1, ty), 0.0f, 1.0f);
+	const float alt_fade = Math::smoothstep(cb->shadow_readback_cloud_floor, cb->shadow_readback_cloud_ceiling, p_world_pos.y);
+	return Math::lerp(s_sky, 1.0f, alt_fade);
+}
+
 VolumetricCloudsRD::CloudShadowParams VolumetricCloudsRD::get_shadow_params(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
 	if (p_render_buffers.is_null() || !p_render_buffers->has_custom_data(RB_SCOPE_VOLUMETRIC_CLOUD)) {
 		return CloudShadowParams();
@@ -1353,10 +1525,27 @@ void VolumetricCloudsRD::_fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const C
 	r_u.multi_scatter_octaves = CLAMP(p_cd->multi_scatter_octaves, 1, 4);
 	r_u.aerial_perspective_distance = MAX(p_cd->aerial_perspective_distance, 100.0f);
 
-	r_u.wind_offset[0] = wind_dir.x * p_cd->wind_speed * sc * t_sec;
-	r_u.wind_offset[1] = wind_dir.y * p_cd->wind_speed * sc * t_sec;
-	r_u.detail_wind_offset[0] = wind_dir.x * p_cd->detail_wind_speed * sc * t_sec;
-	r_u.detail_wind_offset[1] = wind_dir.y * p_cd->detail_wind_speed * sc * t_sec;
+	if (p_cd->last_wind_time < 0.0) {
+		p_cd->accum_wind_x = double(wind_dir.x) * double(p_cd->wind_speed) * double(sc) * p_time;
+		p_cd->accum_wind_y = double(wind_dir.y) * double(p_cd->wind_speed) * double(sc) * p_time;
+		p_cd->accum_detail_wind_x = double(wind_dir.x) * double(p_cd->detail_wind_speed) * double(sc) * p_time;
+		p_cd->accum_detail_wind_y = double(wind_dir.y) * double(p_cd->detail_wind_speed) * double(sc) * p_time;
+		p_cd->last_wind_time = p_time;
+	} else if (p_time > p_cd->last_wind_time) {
+		const double dt = MIN(p_time - p_cd->last_wind_time, 0.5);
+		p_cd->accum_wind_x += double(wind_dir.x) * double(p_cd->wind_speed) * double(sc) * dt;
+		p_cd->accum_wind_y += double(wind_dir.y) * double(p_cd->wind_speed) * double(sc) * dt;
+		p_cd->accum_detail_wind_x += double(wind_dir.x) * double(p_cd->detail_wind_speed) * double(sc) * dt;
+		p_cd->accum_detail_wind_y += double(wind_dir.y) * double(p_cd->detail_wind_speed) * double(sc) * dt;
+		p_cd->last_wind_time = p_time;
+	} else if (p_time < p_cd->last_wind_time) {
+		p_cd->last_wind_time = p_time;
+	}
+
+	r_u.wind_offset[0] = float(p_cd->accum_wind_x);
+	r_u.wind_offset[1] = float(p_cd->accum_wind_y);
+	r_u.detail_wind_offset[0] = float(p_cd->accum_detail_wind_x);
+	r_u.detail_wind_offset[1] = float(p_cd->accum_detail_wind_y);
 
 	r_u.earth_radius_m = 6371000.0f;
 	r_u.sharpness = CLAMP(p_cd->sharpness, 0.0f, 1.0f);
@@ -1369,7 +1558,10 @@ void VolumetricCloudsRD::_fill_cloud_common_ubo(VolumetricCloudUBO &r_u, const C
 	r_u.exposure_scale = 1.0f;
 }
 
-void VolumetricCloudsRD::_dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_width, int p_height) {
+void VolumetricCloudsRD::_dispatch_sky_baked(RID p_target_tex, const CloudData *p_cd, const ResolvedCloudTextures &p_tex, RID p_sky_lut_rd, RID p_trans_lut_rd, int p_wg_x, int p_wg_y) {
+	if (p_wg_x <= 0 || p_wg_y <= 0) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
 	RID baked_sh = sky_baked_shader.version_get_shader(sky_baked_shader_version, 0);
@@ -1387,7 +1579,7 @@ void VolumetricCloudsRD::_dispatch_sky_baked(RID p_target_tex, const CloudData *
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, sky_baked_pipeline);
 	rd->compute_list_bind_uniform_set(cl, usc->get_cache(baked_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8), 0);
-	rd->compute_list_dispatch(cl, (p_width + 7) / 8, (p_height + 7) / 8, 1);
+	rd->compute_list_dispatch(cl, p_wg_x, p_wg_y, 1);
 	rd->compute_list_end();
 }
 
@@ -1462,6 +1654,7 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.inv_size = 0.0f;
 		cb->shadow_params.vol_active = false;
 		cb->shadow_params.vol_inv_size = 0.0f;
+		cb->invalidate_shadow_readback();
 		return;
 	}
 
@@ -1476,12 +1669,16 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
-	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+	bool ubo_uploaded = false;
+	cb->shadow_dispatched_this_frame = false;
 
 	float dy = MAX(sun_dir.y, 0.12f);
 	cb->shadow_params.light_dir = sun_dir;
 
 	// Pass A: Pure 2D high-altitude sky cloud shadow map (R16F).
+	// Time-gated full refresh (monotonic wall-clock cadence scaled by texel wind drift) avoids redundant
+	// 240Hz 512x512 dispatches while guaranteeing zero in-place checkerboard shear and immediate response
+	// on init, camera texel snap, sun jump, or parameter changes.
 	if (need_sky_shadows || need_god_rays) {
 		int shadow_size = CLAMP(cd->shadow_map_size, 128, 2048);
 		cb->ensure_shadow_map(shadow_size);
@@ -1492,37 +1689,75 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		float t_cam_plane = (u.cloud_floor - cam_pos.y) / dy;
 		Vector2 raw_center(cam_pos.x + sun_dir.x * t_cam_plane, cam_pos.z + sun_dir.z * t_cam_plane);
 		Vector2 center_xz(Math::floor(raw_center.x / texel_m) * texel_m, Math::floor(raw_center.y / texel_m) * texel_m);
+		float eff_strength = need_sky_shadows ? CLAMP(cd->shadow_strength, 0.0f, 1.0f) : 1.0f;
 
-		struct ShadowPushConstant {
-			float center_xz[2];
-			float radius;
-			float strength;
-			int32_t shadow_size;
-			float pad[3];
-		} sp = {
-			{ center_xz.x, center_xz.y },
-			radius,
-			need_sky_shadows ? CLAMP(cd->shadow_strength, 0.0f, 1.0f) : 1.0f,
-			shadow_size,
-			{ 0.0f, 0.0f, 0.0f }
-		};
+		const double wall_time = double(OS::get_singleton()->get_ticks_usec()) * 1e-6;
+		bool sim_time_rewound = cb->shadow_map_valid && (p_time < cb->shadow_last_sim_time);
+		float sun_delta = cb->shadow_map_valid ? (1.0f - cb->shadow_last_sun_dir.dot(sun_dir)) : 1.0f;
+		bool need_immediate_shadow = !cb->shadow_map_valid ||
+				sim_time_rewound ||
+				cb->shadow_last_cloud_rid != p_cloud_rid ||
+				cb->shadow_last_cloud_version != cd->version ||
+				!cb->shadow_last_center_xz.is_equal_approx(center_xz) ||
+				Math::abs(cb->shadow_last_radius - radius) > 0.5f ||
+				Math::abs(cb->shadow_last_strength - eff_strength) > 1e-3f ||
+				sun_delta > 1e-4f;
 
-		rd->draw_command_begin_label("VolumetricCloud: Sky 2D Shadow Map");
-		RID sh = shadow_shader.version_get_shader(shadow_shader_version, 0);
-		RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
-		RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
-		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, tex.weather_rd }));
-		RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, tex.shape_rd }));
-		RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, tex.hp1_rd }));
-		RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, tex.hp2_rd }));
+		bool sun_moving = sun_delta > 1e-6f;
+		bool wind_moving = cd->wind_speed > 0.01f && Math::abs(p_time - cb->shadow_last_sim_time) > 1e-6;
+		double refresh_interval = sun_moving ? 0.033 : CLAMP(double(texel_m) / MAX(double(cd->wind_speed) * 8.0, 0.01), 0.033, 0.080);
+		bool need_periodic_shadow = !need_immediate_shadow && (wind_moving || sun_moving) && ((wall_time - cb->shadow_last_update_wall_time) >= refresh_interval);
 
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[0]);
-		rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
-		rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
-		rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
-		rd->compute_list_end();
-		rd->draw_command_end_label();
+		bool shadow_updated = false;
+		if (need_immediate_shadow || need_periodic_shadow) {
+			if (!ubo_uploaded) {
+				rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+				ubo_uploaded = true;
+			}
+
+			struct ShadowPushConstant {
+				float center_xz[2];
+				float radius;
+				float strength;
+				int32_t shadow_size;
+				float pad[3];
+			} sp = {
+				{ center_xz.x, center_xz.y },
+				radius,
+				eff_strength,
+				shadow_size,
+				{ 0.0f, 0.0f, 0.0f }
+			};
+
+			rd->draw_command_begin_label("VolumetricCloud: Sky 2D Shadow Map");
+			RID sh = shadow_shader.version_get_shader(shadow_shader_version, 0);
+			RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+			RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, cb->shadow_map);
+			RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ cd->weather_map_as_mask ? linear_clamp_sampler : linear_repeat_sampler, tex.weather_rd }));
+			RD::Uniform u3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_repeat_sampler, tex.shape_rd }));
+			RD::Uniform u4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, tex.hp1_rd }));
+			RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, tex.hp2_rd }));
+
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, shadow_pipelines[0]);
+			rd->compute_list_bind_uniform_set(cl, usc->get_cache(sh, 0, u0, u1, u2, u3, u4, u5), 0);
+			rd->compute_list_set_push_constant(cl, &sp, sizeof(sp));
+			rd->compute_list_dispatch(cl, (shadow_size + 7) / 8, (shadow_size + 7) / 8, 1);
+			rd->compute_list_end();
+			rd->draw_command_end_label();
+
+			cb->shadow_map_valid = true;
+			cb->shadow_dispatched_this_frame = true;
+			cb->shadow_last_update_wall_time = wall_time;
+			cb->shadow_last_sim_time = p_time;
+			cb->shadow_last_sun_dir = sun_dir;
+			cb->shadow_last_center_xz = center_xz;
+			cb->shadow_last_radius = radius;
+			cb->shadow_last_strength = eff_strength;
+			cb->shadow_last_cloud_rid = p_cloud_rid;
+			cb->shadow_last_cloud_version = cd->version;
+			shadow_updated = true;
+		}
 
 		cb->shadow_params.active = need_sky_shadows;
 		cb->shadow_params.shadow_map = cb->shadow_map;
@@ -1531,12 +1766,48 @@ void VolumetricCloudsRD::render_shadow_map(const RenderDataRD *p_render_data, RI
 		cb->shadow_params.cloud_floor = u.cloud_floor;
 		cb->shadow_params.cloud_ceiling = u.cloud_ceiling;
 		cb->shadow_params.pcf_filter = cd->shadow_pcf_filter;
+
+		// Downsample 2D sky cloud shadow map to 32x32 and schedule non-blocking async CPU readback
+		// only when sky shadows are actually enabled, shadow data updated (or not yet read back), and no previous readback is in flight.
+		if (need_sky_shadows) {
+			if ((shadow_updated || !cb->shadow_readback_valid) && !cb->shadow_readback_in_flight && cb->shadow_readback_buf.is_valid()) {
+				const int rb_size = VolumetricCloudBuffers::SHADOW_READBACK_SIZE;
+				struct ReadbackPushConstant {
+					int32_t out_size;
+					float inv_out_size;
+					float pad0;
+					float pad1;
+				} rp = { rb_size, 1.0f / float(rb_size), 0.0f, 0.0f };
+
+				RID rb_sh = shadow_shader.version_get_shader(shadow_shader_version, 2);
+				RD::Uniform ru0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ linear_clamp_sampler, cb->shadow_map }));
+				RD::Uniform ru1(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, cb->shadow_readback_buf);
+
+				RD::ComputeListID rb_cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(rb_cl, shadow_pipelines[2]);
+				rd->compute_list_bind_uniform_set(rb_cl, usc->get_cache(rb_sh, 0, ru0, ru1), 0);
+				rd->compute_list_set_push_constant(rb_cl, &rp, sizeof(rp));
+				rd->compute_list_dispatch(rb_cl, (rb_size + 7) / 8, (rb_size + 7) / 8, 1);
+				rd->compute_list_end();
+
+				Callable cb_fn = callable_mp_static(&VolumetricCloudsRD::_on_shadow_readback).bind(cb, center_xz, cb->shadow_params.inv_size, u.cloud_floor, u.cloud_ceiling, sun_dir, cb->shadow_readback_generation);
+				if (rd->buffer_get_data_async(cb->shadow_readback_buf, cb_fn) == OK) {
+					cb->shadow_readback_in_flight = true;
+				}
+			}
+		} else {
+			cb->invalidate_shadow_readback();
+		}
 	} else {
 		cb->free_shadow_map();
 	}
 
 	// Pass B: Dedicated 3D height-sliced shadow volume (R16F) for LocalVolume3D nodes.
 	if (need_vol_shadows) {
+		if (!ubo_uploaded) {
+			rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
+			ubo_uploaded = true;
+		}
 		int vol_map_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_map_size"), 64, 512);
 		int vol_map_slices = CLAMP(GLOBAL_GET_CACHED(int, "rendering/environment/local_volume/shadow_slices"), 4, 32);
 		cb->ensure_vol_shadow_map(vol_map_size, vol_map_slices);
@@ -1689,38 +1960,70 @@ bool VolumetricCloudsRD::update_reflection_cache(
 		rc.last_secondary_color = s_col;
 		rc.last_secondary_energy = s_energy;
 		rc.octmap.tile_idx = 0;
-		rc.dirty_counter = 0;
 	}
 
+	const double wall_time = double(OS::get_singleton()->get_ticks_usec()) * 1e-6;
 	bool cloud_moving = cd->wind_speed > 0.01f;
-	bool cam_moving = (p_cam_pos - rc.last_cam_pos).length_squared() > 0.25f;
+	float cam_frame_move_sq = (p_cam_pos - rc.last_cam_pos).length_squared();
+	bool cam_fast_moving = cam_frame_move_sq > 0.25f;
+	bool cam_moved_far = (p_cam_pos - rc.cycle_cam_pos).length_squared() > 100.0f;
 	rc.last_cam_pos = p_cam_pos;
-	if (!rc.octmap.needs_full_init && !cloud_moving && !cam_moving && rc.octmap.tile_idx == 0) {
+	if (!rc.octmap.needs_full_init && !cloud_moving && !cam_moved_far && rc.octmap.tile_idx == 0) {
 		if (rc.octmap.blend < 1.0f) {
 			rc.octmap.blend = MIN(rc.octmap.blend + 0.5f, 1.0f);
+			rc.last_sky_dirty_wall_time = wall_time;
 			return true;
 		}
 		return false;
 	}
 
+	// Wall-clock time-based update cadence (frame-rate independent & pause-safe): keeps IBL cost
+	// negligible at 240+ FPS while remaining smooth and responsive during wind drift or fast camera flight.
+	constexpr int GRID_DIM = 4;
+	constexpr int TOTAL_TILES = GRID_DIM * GRID_DIM;
+	constexpr int REFL_BLOCKS = (REFL_OCTMAP_SIZE + 7) / 8;
+	double tile_interval = cam_fast_moving ? 0.012 : 0.025;
+	double dirty_interval = cam_fast_moving ? 0.066 : 0.125;
+
+	if (!rc.octmap.needs_full_init && (wall_time - rc.last_tile_wall_time) < tile_interval) {
+		return false;
+	}
+
+	// Always advance cloud wind with live p_time (never rewind cd->last_wind_time with a backdated cycle_time!),
+	// then snapshot and restore frozen per-cycle wind/camera/light state so all 16 strided tiles belong to
+	// the exact same instant in time with zero 8x8 block boundary shear.
+	VolumetricCloudUBO u = {};
+	_fill_cloud_common_ubo(u, cd, tex, p_time);
 	if (rc.octmap.needs_full_init || rc.octmap.tile_idx == 0) {
 		rc.cycle_cam_pos = p_cam_pos;
 		rc.cycle_time = p_time;
+		rc.cycle_wind_offset[0] = u.wind_offset[0];
+		rc.cycle_wind_offset[1] = u.wind_offset[1];
+		rc.cycle_detail_wind_offset[0] = u.detail_wind_offset[0];
+		rc.cycle_detail_wind_offset[1] = u.detail_wind_offset[1];
+		rc.cycle_sun_dir = p_dir;
+		rc.cycle_primary_color = p_col;
+		rc.cycle_primary_energy = p_energy;
+		rc.cycle_secondary_dir = s_dir;
+		rc.cycle_secondary_color = s_col;
+		rc.cycle_secondary_energy = s_energy;
 	}
-
-	VolumetricCloudUBO u = {};
-	_fill_cloud_common_ubo(u, cd, tex, rc.cycle_time);
+	u.time = float(rc.cycle_time);
+	u.wind_offset[0] = rc.cycle_wind_offset[0];
+	u.wind_offset[1] = rc.cycle_wind_offset[1];
+	u.detail_wind_offset[0] = rc.cycle_detail_wind_offset[0];
+	u.detail_wind_offset[1] = rc.cycle_detail_wind_offset[1];
 	u.cam_pos[0] = rc.cycle_cam_pos.x;
 	u.cam_pos[1] = rc.cycle_cam_pos.y;
 	u.cam_pos[2] = rc.cycle_cam_pos.z;
 
-	u.sun_direction[0] = p_dir.x;
-	u.sun_direction[1] = p_dir.y;
-	u.sun_direction[2] = p_dir.z;
-	u.sun_energy = p_energy;
-	u.sun_color[0] = p_col.r;
-	u.sun_color[1] = p_col.g;
-	u.sun_color[2] = p_col.b;
+	u.sun_direction[0] = rc.cycle_sun_dir.x;
+	u.sun_direction[1] = rc.cycle_sun_dir.y;
+	u.sun_direction[2] = rc.cycle_sun_dir.z;
+	u.sun_energy = rc.cycle_primary_energy;
+	u.sun_color[0] = rc.cycle_primary_color.r;
+	u.sun_color[1] = rc.cycle_primary_color.g;
+	u.sun_color[2] = rc.cycle_primary_color.b;
 
 	const float detail_comp = CLAMP(cd->detail_erosion, 0.0f, 1.0f);
 	u.coverage = CLAMP(cd->coverage - detail_comp * 0.16f, 0.0f, 1.0f);
@@ -1733,13 +2036,13 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.light_steps = 4;
 	u.sky_lut_active = use_sky_lut ? 1.0f : 0.0f;
 
-	u.secondary_light_dir[0] = s_dir.x;
-	u.secondary_light_dir[1] = s_dir.y;
-	u.secondary_light_dir[2] = s_dir.z;
-	u.secondary_light_energy = s_energy;
-	u.secondary_light_color[0] = s_col.r;
-	u.secondary_light_color[1] = s_col.g;
-	u.secondary_light_color[2] = s_col.b;
+	u.secondary_light_dir[0] = rc.cycle_secondary_dir.x;
+	u.secondary_light_dir[1] = rc.cycle_secondary_dir.y;
+	u.secondary_light_dir[2] = rc.cycle_secondary_dir.z;
+	u.secondary_light_energy = rc.cycle_secondary_energy;
+	u.secondary_light_color[0] = rc.cycle_secondary_color.r;
+	u.secondary_light_color[1] = rc.cycle_secondary_color.g;
+	u.secondary_light_color[2] = rc.cycle_secondary_color.b;
 
 	u.atmos_earth_radius_km = (atmos != nullptr) ? atmos->get_parameters().earth_radius_km : 6371.0f;
 	u.atmos_thickness_km = (atmos != nullptr) ? atmos->get_parameters().atmosphere_thickness_km : 100.0f;
@@ -1747,9 +2050,6 @@ bool VolumetricCloudsRD::update_reflection_cache(
 	u.sky_baked_size[0] = REFL_OCTMAP_SIZE;
 	u.sky_baked_size[1] = REFL_OCTMAP_SIZE;
 
-	constexpr int GRID_DIM = 2;
-	constexpr int TOTAL_TILES = GRID_DIM * GRID_DIM;
-	constexpr int TILE_W = REFL_OCTMAP_SIZE / GRID_DIM;
 	bool should_dirty_sky = false;
 	RD *rd = RD::get_singleton();
 
@@ -1759,27 +2059,35 @@ bool VolumetricCloudsRD::update_reflection_cache(
 		u.tile_offset[1] = 0;
 		u.tile_size[0] = REFL_OCTMAP_SIZE;
 		u.tile_size[1] = REFL_OCTMAP_SIZE;
+		u.sky_baked_tile_stride[0] = 1;
+		u.sky_baked_tile_stride[1] = 1;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-		_dispatch_sky_baked(rc.octmap.tex[0], cd, tex, sky_lut_rd, trans_lut_rd, REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE);
+		_dispatch_sky_baked(rc.octmap.tex[0], cd, tex, sky_lut_rd, trans_lut_rd, REFL_BLOCKS, REFL_BLOCKS);
 		rd->texture_copy(rc.octmap.tex[0], rc.octmap.tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
 		rd->texture_copy(rc.octmap.tex[0], rc.octmap.tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(REFL_OCTMAP_SIZE, REFL_OCTMAP_SIZE, 1), 0, 0, 0, 0);
 		rc.octmap.needs_full_init = false;
 		rc.octmap.tile_idx = 0;
 		rc.octmap.blend = 1.0f;
-		rc.dirty_counter = 0;
+		rc.last_tile_wall_time = wall_time;
+		rc.last_sky_dirty_wall_time = wall_time;
 		should_dirty_sky = true;
 	} else {
 		int tx = rc.octmap.tile_idx % GRID_DIM;
 		int ty = rc.octmap.tile_idx / GRID_DIM;
-		u.tile_offset[0] = tx * TILE_W;
-		u.tile_offset[1] = ty * TILE_W;
-		u.tile_size[0] = TILE_W;
-		u.tile_size[1] = TILE_W;
+		int wg_x = (tx < REFL_BLOCKS) ? ((REFL_BLOCKS - 1 - tx) / GRID_DIM + 1) : 0;
+		int wg_y = (ty < REFL_BLOCKS) ? ((REFL_BLOCKS - 1 - ty) / GRID_DIM + 1) : 0;
+		u.tile_offset[0] = tx;
+		u.tile_offset[1] = ty;
+		u.tile_size[0] = wg_x * 8;
+		u.tile_size[1] = wg_y * 8;
+		u.sky_baked_tile_stride[0] = GRID_DIM;
+		u.sky_baked_tile_stride[1] = GRID_DIM;
 		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &u);
 
-		_dispatch_sky_baked(rc.octmap.tex[rc.octmap.write_slot], cd, tex, sky_lut_rd, trans_lut_rd, TILE_W, TILE_W);
+		_dispatch_sky_baked(rc.octmap.tex[rc.octmap.write_slot], cd, tex, sky_lut_rd, trans_lut_rd, wg_x, wg_y);
 
+		rc.last_tile_wall_time = wall_time;
 		rc.octmap.tile_idx++;
 		rc.octmap.blend = float(rc.octmap.tile_idx) / float(TOTAL_TILES);
 		if (rc.octmap.tile_idx >= TOTAL_TILES) {
@@ -1788,10 +2096,8 @@ bool VolumetricCloudsRD::update_reflection_cache(
 			rc.octmap.blend = 0.0f;
 		}
 
-		rc.dirty_counter++;
-		uint32_t interval = cam_moving ? 2u : 8u;
-		if (rc.dirty_counter >= interval) {
-			rc.dirty_counter = 0;
+		if ((wall_time - rc.last_sky_dirty_wall_time) >= dirty_interval) {
+			rc.last_sky_dirty_wall_time = wall_time;
 			should_dirty_sky = true;
 		}
 	}
@@ -1862,6 +2168,7 @@ void VolumetricCloudsRD::_render_sky_baked(
 		const CloudData *p_cd,
 		const ResolvedCloudTextures &p_tex,
 		RID p_cloud_rid,
+		RID p_sky_rid,
 		const Vector3 &p_sun_dir,
 		RID p_full_color,
 		RID p_full_depth,
@@ -1874,83 +2181,236 @@ void VolumetricCloudsRD::_render_sky_baked(
 	int baked_res = CLAMP(p_cd->sky_baked_resolution, 256, 2048);
 	p_cb->sky_baked.ensure(baked_res);
 
+	const double wall_time = double(OS::get_singleton()->get_ticks_usec()) * 1e-6;
+	const double frame_dt = (p_cb->sky_baked_last_frame_wall_time > 0.0) ? (wall_time - p_cb->sky_baked_last_frame_wall_time) : 0.016;
+	p_cb->sky_baked_last_frame_wall_time = wall_time;
+
 	bool was_already_primed = !p_cb->sky_baked.needs_full_init && p_cb->last_render_mode == 0;
 	bool resource_changed = (p_cb->last_cloud_rid != p_cloud_rid);
-	bool sun_jumped = (1.0f - p_cb->last_sun_dir.dot(p_sun_dir)) > 0.005f;
+	// Measure single-frame sun angular delta (prev_sun_dir is updated every frame) so smooth timelapse
+	// transitions never trigger a hard 3-slot reset; only true teleports (> ~16 deg in one frame) do.
+	const float sun_frame_delta = was_already_primed ? (1.0f - p_cb->last_sun_dir.dot(p_sun_dir)) : 0.0f;
+	bool sun_teleported = was_already_primed && (sun_frame_delta > 0.04f);
 	bool params_changed = (p_cb->last_cloud_version != p_cd->version);
-	if (!was_already_primed || resource_changed || sun_jumped) {
+	p_cb->last_sun_dir = p_sun_dir;
+
+	int target_tpf = 1;
+	if (!sun_teleported && sun_frame_delta > 1.2e-4f) {
+		target_tpf = 4;
+		p_cb->sky_baked_fast_sun_frames = 16;
+	} else if (!sun_teleported && sun_frame_delta > 1.5e-5f) {
+		target_tpf = 2;
+		p_cb->sky_baked_fast_sun_frames = 16;
+	} else if (p_cb->sky_baked_fast_sun_frames > 0) {
+		p_cb->sky_baked_fast_sun_frames--;
+		target_tpf = p_cb->sky_baked_tiles_per_frame;
+	}
+
+	if (!was_already_primed || resource_changed || sun_teleported) {
 		p_cb->sky_baked.needs_full_init = true;
 		p_cb->sky_baked_fast_preview = false;
 		p_cb->sky_baked_refine_fast = false;
+		p_cb->sky_baked_tiles_per_frame = 1;
+		p_cb->sky_baked_cycle_grid_dim = 0;
 		p_cb->last_cloud_version = p_cd->version;
-		p_cb->last_sun_dir = p_sun_dir;
 	} else if (params_changed) {
 		p_cb->sky_baked.needs_full_init = true;
 		p_cb->sky_baked_fast_preview = true;
 		p_cb->sky_baked_refine_fast = true;
+		p_cb->sky_baked_tiles_per_frame = 1;
+		p_cb->sky_baked_cycle_grid_dim = 0;
 		p_cb->last_cloud_version = p_cd->version;
-		p_cb->last_sun_dir = p_sun_dir;
 	}
 
 	int update_frames = CLAMP(p_cd->sky_baked_update_frames, 1, 64);
-	// After a slider drag preview, refine with a faster 4x4 grid so sharp clouds replace preview quickly.
-	int grid_dim = p_cb->sky_baked_refine_fast ? 4 : ((update_frames >= 64) ? 8 : ((update_frames >= 16) ? 4 : 1));
+	// Keep tile grid latched per cycle so changing sky_baked_update_frames mid-cycle never mixes strides
+	// or promotes a partially written octmap slot.
+	int desired_grid_dim = p_cb->sky_baked_refine_fast ? 4 : ((update_frames >= 64) ? 8 : ((update_frames >= 16) ? 4 : 1));
+	if (p_cb->sky_baked.needs_full_init || p_cb->sky_baked.tile_idx == 0 || p_cb->sky_baked_cycle_grid_dim <= 0) {
+		p_cb->sky_baked_cycle_grid_dim = desired_grid_dim;
+	}
+	int grid_dim = p_cb->sky_baked_cycle_grid_dim;
 	int total_tiles = grid_dim * grid_dim;
-	int tile_w = (baked_res + grid_dim - 1) / grid_dim;
+	int baked_blocks = (baked_res + 7) / 8;
 
-	const int orig_max_steps = r_u.max_steps;
+	if (total_tiles <= 1) {
+		p_cb->sky_baked_tiles_per_frame = 1;
+	} else {
+		int cur_tpf = CLAMP(p_cb->sky_baked_tiles_per_frame, 1, 4);
+		int desired_tpf = MIN(target_tpf, total_tiles);
+		if (desired_tpf > cur_tpf) {
+			cur_tpf = MIN(cur_tpf * 2, desired_tpf);
+		} else if (desired_tpf < cur_tpf) {
+			cur_tpf = MAX(cur_tpf / 2, desired_tpf);
+		}
+		p_cb->sky_baked_tiles_per_frame = cur_tpf;
+	}
+
+	const bool god_rays_active = p_cd->god_rays_enabled && (p_cd->god_rays_intensity > 0.001f || p_cd->god_rays_shadow_darkening > 0.001f) && p_cd->god_rays_density > 0.001f && r_u.shadow_map_bounds[2] > 0.0f;
+	Size2i gr_size;
+	if (god_rays_active) {
+		gr_size = Size2i((p_full_size.x + 1) / 2, (p_full_size.y + 1) / 2);
+		p_cb->ensure_sky_baked_god_rays_buffers(gr_size);
+		r_u.god_rays_size[0] = gr_size.x;
+		r_u.god_rays_size[1] = gr_size.y;
+	} else {
+		p_cb->free_sky_baked_god_rays_buffers();
+		r_u.god_rays_size[0] = 0;
+		r_u.god_rays_size[1] = 0;
+	}
+	r_u.sky_baked_size[0] = baked_res;
+	r_u.sky_baked_size[1] = baked_res;
+
 	const int baked_hi_steps = CLAMP(p_cd->max_steps * 3, 160, 224);
 	RD *rd = RD::get_singleton();
 
-	if (p_cb->sky_baked.needs_full_init) {
-		r_u.max_steps = p_cb->sky_baked_fast_preview ? CLAMP(p_cd->max_steps, 48, 96) : baked_hi_steps;
-		r_u.tile_offset[0] = 0;
-		r_u.tile_offset[1] = 0;
-		r_u.tile_size[0] = baked_res;
-		r_u.tile_size[1] = baked_res;
-		r_u.sky_baked_size[0] = baked_res;
-		r_u.sky_baked_size[1] = baked_res;
-		r_u.sky_baked_blend = 1.0f;
-		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+	// Freeze snapshot state at the start of every Sky-Baked write_slot cycle so all strided 8x8 blocks
+	// in write_slot correspond to the exact same instant in time (eliminating block boundary shear seams).
+	if (p_cb->sky_baked.needs_full_init || p_cb->sky_baked.tile_idx == 0) {
+		for (int i = 0; i < 3; i++) {
+			p_cb->sky_baked_cycle_cam_pos[i] = r_u.cam_pos[i];
+			p_cb->sky_baked_cycle_sun_dir[i] = r_u.sun_direction[i];
+			p_cb->sky_baked_cycle_sun_color[i] = r_u.sun_color[i];
+			p_cb->sky_baked_cycle_sec_dir[i] = r_u.secondary_light_dir[i];
+			p_cb->sky_baked_cycle_sec_color[i] = r_u.secondary_light_color[i];
+			p_cb->sky_baked_cycle_ambient_color[i] = r_u.ambient_color[i];
+		}
+		p_cb->sky_baked_cycle_wind_offset[0] = r_u.wind_offset[0];
+		p_cb->sky_baked_cycle_wind_offset[1] = r_u.wind_offset[1];
+		p_cb->sky_baked_cycle_detail_wind_offset[0] = r_u.detail_wind_offset[0];
+		p_cb->sky_baked_cycle_detail_wind_offset[1] = r_u.detail_wind_offset[1];
+		p_cb->sky_baked_cycle_time = r_u.time;
+		p_cb->sky_baked_cycle_sun_energy = r_u.sun_energy;
+		p_cb->sky_baked_cycle_sec_energy = r_u.secondary_light_energy;
+	}
 
-		_dispatch_sky_baked(p_cb->sky_baked.tex[0], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, baked_res, baked_res);
+	auto make_bake_ubo = [&]() -> VolumetricCloudUBO {
+		VolumetricCloudUBO bu = r_u;
+		for (int i = 0; i < 3; i++) {
+			bu.cam_pos[i] = p_cb->sky_baked_cycle_cam_pos[i];
+			bu.sun_direction[i] = p_cb->sky_baked_cycle_sun_dir[i];
+			bu.sun_color[i] = p_cb->sky_baked_cycle_sun_color[i];
+			bu.secondary_light_dir[i] = p_cb->sky_baked_cycle_sec_dir[i];
+			bu.secondary_light_color[i] = p_cb->sky_baked_cycle_sec_color[i];
+			bu.ambient_color[i] = p_cb->sky_baked_cycle_ambient_color[i];
+		}
+		bu.wind_offset[0] = p_cb->sky_baked_cycle_wind_offset[0];
+		bu.wind_offset[1] = p_cb->sky_baked_cycle_wind_offset[1];
+		bu.detail_wind_offset[0] = p_cb->sky_baked_cycle_detail_wind_offset[0];
+		bu.detail_wind_offset[1] = p_cb->sky_baked_cycle_detail_wind_offset[1];
+		bu.time = p_cb->sky_baked_cycle_time;
+		bu.sun_energy = p_cb->sky_baked_cycle_sun_energy;
+		bu.secondary_light_energy = p_cb->sky_baked_cycle_sec_energy;
+		return bu;
+	};
+
+	bool rotate_after_composite = false;
+	if (p_cb->sky_baked.needs_full_init) {
+		VolumetricCloudUBO bake_u = make_bake_ubo();
+		bake_u.max_steps = p_cb->sky_baked_fast_preview ? CLAMP(p_cd->max_steps, 48, 96) : baked_hi_steps;
+		bake_u.tile_offset[0] = 0;
+		bake_u.tile_offset[1] = 0;
+		bake_u.tile_size[0] = baked_res;
+		bake_u.tile_size[1] = baked_res;
+		bake_u.sky_baked_tile_stride[0] = 1;
+		bake_u.sky_baked_tile_stride[1] = 1;
+		bake_u.sky_baked_blend = 1.0f;
+		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &bake_u);
+
+		_dispatch_sky_baked(p_cb->sky_baked.tex[0], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, baked_blocks, baked_blocks);
 		rd->texture_copy(p_cb->sky_baked.tex[0], p_cb->sky_baked.tex[1], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
 		rd->texture_copy(p_cb->sky_baked.tex[0], p_cb->sky_baked.tex[2], Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
 		p_cb->sky_baked.needs_full_init = false;
 		p_cb->sky_baked_fast_preview = false;
 		p_cb->sky_baked.tile_idx = 0;
+		p_cb->sky_baked_last_tile_wall_time = wall_time;
+		r_u.sky_baked_blend = 1.0f;
 	} else {
-		r_u.max_steps = baked_hi_steps;
-		int tx = p_cb->sky_baked.tile_idx % grid_dim;
-		int ty = p_cb->sky_baked.tile_idx / grid_dim;
-		r_u.tile_offset[0] = tx * tile_w;
-		r_u.tile_offset[1] = ty * tile_w;
-		r_u.tile_size[0] = MIN(tile_w, baked_res - r_u.tile_offset[0]);
-		r_u.tile_size[1] = MIN(tile_w, baked_res - r_u.tile_offset[1]);
-		r_u.sky_baked_size[0] = baked_res;
-		r_u.sky_baked_size[1] = baked_res;
-		r_u.sky_baked_blend = float(p_cb->sky_baked.tile_idx) / float(total_tiles);
-		rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+		// Monotonic wall-clock multi-tile cadence (~60 tiles/sec in steady state) so 240+ FPS displays
+		// don't bake the sky 4x more often than 60 FPS while sky_baked_blend still interpolates smoothly
+		// every frame. Bypass throttling during slider refinement, sun timelapse, or 1-frame full updates.
+		const double tile_interval = 1.0 / 60.0;
+		const bool allow_throttle = (total_tiles > 1) && !p_cb->sky_baked_refine_fast && (p_cb->sky_baked_tiles_per_frame <= 1);
+		const double elapsed_since_tile = wall_time - p_cb->sky_baked_last_tile_wall_time;
+		// Only stagger away from shadow/IBL frames in high-FPS regime (> ~90 FPS) so 30-60 FPS never starves.
+		const bool high_fps_stagger = (frame_dt > 0.0 && frame_dt < 0.011);
+		const ReflectionCacheEntry *rc = p_sky_rid.is_valid() ? refl_caches.getptr(p_sky_rid) : nullptr;
+		const bool ibl_dirty_recent = (rc != nullptr) && ((wall_time - rc->last_sky_dirty_wall_time) < 0.002);
+		const bool collided_heavy = allow_throttle && high_fps_stagger && (p_cb->shadow_dispatched_this_frame || ibl_dirty_recent) && (elapsed_since_tile < tile_interval * 2.5);
+		const bool dispatch_tiles = (!allow_throttle || (elapsed_since_tile >= tile_interval)) && !collided_heavy;
 
-		_dispatch_sky_baked(p_cb->sky_baked.tex[p_cb->sky_baked.write_slot], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, r_u.tile_size[0], r_u.tile_size[1]);
+		if (dispatch_tiles) {
+			const int tiles_this_frame = MIN(p_cb->sky_baked_tiles_per_frame, total_tiles - p_cb->sky_baked.tile_idx);
+			const int end_tile_idx = p_cb->sky_baked.tile_idx + tiles_this_frame;
+			// Advance cross-fade monotonically up to 1.0 BEFORE rotating slots, preventing end-of-cycle pop-back.
+			r_u.sky_baked_blend = float(end_tile_idx) / float(total_tiles);
 
-		p_cb->sky_baked.tile_idx++;
-		if (p_cb->sky_baked.tile_idx >= total_tiles) {
-			p_cb->sky_baked.tile_idx = 0;
-			p_cb->sky_baked.rotate_slots();
-			p_cb->last_sun_dir = p_sun_dir;
-			if (p_cb->sky_baked_refine_fast) {
-				// Copy the refined hi-step slot into from_slot instead of aliasing slot indices (preserves 3-slot ring).
-				rd->texture_copy(
-						p_cb->sky_baked.tex[p_cb->sky_baked.to_slot],
-						p_cb->sky_baked.tex[p_cb->sky_baked.from_slot],
-						Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
-				p_cb->sky_baked_refine_fast = false;
+			VolumetricCloudUBO bake_u = make_bake_ubo();
+			bake_u.max_steps = baked_hi_steps;
+			bake_u.sky_baked_tile_stride[0] = grid_dim;
+			bake_u.sky_baked_tile_stride[1] = grid_dim;
+			bake_u.sky_baked_blend = r_u.sky_baked_blend;
+
+			for (int k = 0; k < tiles_this_frame; k++) {
+				int cur_idx = p_cb->sky_baked.tile_idx + k;
+				int tx = cur_idx % grid_dim;
+				int ty = cur_idx / grid_dim;
+				int wg_x = (tx < baked_blocks) ? ((baked_blocks - 1 - tx) / grid_dim + 1) : 0;
+				int wg_y = (ty < baked_blocks) ? ((baked_blocks - 1 - ty) / grid_dim + 1) : 0;
+				bake_u.tile_offset[0] = tx;
+				bake_u.tile_offset[1] = ty;
+				bake_u.tile_size[0] = wg_x * 8;
+				bake_u.tile_size[1] = wg_y * 8;
+				rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &bake_u);
+				_dispatch_sky_baked(p_cb->sky_baked.tex[p_cb->sky_baked.write_slot], p_cd, p_tex, p_sky_lut_rd, p_trans_lut_rd, wg_x, wg_y);
 			}
+
+			p_cb->sky_baked_last_tile_wall_time = wall_time;
+			p_cb->sky_baked.tile_idx = end_tile_idx;
+			if (p_cb->sky_baked.tile_idx >= total_tiles) {
+				p_cb->sky_baked.tile_idx = 0;
+				if (total_tiles == 1) {
+					// 1x1 full-frame update: rotate immediately so composite displays the freshly baked frame at blend=1.0.
+					p_cb->sky_baked.rotate_slots();
+				} else {
+					// Multi-tile cycle: composite reaches to_slot at blend=1.0 first, then rotate so next cycle starts seamlessly from it.
+					rotate_after_composite = true;
+				}
+			}
+		} else {
+			double frac_in_tile = CLAMP(elapsed_since_tile / tile_interval, 0.0, 1.0);
+			r_u.sky_baked_blend = CLAMP((float(p_cb->sky_baked.tile_idx) + float(frac_in_tile)) / float(total_tiles), 0.0f, 1.0f);
 		}
 	}
 
+	// Always upload live per-frame UBO (live cam_pos, sun_direction, inv_projection, god_rays_size, sky_baked_blend)
+	// before running God Rays and Composite.
+	rd->buffer_update(ubo, 0, sizeof(VolumetricCloudUBO), &r_u);
+
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+
+	// Half-resolution Sky-Baked God Rays pass (bilaterally upsampled in composite below).
+	if (god_rays_active && p_cb->sky_baked_god_rays.is_valid() && p_cb->sky_baked_god_rays_depth.is_valid()) {
+		rd->draw_command_begin_label("VolumetricCloud: Sky-Baked Half-Res God Rays");
+		RID gr_sh = composite_shader.version_get_shader(composite_shader_version, 2);
+		RD::Uniform gu0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
+		RD::Uniform gu1(RD::UNIFORM_TYPE_IMAGE, 1, p_cb->sky_baked_god_rays);
+		RD::Uniform gu2(RD::UNIFORM_TYPE_IMAGE, 2, p_cb->sky_baked_god_rays_depth);
+		RD::Uniform gu3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_clamp_sampler, p_full_depth }));
+		RD::Uniform gu4(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd }));
+		RD::Uniform gu5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd }));
+
+		RD::ComputeListID gr_cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(gr_cl, composite_pipelines[2]);
+		rd->compute_list_bind_uniform_set(gr_cl, usc->get_cache(gr_sh, 0, gu0, gu1, gu2, gu3, gu4, gu5), 0);
+		rd->compute_list_dispatch(gr_cl, (gr_size.x + 7) / 8, (gr_size.y + 7) / 8, 1);
+		rd->compute_list_end();
+		rd->draw_command_end_label();
+	}
+
+	RID gr_color_rd = (god_rays_active && p_cb->sky_baked_god_rays.is_valid()) ? p_cb->sky_baked_god_rays : p_sky_lut_rd;
+	RID gr_depth_rd = (god_rays_active && p_cb->sky_baked_god_rays_depth.is_valid()) ? p_cb->sky_baked_god_rays_depth : p_sky_lut_rd;
+
 	RID comp_sh = composite_shader.version_get_shader(composite_shader_version, 0);
 	RD::Uniform u0(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, ubo);
 	RD::Uniform u1(RD::UNIFORM_TYPE_IMAGE, 1, p_full_color);
@@ -1960,14 +2420,26 @@ void VolumetricCloudsRD::_render_sky_baked(
 	RD::Uniform u5(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ linear_clamp_sampler, p_vfog_rd }));
 	RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear_clamp_sampler, p_cloud_shadow_rd }));
 	RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ linear_clamp_sampler, p_trans_lut_rd }));
+	RD::Uniform u8(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ linear_clamp_sampler, gr_color_rd }));
+	RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ linear_clamp_sampler, gr_depth_rd }));
 
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, composite_pipelines[0]);
-	rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
+	rd->compute_list_bind_uniform_set(cl, usc->get_cache(comp_sh, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9), 0);
 	rd->compute_list_dispatch(cl, (p_full_size.x + 7) / 8, (p_full_size.y + 7) / 8, 1);
 	rd->compute_list_end();
 
-	r_u.max_steps = orig_max_steps;
+	if (rotate_after_composite) {
+		p_cb->sky_baked.rotate_slots();
+		if (p_cb->sky_baked_refine_fast) {
+			// Copy the refined hi-step slot into from_slot instead of aliasing slot indices (preserves 3-slot ring).
+			rd->texture_copy(
+					p_cb->sky_baked.tex[p_cb->sky_baked.to_slot],
+					p_cb->sky_baked.tex[p_cb->sky_baked.from_slot],
+					Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(baked_res, baked_res, 1), 0, 0, 0, 0);
+			p_cb->sky_baked_refine_fast = false;
+		}
+	}
 }
 
 void VolumetricCloudsRD::_render_volumetric(
@@ -2604,7 +3076,10 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 	rd->draw_command_begin_label("VolumetricClouds");
 
 	if (run_sky_baked) {
-		_render_sky_baked(cb, cd, tex, p_cloud_rid, sun_dir, full_color, full_depth, full_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, u);
+		RID sky_rid = (RendererSceneRenderRD::get_singleton() != nullptr && p_render_data->environment.is_valid())
+				? RendererSceneRenderRD::get_singleton()->environment_get_sky(p_render_data->environment)
+				: RID();
+		_render_sky_baked(cb, cd, tex, p_cloud_rid, sky_rid, sun_dir, full_color, full_depth, full_size, sky_lut_rd, trans_lut_rd, vfog_rd, cloud_shadow_rd, u);
 	} else if (cb->sky_baked.is_valid()) {
 		cb->free_sky_baked_buffers();
 	}
@@ -2618,6 +3093,7 @@ void VolumetricCloudsRD::render(const RenderDataRD *p_render_data, RID p_cloud_r
 
 	rd->draw_command_end_label();
 
+	cb->shadow_dispatched_this_frame = false;
 	cb->last_render_mode = cd->render_mode;
 	cb->last_cloud_rid = p_cloud_rid;
 	cb->frame_index++;

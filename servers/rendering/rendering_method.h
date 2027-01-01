@@ -158,6 +158,7 @@ public:
 	virtual void volumetric_cloud_initialize(RID p_rid) {}
 	virtual void volumetric_cloud_set_parameters(RID p_cloud, const RenderingServerTypes::VolumetricCloudParams &p_params) {}
 	virtual void environment_set_volumetric_cloud(RID p_env, RID p_cloud) {}
+	virtual float render_buffers_sample_cloud_shadow(const Ref<RenderSceneBuffers> &p_render_buffers, const Vector3 &p_world_position) const { return 1.0f; }
 
 	virtual RID local_volume_allocate() { return RID(); }
 	virtual void local_volume_initialize(RID p_rid) {}
